@@ -37,17 +37,21 @@ pub(crate) async fn connect_tcp_bound(
     Ok(stream)
 }
 
-/// Bind an adjacent `(RTP, RTCP = RTP + 1)` UDP socket pair on `local_ip`,
-/// retrying if the companion port happens to be in use or at 65535.
-pub(super) async fn bind_rtp_rtcp_pair(local_ip: Ipv4Addr) -> Result<(UdpSocket, UdpSocket, u16)> {
+/// Bind an adjacent `(RTP, RTCP = RTP + 1)` wildcard UDP socket pair, retrying
+/// if the companion port happens to be in use or at 65535.
+///
+/// Wildcard binding keeps media reception working on hosts with several
+/// interfaces on the same subnet (e.g. wired docking + Wi-Fi), where the phone
+/// may target a different local address than the one picked for discovery.
+pub(super) async fn bind_rtp_rtcp_pair() -> Result<(UdpSocket, UdpSocket, u16)> {
     let mut last_err = None;
     for _ in 0..16 {
-        let rtp = UdpSocket::bind((local_ip, 0)).await?;
+        let rtp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
         let rtp_port = rtp.local_addr()?.port();
         let Some(rtcp_port) = rtp_port.checked_add(1) else {
             continue;
         };
-        match UdpSocket::bind((local_ip, rtcp_port)).await {
+        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, rtcp_port)).await {
             Ok(rtcp) => {
                 socket2::SockRef::from(&rtp).set_recv_buffer_size(2 * 1024 * 1024)?;
                 return Ok((rtp, rtcp, rtp_port));

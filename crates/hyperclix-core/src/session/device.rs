@@ -76,9 +76,11 @@ pub(super) fn network_device(account: &Account, o: &ConnectOptions) -> Result<Ne
             Vec::new(),
         ));
     }
-    if o.publish_clipboard {
-        services.push(device_service("pcmanager", "universalClipboard", vec![1]));
-    }
+    // The phone only advertises its `universalClipboard` capability toward
+    // peers that declare clipboard support themselves; real PC clients always
+    // list this service, so publish it unconditionally instead of gating on
+    // the local clipboard toggle.
+    services.push(device_service("pcmanager", "universalClipboard", vec![1]));
     services.push(device_service(
         "com.milink.service",
         "publicMetadataVersion",
