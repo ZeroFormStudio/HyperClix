@@ -7,7 +7,9 @@ import {
   type BleDeviceDto,
   type ClipboardHistoryEntry,
   type DeviceEndpointDto,
+  type DeviceSession,
   type InterfaceDto,
+  type LastDeviceConfig,
   type PhoneAppUiDto,
   type RelayEventDto,
   type RelayStateDto,
@@ -63,6 +65,10 @@ interface AppStore {
   accounts: AccountSummary[];
   activeAccount: AccountSummary | null;
   session: SessionSummary;
+  /** Every concurrently connected device; the selected one drives `session`. */
+  devices: DeviceSession[];
+  /** `true` while the user is pairing an additional device on top of a live one. */
+  addDeviceOpen: boolean;
   interfaces: InterfaceDto[];
   wifiInterfaces: string[];
   selectedWifi: string;
@@ -97,6 +103,9 @@ interface AppStore {
   setMismatchDismissed: (mismatchDismissed: boolean) => void;
 
   applySessionUpdate: (next: SessionSummary) => void;
+  applyDevicesUpdate: (devices: DeviceSession[]) => void;
+  selectDevice: (sessionId: number) => Promise<void>;
+  setAddDeviceOpen: (open: boolean) => void;
   pushClipboardEntry: (entry: ClipboardHistoryEntry) => void;
   applyRelayEvent: (ev: RelayEventDto) => void;
 
@@ -106,7 +115,14 @@ interface AppStore {
   saveConfig: (next: AppConfig) => Promise<void>;
   selectWifi: (iface: string) => void;
   selectLanIp: (ip: string) => void;
-  forgetLastDevice: () => void;
+  /** Reconnect every remembered phone (LAN first, BLE fallback), one at a time. */
+  reconnectRemembered: () => Promise<void>;
+  /** Reconnect a single remembered phone. */
+  connectRemembered: (device: LastDeviceConfig) => Promise<void>;
+  /** Drop one remembered phone from the reconnect list. */
+  forgetRememberedDevice: (device: LastDeviceConfig) => void;
+  /** Drop every remembered phone. */
+  forgetRememberedDevices: () => void;
   openDesktop: () => Promise<void>;
   openApp: (pkg: string) => Promise<void>;
   refreshApps: () => Promise<void>;
@@ -130,7 +146,6 @@ interface AppStore {
   connectBleP2p: (address: string, name?: string) => Promise<void>;
   connectBleLan: (address: string, name?: string) => Promise<void>;
   connectLan: (ip: string, port: number, name?: string, localIp?: string) => Promise<void>;
-  reconnectLast: () => Promise<void>;
   upgradeP2p: () => Promise<void>;
   disconnect: () => void;
 }
@@ -138,10 +153,21 @@ interface AppStore {
 const notify = (kind: 'info' | 'error', text: string) => useLiveStore.getState().notify(kind, text);
 
 export const useAppStore = create<AppStore>((set, get) => {
+  /** Record a successful connection; the Rust side dedupes and caps the list. */
   const rememberConnectedDevice = async (meta: RememberDeviceMeta) => {
-    const { config, activeAccount, saveConfig } = get();
-    if (!config || !activeAccount) return;
-    await saveConfig({ ...config, last_device: { ...meta, account_id: activeAccount.id } });
+    const activeAccount = get().activeAccount;
+    if (!activeAccount) return;
+    await runAction(
+      () =>
+        api.rememberDevice({
+          name: meta.name,
+          bleAddress: meta.ble_address,
+          lanIp: meta.lan_ip,
+          lanPort: meta.lan_port,
+          accountId: activeAccount.id,
+        }),
+      (config) => set({ config }),
+    );
   };
 
   const runConnectAction = async (
@@ -199,6 +225,18 @@ export const useAppStore = create<AppStore>((set, get) => {
     return s;
   };
 
+  /** LAN first, BLE fallback, for one remembered phone. */
+  const connectRememberedDevice = async (target: LastDeviceConfig, deviceName: string) =>
+    connectLanWithBleFallback({
+      lanLocalIp: '',
+      lanIp: target.lan_ip,
+      lanPort: target.lan_port,
+      bleAddress: target.ble_address,
+      deviceName,
+      fallbackLog: translate('app.log.lanFallbackReconnect'),
+      noAddrError: translate('app.err.lastDeviceNoAddr'),
+    });
+
   return {
     config: null,
     backgroundBlurSupported: null,
@@ -208,6 +246,8 @@ export const useAppStore = create<AppStore>((set, get) => {
     accounts: [],
     activeAccount: null,
     session: DEFAULT_SESSION,
+    devices: [],
+    addDeviceOpen: false,
     interfaces: [],
     wifiInterfaces: [],
     selectedWifi: '',
@@ -244,19 +284,52 @@ export const useAppStore = create<AppStore>((set, get) => {
     applySessionUpdate: (s) => {
       const dropped = get().session.connected && !s.connected;
       if (s.connected) {
-        set({ session: s, reconnectPrompt: null });
+        set({ session: s, reconnectPrompt: null, addDeviceOpen: false });
         return;
       }
-      const lastDevice = get().config?.last_device;
+      const droppedName = get().session.peer_name;
+      const remembered = get().config?.last_devices ?? [];
       set({
         session: s,
         apps: [],
         relayState: DEFAULT_RELAY,
-        ...(dropped && !manualDisconnect && lastDevice
-          ? { reconnectPrompt: lastDevice.name || translate('common.phone') }
+        ...(dropped && !manualDisconnect && remembered.length > 0
+          ? {
+              reconnectPrompt:
+                droppedName || remembered[0].name || translate('common.phone'),
+            }
           : {}),
       });
       manualDisconnect = false;
+    },
+
+    setAddDeviceOpen: (open) => set({ addDeviceOpen: open }),
+
+    applyDevicesUpdate: (devices) => {
+      const selected = devices.find((d) => d.selected);
+      set({
+        devices,
+        // Keep per-device feature state (apps, relay) in sync with whichever
+        // device is now selected.
+        ...(selected ? { session: selected.session } : {}),
+      });
+    },
+
+    selectDevice: async (sessionId) => {
+      const previous = get().session;
+      try {
+        const session = await api.selectSession(sessionId);
+        set({ session });
+        set({
+          devices: get().devices.map((d) => ({ ...d, selected: d.id === sessionId })),
+        });
+        // App list and relay state belong to the previously selected phone.
+        set({ apps: [], relayState: DEFAULT_RELAY });
+        void get().refreshApps();
+      } catch (error) {
+        set({ session: previous });
+        useLiveStore.getState().notify('error', String(error));
+      }
     },
 
     pushClipboardEntry: (entry) =>
@@ -296,13 +369,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     refreshLiveState: async () => {
-      const [session, receivedDir, relayState, clipboardHistory] = await Promise.all([
+      const [session, devices, receivedDir, relayState, clipboardHistory] = await Promise.all([
         api.sessionInfo(),
+        api.sessionsList(),
         api.getReceivedDir(),
         api.getRelayState(),
         api.getClipboardHistory(),
       ]);
-      set({ session, receivedDir, relayState, clipboardHistory });
+      set({ session, devices, receivedDir, relayState, clipboardHistory });
     },
 
     saveConfig: async (next) => {
@@ -334,9 +408,16 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (cur) void get().saveConfig({ ...cur, preferred_lan_ip: ip });
     },
 
-    forgetLastDevice: () => {
-      const cur = get().config;
-      if (cur) void get().saveConfig({ ...cur, last_device: null });
+    forgetRememberedDevice: (device) => {
+      void runAction(
+        () =>
+          api.forgetDevice({ bleAddress: device.ble_address, lanIp: device.lan_ip }),
+        (config) => set({ config }),
+      );
+    },
+
+    forgetRememberedDevices: () => {
+      void runAction(() => api.forgetDevices(), (config) => set({ config }));
     },
 
     openDesktop: async () => {
@@ -556,7 +637,8 @@ export const useAppStore = create<AppStore>((set, get) => {
         const { selectedLanIp, selectedWifi } = get();
         const s = await api.connectLan(localIp || selectedLanIp, ip, port, cur.device_name, selectedWifi);
         const latest = get().config;
-        const prevBle = latest?.last_device?.lan_ip === ip ? latest.last_device.ble_address : null;
+        const prevBle =
+          (latest?.last_devices ?? []).find((known) => known.lan_ip === ip)?.ble_address ?? null;
         return {
           session: s,
           remember: { name: name || s.peer_name || ip, ble_address: prevBle, lan_ip: ip, lan_port: s.peer_port ?? port },
@@ -564,44 +646,63 @@ export const useAppStore = create<AppStore>((set, get) => {
       });
     },
 
-    reconnectLast: async () => {
+    connectRemembered: async (device) => {
       const cur = get().config;
-      const last = cur?.last_device;
-      if (!cur || !last) return;
-      await runConnectAction(
-        async () => {
-          const s = await connectLanWithBleFallback({
-            lanLocalIp: '',
-            lanIp: last.lan_ip,
-            lanPort: last.lan_port,
-            bleAddress: last.ble_address,
-            deviceName: cur.device_name,
-            fallbackLog: translate('app.log.lanFallbackReconnect'),
-            noAddrError: translate('app.err.lastDeviceNoAddr'),
-          });
-          const isLan = s.link_kind === 'Lan';
-          return {
-            session: s,
-            remember: {
-              name: last.name || s.peer_name || translate('common.connectedPhone'),
-              ble_address: last.ble_address,
-              lan_ip: isLan ? (s.peer_ip ?? last.lan_ip) : null,
-              lan_port: isLan ? (s.peer_port ?? last.lan_port) : null,
-            },
-          };
-        },
-        {
-          onError: async (err, cancelled) => {
-            if (!cancelled) {
-              const latest = get().config ?? cur;
-              await get().saveConfig({ ...latest, last_device: null });
-              notify('error', translate('app.toast.reconnectFailedCleared', { error: String(err) }));
-            } else {
-              notify('info', translate('app.toast.connectCancelled'));
-            }
+      if (!cur) return;
+      await runConnectAction(async () => {
+        const s = await connectRememberedDevice(device, cur.device_name);
+        const isLan = s.link_kind === 'Lan';
+        return {
+          session: s,
+          remember: {
+            name: device.name || s.peer_name || translate('common.phone'),
+            ble_address: device.ble_address,
+            lan_ip: isLan ? (s.peer_ip ?? device.lan_ip) : null,
+            lan_port: isLan ? (s.peer_port ?? device.lan_port) : null,
           },
-        },
-      );
+        };
+      });
+    },
+
+    reconnectRemembered: async () => {
+      const cur = get().config;
+      const targets = cur?.last_devices ?? [];
+      if (!cur || targets.length === 0) return;
+      connectCancelled = false;
+      set({ connecting: true, reconnectPrompt: null });
+      const failed: string[] = [];
+      let connected = 0;
+      try {
+        for (const target of targets) {
+          try {
+            const s = await connectRememberedDevice(target, cur.device_name);
+            connected += 1;
+            await rememberConnectedDevice({
+              name: target.name || s.peer_name || translate('common.phone'),
+              ble_address: target.ble_address,
+              lan_ip: s.link_kind === 'Lan' ? (s.peer_ip ?? target.lan_ip) : null,
+              lan_port: s.link_kind === 'Lan' ? (s.peer_port ?? target.lan_port) : null,
+            });
+          } catch (err) {
+            if (connectCancelled) break;
+            failed.push(
+              target.name || target.ble_address || target.lan_ip || translate('common.phone'),
+            );
+            useLiveStore.getState().pushLog('info', `reconnect ${target.name}: ${String(err)}`);
+          }
+        }
+      } finally {
+        if (connected > 0) await get().refreshLiveState();
+        set({ connecting: false });
+      }
+      if (connectCancelled) {
+        notify('info', translate('app.toast.connectCancelled'));
+      } else if (failed.length > 0) {
+        notify(
+          'error',
+          translate('app.toast.reconnectPartialFailed', { devices: failed.join(', ') }),
+        );
+      }
     },
 
     upgradeP2p: async () => {

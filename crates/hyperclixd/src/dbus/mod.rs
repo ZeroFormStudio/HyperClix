@@ -36,6 +36,11 @@ impl HyperClixDaemon {
         self.apply_daemon_settings(settings).await
     }
 
+    async fn set_auto_connect_last(&self, enabled: bool) -> fdo::Result<()> {
+        self.set_auto_connect_last_pref(enabled).await;
+        Ok(())
+    }
+
     async fn shutdown(&self) {
         self.request_shutdown().await;
     }
@@ -90,6 +95,23 @@ impl HyperClixDaemon {
     }
 
     async fn session_info(&self) -> fdo::Result<String> {
+        let summary = self.build_session_summary().await;
+        serde_json::to_string(&summary).map_err(dbus_err)
+    }
+
+    /// Every concurrently connected device, with the selected one flagged.
+    async fn sessions_list(&self) -> fdo::Result<String> {
+        let list = self.build_session_list().await;
+        serde_json::to_string(&list).map_err(dbus_err)
+    }
+
+    /// Switch which connected device receives feature commands.
+    async fn select_session(&self, session_id: u64) -> fdo::Result<String> {
+        if !self.select_session_by_id(session_id).await {
+            return Err(fdo::Error::InvalidArgs(format!(
+                "session {session_id} is not connected"
+            )));
+        }
         let summary = self.build_session_summary().await;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
@@ -275,6 +297,13 @@ impl HyperClixDaemon {
     pub(crate) async fn session_state_changed(
         em: &SignalEmitter<'_>,
         state_json: &str,
+    ) -> zbus::Result<()>;
+
+    /// Emitted whenever the set of connected devices, or the selection, changes.
+    #[zbus(signal)]
+    pub(crate) async fn sessions_changed(
+        em: &SignalEmitter<'_>,
+        devices_json: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]

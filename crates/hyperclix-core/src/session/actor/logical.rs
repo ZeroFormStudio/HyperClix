@@ -395,6 +395,8 @@ impl PhysicalActor {
     }
 
     pub(super) fn remember_networking_peer(&mut self, device: &NetworkDevice) -> Result<bool> {
+        self.session.set_peer_name_if_unset(device.name());
+        self.session.set_peer_name_if_unset(device.market_name());
         let id = String::from_utf8(device.full_id().to_vec())?;
         if !id.is_empty() {
             ensure!(

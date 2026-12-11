@@ -3,7 +3,8 @@
 use super::{QrLoginUiInfo, UiState, daemon_cmd, err_str};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use hyperclix_ipc::{
-    AccountSummary, BleDeviceDto, DaemonClient, DeviceEndpointDto, InterfaceDto, SessionSummary,
+    AccountSummary, BleDeviceDto, DaemonClient, DeviceEndpointDto, DeviceSession, InterfaceDto,
+    SessionSummary,
 };
 use tauri::State;
 
@@ -19,6 +20,8 @@ daemon_cmd! {
     scan_ble(timeout_secs: u64) -> Vec<BleDeviceDto> => scan_ble(timeout_secs);
     discover_lan(local_ip: String, timeout_secs: u64) -> Vec<DeviceEndpointDto> => discover_lan(&local_ip, timeout_secs);
     session_info() -> SessionSummary => session_info();
+    sessions_list() -> Vec<DeviceSession> => sessions_list();
+    select_session(session_id: u64) -> SessionSummary => select_session(session_id);
     cancel_connect() -> () => cancel_connect();
     upgrade_to_p2p(wifi_iface: String) -> SessionSummary => upgrade_to_p2p(&wifi_iface);
 }

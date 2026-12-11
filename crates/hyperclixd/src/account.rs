@@ -106,7 +106,7 @@ pub(crate) async fn prepare_optional_upgrader(
     .unwrap_or(false);
     if !supports_p2p {
         tracing::info!(
-            "[hyperclixd] skipping P2P GC advertisement on {iface}: hardware only supports single managed interface"
+            "[hyperclixd] skipping P2P GC advertisement on {iface}: no concurrent station + P2P combination"
         );
         return None;
     }

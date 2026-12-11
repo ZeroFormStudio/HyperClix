@@ -2156,6 +2156,8 @@ dependencies = [
  "hex",
  "hyperclix-ipc",
  "libc",
+ "netlink-packet-core",
+ "netlink-sys",
  "rand 0.8.8",
  "rtnetlink",
  "serde",
@@ -2215,6 +2217,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
  "hyperclix-core",
  "hyperclix-ipc",
  "hyperclix-media",

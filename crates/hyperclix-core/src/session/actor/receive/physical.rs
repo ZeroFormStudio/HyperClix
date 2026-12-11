@@ -107,6 +107,7 @@ impl PhysicalActor {
             let peer_dev = sync.device.unwrap_or_default();
             self.peer_type = peer_dev.device_type() as u32;
             self.peer_short = String::from_utf8_lossy(peer_dev.short_id()).into_owned();
+            self.session.set_peer_name_if_unset(peer_dev.name());
             self.phase("AccountPair same-account authentication");
             self.network_full = self.start_logical(
                 NETWORKING,

@@ -1,31 +1,47 @@
 //! Pure-Rust D-Bus `StatusNotifierItem` system tray hosted inside `hyperclixd`.
 //! Keeps quick status & controls available even when `hyperclix-ui` is closed.
 use crate::{i18n, state::HyperClixDaemon};
+use futures_util::StreamExt;
 use hyperclix_ipc::{SessionSummary, actions, process};
 use ksni::{
     Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods,
     menu::{CheckmarkItem, StandardItem},
 };
+use std::sync::OnceLock;
+use zbus::{Connection, Proxy, zvariant::OwnedValue};
 
 pub(crate) struct HyperClixTray {
     daemon: HyperClixDaemon,
     summary: SessionSummary,
     locale: String,
+    theme: String,
+    system_dark: bool,
+    auto_connect_last: bool,
     runtime: tokio::runtime::Handle,
 }
 
 impl HyperClixTray {
-    pub(crate) async fn spawn(daemon: HyperClixDaemon) -> Option<ksni::Handle<Self>> {
+    pub(crate) async fn spawn(
+        daemon: HyperClixDaemon,
+        bus: &Connection,
+    ) -> Option<ksni::Handle<Self>> {
         let summary = daemon.build_session_summary().await;
-        let locale = daemon.state.lock().await.language.clone();
+        let (locale, theme, auto_connect_last) = {
+            let st = daemon.state.lock().await;
+            (st.language.clone(), st.theme.clone(), st.auto_connect_last)
+        };
         let tray = Self {
             daemon,
             summary,
             locale,
+            theme,
+            system_dark: true,
+            auto_connect_last,
             runtime: tokio::runtime::Handle::current(),
         };
         match tray.assume_sni_available(true).spawn().await {
             Ok(handle) => {
+                spawn_color_scheme_watcher(bus.clone(), handle.clone());
                 tracing::info!("[hyperclixd] StatusNotifierItem tray online");
                 Some(handle)
             }
@@ -42,6 +58,29 @@ impl HyperClixTray {
 
     pub(crate) fn set_language(&mut self, pref: &str) {
         self.locale = i18n::resolve_locale(pref);
+    }
+
+    pub(crate) fn set_theme(&mut self, pref: &str) {
+        self.theme = match pref {
+            "dark" | "light" => pref.to_owned(),
+            _ => "system".into(),
+        };
+    }
+
+    pub(crate) fn set_system_dark(&mut self, dark: bool) {
+        self.system_dark = dark;
+    }
+
+    pub(crate) fn set_auto_connect_last(&mut self, enabled: bool) {
+        self.auto_connect_last = enabled;
+    }
+
+    fn resolved_dark(&self) -> bool {
+        match self.theme.as_str() {
+            "dark" => true,
+            "light" => false,
+            _ => self.system_dark,
+        }
     }
 
     fn t<'a>(&self, key: &'a str) -> &'a str {
@@ -74,7 +113,7 @@ impl Tray for HyperClixTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![render_tray_icon(self.summary.connected)]
+        tray_icons(self.resolved_dark(), self.summary.connected).to_vec()
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -137,6 +176,22 @@ impl Tray for HyperClixTray {
             MenuItem::Standard(StandardItem {
                 label: self.t("tray.openApp").into(),
                 activate: Box::new(|this: &mut Self| this.spawn_ui(actions::SHOW)),
+                ..Default::default()
+            }),
+            MenuItem::Checkmark(CheckmarkItem {
+                label: self.t("tray.autoConnectLast").into(),
+                checked: self.auto_connect_last,
+                activate: Box::new(|this: &mut Self| {
+                    let target = !this.auto_connect_last;
+                    this.auto_connect_last = target;
+                    let daemon = this.daemon.clone();
+                    this.runtime.spawn(async move {
+                        daemon.set_auto_connect_last_pref(target).await;
+                        if target {
+                            daemon.auto_connect_last().await;
+                        }
+                    });
+                }),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
@@ -237,68 +292,169 @@ async fn launch_or_activate_ui(daemon: &HyperClixDaemon, action: &str) {
     }
 }
 
-/// Render a high-contrast 32x32 ARGB32 smartphone + status dot icon visible on both
-/// light (e.g. KDE Breeze Light) and dark panels without external assets.
-fn render_tray_icon(connected: bool) -> Icon {
-    const SIZE: i32 = 32;
-    let mut data = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let set_px = |buf: &mut [u8], x: i32, y: i32, a: u8, r: u8, g: u8, b: u8| {
-        if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            buf[idx] = a;
-            buf[idx + 1] = r;
-            buf[idx + 2] = g;
-            buf[idx + 3] = b;
-        }
-    };
+/// Miuix `PhoneBackupRestore` symbol (Apache-2.0), rasterized at each exact
+/// tray size because StatusNotifierItem only carries ARGB32 pixmaps. Four
+/// variants cover light/dark panels and connected/disconnected status dots.
+const TRAY_SIZES: [i32; 6] = [22, 24, 32, 48, 64, 128];
+/// [light-disconnected, light-connected, dark-disconnected, dark-connected]
+const TRAY_PNGS: [[&[u8]; 6]; 4] = [
+    [
+        include_bytes!("../assets/tray-light-disconnected-22.png"),
+        include_bytes!("../assets/tray-light-disconnected-24.png"),
+        include_bytes!("../assets/tray-light-disconnected-32.png"),
+        include_bytes!("../assets/tray-light-disconnected-48.png"),
+        include_bytes!("../assets/tray-light-disconnected-64.png"),
+        include_bytes!("../assets/tray-light-disconnected-128.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-light-connected-22.png"),
+        include_bytes!("../assets/tray-light-connected-24.png"),
+        include_bytes!("../assets/tray-light-connected-32.png"),
+        include_bytes!("../assets/tray-light-connected-48.png"),
+        include_bytes!("../assets/tray-light-connected-64.png"),
+        include_bytes!("../assets/tray-light-connected-128.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-dark-disconnected-22.png"),
+        include_bytes!("../assets/tray-dark-disconnected-24.png"),
+        include_bytes!("../assets/tray-dark-disconnected-32.png"),
+        include_bytes!("../assets/tray-dark-disconnected-48.png"),
+        include_bytes!("../assets/tray-dark-disconnected-64.png"),
+        include_bytes!("../assets/tray-dark-disconnected-128.png"),
+    ],
+    [
+        include_bytes!("../assets/tray-dark-connected-22.png"),
+        include_bytes!("../assets/tray-dark-connected-24.png"),
+        include_bytes!("../assets/tray-dark-connected-32.png"),
+        include_bytes!("../assets/tray-dark-connected-48.png"),
+        include_bytes!("../assets/tray-dark-connected-64.png"),
+        include_bytes!("../assets/tray-dark-connected-128.png"),
+    ],
+];
 
-    // Solid dark-slate smartphone chassis (#1E232B) with crisp light rim (#E8EAED)
-    // and inner screen (#313A49) so it pops cleanly on both white and black panels.
-    for y in 2..=29 {
-        for x in 7..=24 {
-            let corner = (x == 7 || x == 24) && (y == 2 || y == 29);
-            if corner {
+static TRAY_ICONS: OnceLock<[Vec<Icon>; 4]> = OnceLock::new();
+
+fn icon_index(dark: bool, connected: bool) -> usize {
+    usize::from(dark) * 2 + usize::from(connected)
+}
+
+fn tray_icons(dark: bool, connected: bool) -> &'static [Icon] {
+    let icons = TRAY_ICONS.get_or_init(|| TRAY_PNGS.map(|pngs| decode_icons(&pngs)));
+    &icons[icon_index(dark, connected)]
+}
+
+fn decode_icons(pngs: &[&[u8]; 6]) -> Vec<Icon> {
+    TRAY_SIZES
+        .iter()
+        .zip(*pngs)
+        .map(|(&size, png)| {
+            let image = image::load_from_memory_with_format(png, image::ImageFormat::Png)
+                .expect("embedded tray icon must be a valid PNG")
+                .to_rgba8();
+            assert_eq!(
+                image.dimensions(),
+                (size as u32, size as u32),
+                "embedded tray icon must be {size}x{size}"
+            );
+            let mut data = Vec::with_capacity((size * size * 4) as usize);
+            for pixel in image.pixels() {
+                let [r, g, b, a] = pixel.0;
+                data.extend_from_slice(&[a, r, g, b]);
+            }
+            Icon {
+                width: size,
+                height: size,
+                data,
+            }
+        })
+        .collect()
+}
+
+const PORTAL_BUS: &str = "org.freedesktop.portal.Desktop";
+const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
+const PORTAL_INTERFACE: &str = "org.freedesktop.portal.Settings";
+const APPEARANCE_NAMESPACE: &str = "org.freedesktop.appearance";
+const COLOR_SCHEME_KEY: &str = "color-scheme";
+
+/// portal values: 0 = no preference, 1 = dark, 2 = light. Match the UI's
+/// `prefers-color-scheme: light` fallback: dark unless explicitly light.
+fn color_scheme_dark(value: &OwnedValue) -> Option<bool> {
+    Some(value.downcast_ref::<u32>().ok()? != 2)
+}
+
+/// Keep the tray glyph in sync with the desktop's light/dark appearance while
+/// the user's theme preference is `"system"`.
+fn spawn_color_scheme_watcher(bus: Connection, tray: ksni::Handle<HyperClixTray>) {
+    tokio::spawn(async move {
+        let Ok(proxy) = Proxy::new(&bus, PORTAL_BUS, PORTAL_PATH, PORTAL_INTERFACE).await else {
+            tracing::info!("[hyperclixd] color-scheme portal unavailable; tray uses dark fallback");
+            return;
+        };
+        if let Ok(value) = proxy
+            .call::<_, _, OwnedValue>("ReadOne", &(APPEARANCE_NAMESPACE, COLOR_SCHEME_KEY))
+            .await
+            && let Some(dark) = color_scheme_dark(&value)
+        {
+            tray.update(move |t| t.set_system_dark(dark)).await;
+        }
+        let Ok(mut stream) = proxy.receive_signal("SettingChanged").await else {
+            tracing::info!("[hyperclixd] color-scheme signal subscription failed");
+            return;
+        };
+        while let Some(signal) = stream.next().await {
+            let Ok((namespace, key, value)) =
+                signal.body().deserialize::<(String, String, OwnedValue)>()
+            else {
+                continue;
+            };
+            if namespace != APPEARANCE_NAMESPACE || key != COLOR_SCHEME_KEY {
                 continue;
             }
-            let on_rim = x == 7 || x == 24 || y == 2 || y == 29;
-            let on_bezel = x == 8 || x == 23 || y == 3 || y == 4 || y == 27 || y == 28;
-            if on_rim {
-                set_px(&mut data, x, y, 225, 232, 234, 237);
-            } else if on_bezel {
-                set_px(&mut data, x, y, 255, 30, 35, 43);
-            } else {
-                set_px(&mut data, x, y, 255, 49, 58, 73);
+            if let Some(dark) = color_scheme_dark(&value) {
+                tray.update(move |t| t.set_system_dark(dark)).await;
             }
         }
-    }
-    // Top speaker notch & bottom home gesture bar
-    for x in 13..=18 {
-        set_px(&mut data, x, 6, 200, 175, 184, 198);
-        set_px(&mut data, x, 24, 245, 240, 242, 245);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pixel(icon: &Icon, x: i32, y: i32) -> [u8; 4] {
+        let index = ((y * icon.width + x) * 4) as usize;
+        [
+            icon.data[index],
+            icon.data[index + 1],
+            icon.data[index + 2],
+            icon.data[index + 3],
+        ]
     }
 
-    // Status indicator dot in bottom-right corner (center 24, 24, radius 4.5)
-    let (dr, dg, db) = if connected {
-        (46u8, 204u8, 113u8) // Vivid emerald #2ECC71
-    } else {
-        (156u8, 163u8, 175u8) // Medium slate #9CA3AF
-    };
-    for y in 18..=30 {
-        for x in 18..=30 {
-            let dx = x - 24;
-            let dy = y - 24;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= 16 {
-                set_px(&mut data, x, y, 255, dr, dg, db);
-            } else if d2 <= 28 {
-                set_px(&mut data, x, y, 255, 24, 28, 35);
+    #[test]
+    fn tray_icons_cover_panel_sizes_as_argb() {
+        for &pngs in &TRAY_PNGS {
+            for (icon, &size) in decode_icons(&pngs).iter().zip(&TRAY_SIZES) {
+                assert_eq!((icon.width, icon.height), (size, size));
+                assert_eq!(icon.data.len(), (size * size * 4) as usize);
+                assert_eq!(pixel(icon, 0, 0)[0], 0, "canvas corner must stay transparent");
             }
         }
     }
 
-    Icon {
-        width: SIZE,
-        height: SIZE,
-        data,
+    #[test]
+    fn theme_and_connection_select_distinct_icons() {
+        let light_off = tray_icons(false, false);
+        let light_on = tray_icons(false, true);
+        let dark_on = tray_icons(true, true);
+        let index = TRAY_SIZES.iter().position(|&size| size == 32).unwrap();
+        assert_ne!(light_off[index].data, light_on[index].data);
+        assert_ne!(light_on[index].data, dark_on[index].data);
+
+        // Status dot centre in the 32px icon (SVG coordinates 1010,1075).
+        let dot = pixel(&light_on[index], 24, 25);
+        assert_eq!(dot, [255, 0x2E, 0xCC, 0x71], "connected dot must be emerald");
+        let dot = pixel(&light_off[index], 24, 25);
+        assert_eq!(dot, [255, 0x9C, 0xA3, 0xAF], "disconnected dot must be slate");
     }
 }

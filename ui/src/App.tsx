@@ -98,7 +98,7 @@ function ToastStack() {
       restartingDaemon: s.restartingDaemon,
     })),
   );
-  const { setReconnectPrompt, setMismatchDismissed, reconnectLast, restartDaemon } =
+  const { setReconnectPrompt, setMismatchDismissed, reconnectRemembered, restartDaemon } =
     useAppStore.getState();
   const toasts = useLiveStore((s) => s.toasts);
 
@@ -150,7 +150,7 @@ function ToastStack() {
               type="button"
               onClick={() => {
                 setReconnectPrompt(null);
-                void reconnectLast();
+                void reconnectRemembered();
               }}
               className="ln-btn-primary px-2.5 py-1 text-[11px]"
             >
@@ -194,6 +194,7 @@ function MainApp() {
     accounts,
     activeAccount,
     session,
+    devices,
     interfaces,
     wifiInterfaces,
     apps,
@@ -209,6 +210,7 @@ function MainApp() {
       accounts: s.accounts,
       activeAccount: s.activeAccount,
       session: s.session,
+      devices: s.devices,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
       apps: s.apps,
@@ -236,6 +238,8 @@ function MainApp() {
     switchAccount,
     refreshCert,
     removeAccount,
+    selectDevice,
+    setAddDeviceOpen,
   } = useAppStore.getState();
 
   if (!config) {
@@ -284,6 +288,12 @@ function MainApp() {
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         session={session}
+        devices={devices}
+        onSelectDevice={(id) => void selectDevice(id)}
+        onAddDevice={() => {
+          setActiveTab('dashboard');
+          setAddDeviceOpen(true);
+        }}
         accounts={accounts}
         activeAccount={activeAccount}
         relayState={relayState}

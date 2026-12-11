@@ -122,6 +122,7 @@ impl Session {
                 commands,
                 events,
                 peer_short: Mutex::new(String::new()),
+                peer_name: Mutex::new(String::new()),
                 peer_lan: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
                 region: Mutex::new(region),
@@ -537,6 +538,33 @@ impl Session {
     }
     pub fn peer_short_id(&self) -> String {
         self.inner.peer_short.lock().unwrap().clone()
+    }
+    /// Device name the peer reported during the handshake; empty until it has
+    /// identified itself.
+    pub fn peer_name(&self) -> String {
+        self.inner.peer_name.lock().unwrap().clone()
+    }
+    /// Name to show in the UI: the peer's own name when known, otherwise the
+    /// short key id (never empty for a live session).
+    pub fn peer_display_name(&self) -> String {
+        let name = self.peer_name();
+        if name.is_empty() {
+            self.peer_short_id()
+        } else {
+            name
+        }
+    }
+    /// Record the peer's self-reported name once. The first announcement wins
+    /// so later syncs cannot rename an established device.
+    pub(crate) fn set_peer_name_if_unset(&self, raw: &str) {
+        let name = raw.trim();
+        if name.is_empty() {
+            return;
+        }
+        let mut slot = self.inner.peer_name.lock().unwrap();
+        if slot.is_empty() {
+            *slot = name.to_owned();
+        }
     }
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
         self.inner.peer_lan.lock().unwrap().clone()

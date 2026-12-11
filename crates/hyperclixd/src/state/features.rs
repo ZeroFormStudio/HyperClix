@@ -169,7 +169,7 @@ impl HyperClixDaemon {
         if !enabled {
             let (clip, bridge) = {
                 let mut st = self.state.lock().await;
-                match st.active.as_mut() {
+                match st.selected_mut() {
                     Some(active) => (active.clipboard.take(), active.clipboard_bridge.take()),
                     None => (None, None),
                 }
@@ -185,9 +185,11 @@ impl HyperClixDaemon {
         }
         let (session, expected_session_id) = {
             let st = self.state.lock().await;
+            let expected_session_id = st
+                .selected_id()
+                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
             let active = st
-                .active
-                .as_ref()
+                .selected()
                 .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
             if active.clipboard.is_some() {
                 return Ok(());
@@ -196,18 +198,15 @@ impl HyperClixDaemon {
                 .session
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
-            (session, st.session_id)
+            (session, expected_session_id)
         };
         let cache = paths::clipboard_cache_dir();
         let clip = Clipboard::open_with_cache(&session, &cache).await?;
         let native = ClipboardBridge::prepare_native(self).await;
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active)
-                    if session_id == expected_session_id && active.clipboard.is_none() =>
-                {
+            match st.session_mut(expected_session_id) {
+                Some(active) if active.clipboard.is_none() => {
                     let bridge = ClipboardBridge::spawn(clip.clone(), native, self.clone(), cache);
                     active.clipboard = Some(clip);
                     active.clipboard_bridge = Some(bridge);
@@ -231,7 +230,7 @@ impl HyperClixDaemon {
         if !enabled {
             let (relay, task) = {
                 let mut st = self.state.lock().await;
-                match st.active.as_mut() {
+                match st.selected_mut() {
                     Some(active) => (active.relay.take(), active.relay_task.take()),
                     None => (None, None),
                 }
@@ -247,9 +246,11 @@ impl HyperClixDaemon {
         }
         let (session, expected_session_id) = {
             let st = self.state.lock().await;
+            let expected_session_id = st
+                .selected_id()
+                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
             let active = st
-                .active
-                .as_ref()
+                .selected()
                 .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
             if active.relay.is_some() {
                 return Ok(());
@@ -258,16 +259,15 @@ impl HyperClixDaemon {
                 .session
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
-            (session, st.session_id)
+            (session, expected_session_id)
         };
         let monitor = session.relay_monitor().await?;
         let mut rx = monitor.subscribe();
         let daemon = self.clone();
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active) if session_id == expected_session_id && active.relay.is_none() => {
+            match st.session_mut(expected_session_id) {
+                Some(active) if active.relay.is_none() => {
                     let relay_tag = Arc::new(());
                     let task_tag = relay_tag.clone();
                     let task = tokio::spawn(async move {
@@ -303,7 +303,7 @@ impl HyperClixDaemon {
                         }
                         let cleared = {
                             let mut st = daemon.state.lock().await;
-                            st.active.as_mut().and_then(|active| {
+                            st.sessions.values_mut().find_map(|active| {
                                 active
                                     .relay_task
                                     .as_ref()

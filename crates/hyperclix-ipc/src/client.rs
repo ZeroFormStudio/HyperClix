@@ -1,9 +1,9 @@
 //! Typed async Session D-Bus client for `hyperclixd` (`xyz.zeroform.HyperClix.Daemon`).
 use crate::{
     AccountSummary, BleDeviceDto, CameraStreamMeta, ClipboardHistoryEntry, DAEMON_BUS_NAME,
-    DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings, DeviceEndpointDto, EnvCheckDto,
-    InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo, RelayOpenResult, RelayStateDto,
-    ScreenInputDto, ScreenStreamMeta, SessionSummary,
+    DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings, DeviceEndpointDto, DeviceSession,
+    EnvCheckDto, InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo, RelayOpenResult,
+    RelayStateDto, ScreenInputDto, ScreenStreamMeta, SessionSummary,
 };
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -167,6 +167,8 @@ daemon_rpc! {
     json   scan_ble(timeout_secs: u64) -> Vec<BleDeviceDto> => "ScanBle";
     json   discover_lan(local_ip: &str, timeout_secs: u64) -> Vec<DeviceEndpointDto> => "DiscoverLan";
     json   session_info() -> SessionSummary => "SessionInfo";
+    json   sessions_list() -> Vec<DeviceSession> => "SessionsList";
+    json   select_session(session_id: u64) -> SessionSummary => "SelectSession";
     json   connect_lan(local_ip: &str, peer_ip: &str, port: u16, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectLan";
     json   connect_ble_to_lan(ble_address: &str, local_ip: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToLan";
     json   connect_ble_to_p2p(ble_address: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToP2p";
@@ -174,8 +176,8 @@ daemon_rpc! {
     unit   cancel_connect() -> () => "CancelConnect";
     json   upgrade_to_p2p(wifi_iface: &str) -> SessionSummary => "UpgradeToP2p";
     unit   disconnect() -> () => "Disconnect";
-    unit   set_clipboard_enabled(enabled: bool) -> () => "SetClipboardEnabled";
-    unit   send_clipboard_text(text: &str) -> () => "SendClipboardText";
+    unit   set_auto_connect_last(enabled: bool) -> () => "SetAutoConnectLast";
+    unit   set_clipboard_enabled(enabled: bool) -> () => "SetClipboardEnabled";    unit   send_clipboard_text(text: &str) -> () => "SendClipboardText";
     json   clipboard_history() -> Vec<ClipboardHistoryEntry> => "GetClipboardHistory";
     json   check_environment() -> EnvCheckDto => "CheckEnvironment";
     unit   trigger_ui_action(action: &str) -> () => "TriggerUiAction";

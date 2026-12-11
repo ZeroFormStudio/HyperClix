@@ -30,12 +30,14 @@ export function DashboardView() {
     receivedDir,
     relayState,
     clipboardHistory,
+    addDeviceOpen,
   } = useAppStore(
     useShallow((s) => ({
       config: s.config,
       debugMode: s.debugMode,
       activeAccount: s.activeAccount,
       session: s.session,
+      addDeviceOpen: s.addDeviceOpen,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
       selectedWifi: s.selectedWifi,
@@ -58,8 +60,9 @@ export function DashboardView() {
     connectBleLan,
     connectLan,
     cancelConnect,
-    reconnectLast,
-    forgetLastDevice,
+    reconnectRemembered,
+    connectRemembered,
+    forgetRememberedDevice,
     upgradeP2p,
     disconnect,
     openDesktop,
@@ -68,19 +71,20 @@ export function DashboardView() {
     sendFiles,
     openReceivedDir,
     setQrModalOpen,
+    setAddDeviceOpen,
   } = useAppStore.getState();
 
   if (!config) return null;
 
-  // Disconnected state: clean discovery & network options
-  if (!session.connected) {
+  // Disconnected state, or pairing an extra device on top of a live one.
+  if (!session.connected || addDeviceOpen) {
     const discovered = mergeDiscoveredDevices(lanDevices, bleDevices);
-    const lastDevice =
-      activeAccount &&
-      config.last_device &&
-      config.last_device.account_id === activeAccount.id
-        ? config.last_device
-        : null;
+    const rememberedDevices =
+      activeAccount === null
+        ? []
+        : (config.last_devices ?? []).filter(
+            (device) => device.account_id === activeAccount.id,
+          );
     const isPcProfile = activeAccount?.device_type === 4;
 
     return (
@@ -105,6 +109,15 @@ export function DashboardView() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            {addDeviceOpen && (
+              <button
+                type="button"
+                onClick={() => setAddDeviceOpen(false)}
+                className="ln-btn-sec px-2.5 py-1 text-xs"
+              >
+                {t('common.cancel')}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setNetworkOpen((v) => !v)}
@@ -122,7 +135,7 @@ export function DashboardView() {
           <ConnectionSetupCards
             debugMode={debugMode}
             activeAccount={activeAccount}
-            lastDevice={lastDevice}
+            rememberedDevices={rememberedDevices}
             isPcProfile={isPcProfile}
             networkOpen={networkOpen}
             interfaces={interfaces}
@@ -135,8 +148,9 @@ export function DashboardView() {
             onConnectBleP2p={(address, name) => void connectBleP2p(address, name)}
             onConnectBleLan={(address, name) => void connectBleLan(address, name)}
             onConnectLan={(ip, port, name, localIp) => void connectLan(ip, port, name, localIp)}
-            onReconnectLast={() => void reconnectLast()}
-            onForgetLastDevice={forgetLastDevice}
+            onReconnectAll={() => void reconnectRemembered()}
+            onConnectRemembered={(device) => void connectRemembered(device)}
+            onForgetRemembered={forgetRememberedDevice}
             onOpenQrLogin={() => setQrModalOpen(true)}
           />
 
@@ -236,6 +250,7 @@ export function DashboardView() {
 
         <QuickFeatureCards
           receivedDir={receivedDir}
+          peerName={session.peer_name}
           clipboardEnabled={session.clipboard_enabled}
           latestClipboard={clipboardHistory[0] ?? null}
           onSendFiles={(paths) => void sendFiles(paths)}

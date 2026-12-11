@@ -28,6 +28,7 @@ export type { RelayStateDto } from './RelayStateDto';
 export type { ScreenConfigDto } from './ScreenConfigDto';
 export type { ScreenConfigEventPayload } from './ScreenConfigEventPayload';
 export type { ScreenStreamMeta } from './ScreenStreamMeta';
+export type { DeviceSession } from './DeviceSession';
 export type { SessionSummary } from './SessionSummary';
 export type { TransferEventDto } from './TransferEventDto';
 export type { TransferFileInfoDto } from './TransferFileInfoDto';

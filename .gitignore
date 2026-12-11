@@ -23,3 +23,6 @@ ui/node_modules/
 ui/dist/
 ui/*.tsbuildinfo
 crates/hyperclix-ui/gen/schemas/
+
+# Local agent workspace (session memory, scratch).
+.workbuddy/

@@ -17,6 +17,10 @@ struct StdioRequest {
     ssid: String,
     password: String,
     client_ip: Option<Ipv4Addr>,
+    #[serde(default)]
+    server_mac: Option<String>,
+    #[serde(default)]
+    channel: Option<u32>,
     timeout_ms: u64,
 }
 
@@ -78,6 +82,8 @@ async fn run_session(nl: &rtnetlink::Handle) -> Result<()> {
     let request: StdioRequest =
         serde_json::from_str(&line).context("failed to parse P2P join request JSON")?;
     validate_params(&request.station, &request.ssid, &request.password)?;
+    let server_mac = request.server_mac.as_deref().unwrap_or_default();
+    let channel = request.channel.unwrap_or(0);
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -93,6 +99,8 @@ async fn run_session(nl: &rtnetlink::Handle) -> Result<()> {
                 ssid: &request.ssid,
                 password: &request.password,
                 client_ip: request.client_ip,
+                server_mac,
+                channel,
                 timeout_ms: request.timeout_ms,
             },
         ) => res?,

@@ -131,8 +131,18 @@ async fn main() -> Result<()> {
         }
     });
 
-    if let Some(handle) = tray::HyperClixTray::spawn(daemon.clone()).await {
+    if let Some(handle) = tray::HyperClixTray::spawn(daemon.clone(), &bus).await {
         daemon.state.lock().await.tray = Some(handle);
+    }
+
+    // Give the daemon (BLE/LAN stacks + account identity) a moment to settle,
+    // then reconnect the remembered device when the user enabled auto-connect.
+    {
+        let auto_daemon = daemon.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            auto_daemon.auto_connect_last().await;
+        });
     }
 
     tracing::info!(

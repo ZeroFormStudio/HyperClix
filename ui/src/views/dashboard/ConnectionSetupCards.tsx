@@ -7,7 +7,8 @@ import { useI18n } from '../../lib/i18n';
 interface ConnectionSetupCardsProps {
   debugMode: boolean;
   activeAccount: AccountSummary | null;
-  lastDevice: LastDeviceConfig | null;
+  /** Phones remembered for this account, most recent first. */
+  rememberedDevices: LastDeviceConfig[];
   isPcProfile: boolean;
   networkOpen: boolean;
   interfaces: InterfaceDto[];
@@ -20,15 +21,19 @@ interface ConnectionSetupCardsProps {
   onConnectBleP2p: (address: string, name?: string) => void;
   onConnectBleLan: (address: string, name?: string) => void;
   onConnectLan: (peerIp: string, port: number, name?: string, localIp?: string) => void;
-  onReconnectLast: () => void;
-  onForgetLastDevice: () => void;
+  /** Reconnect every remembered device at once. */
+  onReconnectAll: () => void;
+  /** Reconnect one remembered device. */
+  onConnectRemembered: (device: LastDeviceConfig) => void;
+  /** Forget one remembered device. */
+  onForgetRemembered: (device: LastDeviceConfig) => void;
   onOpenQrLogin: () => void;
 }
 
 export function ConnectionSetupCards({
   debugMode,
   activeAccount,
-  lastDevice,
+  rememberedDevices,
   isPcProfile,
   networkOpen,
   interfaces,
@@ -41,8 +46,9 @@ export function ConnectionSetupCards({
   onConnectBleP2p,
   onConnectBleLan,
   onConnectLan,
-  onReconnectLast,
-  onForgetLastDevice,
+  onReconnectAll,
+  onConnectRemembered,
+  onForgetRemembered,
   onOpenQrLogin,
 }: ConnectionSetupCardsProps) {
   const { t } = useI18n();
@@ -73,76 +79,116 @@ export function ConnectionSetupCards({
         </div>
       )}
 
-      {lastDevice && (
-        <div className="ln-card p-3.5 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <div
-              className="w-8 h-8 rounded-[6px] flex items-center justify-center shrink-0"
-              style={{ background: 'var(--hc-sub)', border: '1px solid var(--hc-border)' }}
-            >
-              <History size={14} style={{ color: 'var(--hc-text-muted)' }} />
-            </div>
-            <div className="min-w-0">
-              <div className="text-[13px] font-medium truncate">
-                {lastDevice.name || lastDevice.ble_address || lastDevice.lan_ip}
-              </div>
+      {rememberedDevices.length > 0 && (
+        <div className="ln-card divide-y divide-[var(--hc-border)]">
+          <div className="p-3.5 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
               <div
-                className="text-[11px] font-mono tabular mt-0.5 truncate"
-                style={{ color: 'var(--hc-text-subtle)' }}
+                className="w-8 h-8 rounded-[6px] flex items-center justify-center shrink-0"
+                style={{ background: 'var(--hc-sub)', border: '1px solid var(--hc-border)' }}
               >
-                {t('dashboard.lastConnected')} ·{' '}
-                {lastDevice.lan_ip && lastDevice.lan_port
-                  ? `${t('dashboard.lanPreferred', { ip: lastDevice.lan_ip, port: lastDevice.lan_port })}${lastDevice.ble_address ? ` · ${t('common.ble')} ${lastDevice.ble_address}` : ''}`
-                  : lastDevice.ble_address ||
-                    (lastDevice.lan_ip
-                      ? `${lastDevice.lan_ip}${lastDevice.lan_port ? `:${lastDevice.lan_port}` : ''}`
-                      : '')}
+                <History size={14} style={{ color: 'var(--hc-text-muted)' }} />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[13px] font-medium truncate">
+                  {t('dashboard.rememberedDevices', { count: rememberedDevices.length })}
+                </div>
+                <div
+                  className="text-[11px] truncate"
+                  style={{ color: 'var(--hc-text-subtle)' }}
+                >
+                  {t('dashboard.rememberedDevicesHint')}
+                </div>
               </div>
             </div>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {debugMode && lastDevice.ble_address && (
-              <>
-                <button
-                  type="button"
-                  disabled={connecting}
-                  onClick={() => onConnectBleLan(lastDevice.ble_address!, lastDevice.name)}
-                  className="ln-btn-sec px-2.5 py-1.5 text-xs flex items-center gap-1"
-                >
-                  <Wifi size={12} />
-                  <span>BLE → LAN</span>
-                </button>
-                {isPcProfile && (
-                  <button
-                    type="button"
-                    disabled={connecting || !selectedWifi}
-                    onClick={() => onConnectBleP2p(lastDevice.ble_address!, lastDevice.name)}
-                    className="ln-btn-sec px-2.5 py-1.5 text-xs"
-                  >
-                    BLE → P2P
-                  </button>
-                )}
-              </>
-            )}
             <button
               type="button"
               disabled={connecting}
-              onClick={onReconnectLast}
-              className="ln-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+              onClick={onReconnectAll}
+              className="ln-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5 shrink-0"
             >
-              <span>{t('dashboard.oneClickReconnect')}</span>
+              <span>{t('dashboard.reconnectAll')}</span>
               <ArrowRight size={12} />
             </button>
-            <button
-              type="button"
-              disabled={connecting}
-              onClick={onForgetLastDevice}
-              className="ln-icon-btn"
-              title={t('dashboard.forgetDevice')}
-            >
-              <X size={13} />
-            </button>
           </div>
+
+          {rememberedDevices.map((device, index) => {
+            const address =
+              [
+                device.lan_ip && device.lan_port
+                  ? `${device.lan_ip}:${device.lan_port}`
+                  : device.lan_ip,
+                device.ble_address ? `${t('common.ble')} ${device.ble_address}` : null,
+              ]
+                .filter(Boolean)
+                .join(' · ') || t('dashboard.lastConnected');
+            return (
+              <div
+                key={`${device.ble_address ?? ''}|${device.lan_ip ?? ''}|${index}`}
+                className="p-3 flex items-center justify-between gap-3"
+              >
+                <div className="flex items-center gap-3 min-w-0">
+                  <div
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                    style={{ background: 'var(--hc-text-subtle)', opacity: 0.6 }}
+                  />
+                  <div className="min-w-0">
+                    <div className="text-[13px] font-medium truncate">
+                      {device.name || device.ble_address || device.lan_ip}
+                    </div>
+                    <div
+                      className="text-[11px] font-mono tabular truncate"
+                      style={{ color: 'var(--hc-text-subtle)' }}
+                    >
+                      {address}
+                    </div>
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {debugMode && device.ble_address && (
+                    <>
+                      <button
+                        type="button"
+                        disabled={connecting}
+                        onClick={() => onConnectBleLan(device.ble_address!, device.name)}
+                        className="ln-btn-sec px-2.5 py-1 text-xs flex items-center gap-1"
+                      >
+                        <Wifi size={12} />
+                        <span>BLE → LAN</span>
+                      </button>
+                      {isPcProfile && (
+                        <button
+                          type="button"
+                          disabled={connecting || !selectedWifi}
+                          onClick={() => onConnectBleP2p(device.ble_address!, device.name)}
+                          className="ln-btn-sec px-2.5 py-1 text-xs"
+                        >
+                          BLE → P2P
+                        </button>
+                      )}
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => onConnectRemembered(device)}
+                    className="ln-btn-sec px-2.5 py-1 text-xs"
+                  >
+                    {t('common.connect')}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={connecting}
+                    onClick={() => onForgetRemembered(device)}
+                    className="ln-icon-btn"
+                    title={t('dashboard.forgetDevice')}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       )}
 

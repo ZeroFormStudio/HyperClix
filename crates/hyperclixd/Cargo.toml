@@ -13,6 +13,7 @@ hyperclix-media = { path = "../hyperclix-media", default-features = false }
 
 anyhow.workspace = true
 clap.workspace = true
+futures-util.workspace = true
 image.workspace = true
 ksni.workspace = true
 libc.workspace = true

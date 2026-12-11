@@ -4,8 +4,8 @@ use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use hyperclix_ipc::{
     ClipboardContentDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
-    DAEMON_OBJECT_PATH, DaemonClient, LogEntryDto, RelayEventDto, ScreenConfigDto, SessionSummary,
-    TransferEventDto, actions, events, process, signals,
+    DAEMON_OBJECT_PATH, DaemonClient, DeviceSession, LogEntryDto, RelayEventDto, ScreenConfigDto,
+    SessionSummary, TransferEventDto, actions, events, process, signals,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{sync::Arc, time::Duration};
@@ -135,6 +135,9 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
         signals::SESSION_STATE_CHANGED => {
             forward_json_signal::<SessionSummary>(app, signal, events::SESSION_STATE);
         }
+        signals::SESSIONS_CHANGED => {
+            forward_json_signal::<Vec<DeviceSession>>(app, signal, events::SESSIONS);
+        }
         signals::CLIPBOARD_CONTENT_RECEIVED => {
             forward_json_signal::<ClipboardContentDto>(app, signal, events::CLIPBOARD_CONTENT);
         }
@@ -188,6 +191,14 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
 }
 
 async fn handle_ui_action(app: &AppHandle, action: String) {
+    if action == actions::RELOAD_CONFIG {
+        let cfg = crate::config::load_config();
+        if let Some(state) = app.try_state::<crate::commands::UiState>() {
+            *state.config.lock().await = cfg.clone();
+        }
+        let _ = app.emit(events::CONFIG_UPDATED, &cfg);
+        return;
+    }
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.unminimize();
         let _ = main_win.show();

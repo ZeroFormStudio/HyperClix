@@ -34,6 +34,10 @@ struct HelperRequest<'a> {
     ssid: &'a str,
     password: &'a str,
     client_ip: Option<Ipv4Addr>,
+    /// GO BSSID (interface address) from the phone offer; empty when unknown.
+    server_mac: &'a str,
+    /// GO operating channel number; `0` when unknown.
+    channel: u32,
     timeout_ms: u64,
 }
 
@@ -276,15 +280,7 @@ impl UpgradeClient {
         );
         let timeout_ms = timeout.as_millis().clamp(5_000, 60_000) as u64;
         // Prefer installed non-root System D-Bus service `xyz.zeroform.HyperClix.P2P`.
-        match try_join_via_daemon(
-            &self.station,
-            &group.ssid,
-            &group.password,
-            group.client_ip,
-            timeout_ms,
-        )
-        .await
-        {
+        match try_join_via_daemon(&self.station, group, timeout_ms).await {
             DaemonJoinOutcome::Joined(direct, local_ip) => {
                 tracing::info!(
                     "[direct] link=direct concurrent P2P GC ready via hyperclix-p2pd: vif={} local_ip={local_ip} endpoint={}",
@@ -334,6 +330,8 @@ impl UpgradeClient {
             ssid: &group.ssid,
             password: &group.password,
             client_ip: group.client_ip,
+            server_mac: &group.server_mac,
+            channel: group.channel,
             timeout_ms,
         };
         let mut payload = serde_json::to_string(&req)?;
@@ -446,9 +444,7 @@ enum DaemonJoinOutcome {
 
 async fn try_join_via_daemon(
     station: &str,
-    ssid: &str,
-    password: &str,
-    client_ip: Option<Ipv4Addr>,
+    group: &WifiGroup,
     timeout_ms: u64,
 ) -> DaemonJoinOutcome {
     let connection = match zbus::Connection::system().await {
@@ -466,11 +462,19 @@ async fn try_join_via_daemon(
         Ok(proxy) => proxy,
         Err(err) => return DaemonJoinOutcome::Unavailable(err.to_string()),
     };
-    let ip_arg = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
+    let ip_arg = group.client_ip.map(|ip| ip.to_string()).unwrap_or_default();
     match proxy
         .call::<_, _, (String, String, String)>(
             "Join",
-            &(station, ssid, password, ip_arg.as_str(), timeout_ms),
+            &(
+                station,
+                group.ssid.as_str(),
+                group.password.as_str(),
+                ip_arg.as_str(),
+                timeout_ms,
+                group.server_mac.as_str(),
+                group.channel,
+            ),
         )
         .await
     {
@@ -497,6 +501,9 @@ async fn try_join_via_daemon(
                     | "org.freedesktop.DBus.Error.Spawn.ExecFailed"
                     | "org.freedesktop.DBus.Error.Spawn.FileInvalid"
                     | "org.freedesktop.DBus.Error.Spawn.ServiceNotFound"
+                    // An older running daemon may still expose the pre-GO-hints
+                    // `Join` signature; retry through the freshly built helper.
+                    | "org.freedesktop.DBus.Error.InvalidArgs"
             ) =>
         {
             DaemonJoinOutcome::Unavailable(format!(

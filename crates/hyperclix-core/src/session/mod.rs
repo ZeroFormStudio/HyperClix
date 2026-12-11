@@ -142,6 +142,9 @@ struct SessionInner {
     commands: mpsc::Sender<Command>,
     events: broadcast::Sender<SessionEvent>,
     peer_short: Mutex<String>,
+    /// Self-reported peer device name, filled from the Physical/Networking
+    /// handshake. Stays empty when the peer does not announce one.
+    peer_name: Mutex<String>,
     peer_lan: Mutex<Option<PeerLanInfo>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,

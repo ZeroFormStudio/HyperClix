@@ -50,7 +50,7 @@ impl HyperClixDaemon {
     pub(super) async fn handle_remove_account(&self, id: &str) -> fdo::Result<()> {
         {
             let st = self.state.lock().await;
-            if st.active.is_some() {
+            if st.selected().is_some() {
                 return Err(fdo::Error::Failed(
                     "disconnect from phone before removing account".into(),
                 ));

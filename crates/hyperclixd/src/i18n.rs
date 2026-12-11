@@ -115,6 +115,7 @@ mod tests {
             "tray.phone",
             "tray.notConnected",
             "tray.openApp",
+            "tray.autoConnectLast",
             "tray.mirrorScreen",
             "tray.clipboardSync",
             "tray.appRelay",

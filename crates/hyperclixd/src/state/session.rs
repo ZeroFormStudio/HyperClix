@@ -22,16 +22,24 @@ impl HyperClixDaemon {
         cancelled: Option<&watch::Receiver<bool>>,
         connect_seq: Option<u64>,
     ) -> anyhow::Result<SessionSummary> {
-        let prev_session = {
-            let mut st = self.state.lock().await;
-            if is_connect_cancelled(cancelled, connect_seq, st.connect_seq) {
-                drop(st);
-                let _ = session.close().await;
-                return Err(anyhow::anyhow!("connection cancelled"));
-            }
-            st.take_session_if(None)
+        // A reconnect from the same peer replaces its previous session instead of
+        // adding a duplicate row to the device list.
+        let peer = session.peer_short_id();
+        let duplicate = {
+            let st = self.state.lock().await;
+            st.sessions
+                .iter()
+                .find(|(_, active)| {
+                    active
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.peer_short_id() == peer)
+                })
+                .map(|(id, _)| *id)
         };
-        if let Some(prev) = prev_session {
+        if let Some(id) = duplicate
+            && let Some(prev) = self.state.lock().await.take_session_if(Some(id))
+        {
             prev.close().await;
         }
 
@@ -40,8 +48,8 @@ impl HyperClixDaemon {
             if is_connect_cancelled(cancelled, connect_seq, st.connect_seq) {
                 Some(session)
             } else {
-                st.session_id = st.session_id.wrapping_add(1);
-                let watcher = self.spawn_session_watcher(&session, st.session_id);
+                let id = st.next_session_id();
+                let watcher = self.spawn_session_watcher(&session, id);
                 let (recv_stop, recv_stopped) = watch::channel(false);
                 self.spawn_mishare_receiver(
                     session.clone(),
@@ -49,7 +57,11 @@ impl HyperClixDaemon {
                     st.receive.subscribe(),
                     recv_stopped,
                 );
-                st.active = Some(ActiveSession::new(session, device_name, recv_stop, watcher));
+                st.sessions
+                    .insert(id, ActiveSession::new(session, device_name, recv_stop, watcher));
+                // The device that just connected becomes the one the feature
+                // views operate on.
+                st.selected = Some(id);
                 None
             }
         };
@@ -71,7 +83,7 @@ impl HyperClixDaemon {
                     Ok(SessionEvent::State(_)) => daemon.emit_session_state().await,
                     Ok(SessionEvent::Phase(phase)) => daemon.emit_phase(&phase).await,
                     Ok(SessionEvent::Disconnected(reason)) => {
-                        if daemon.state.lock().await.session_id == my_session_id {
+                        if daemon.state.lock().await.sessions.contains_key(&my_session_id) {
                             daemon
                                 .emit_error(&format!("session disconnected: {reason}"))
                                 .await;

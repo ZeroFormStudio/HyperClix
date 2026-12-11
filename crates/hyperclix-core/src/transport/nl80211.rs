@@ -2,8 +2,13 @@
 //!
 //! Reads `NL80211_CMD_GET_WIPHY` (`NL80211_ATTR_INTERFACE_COMBINATIONS`) directly from the
 //! kernel without spawning `iw` or requiring root privileges, so HyperClix can determine
-//! whether the wireless hardware supports concurrent `managed` interfaces (`hcp2p0` alongside
-//! the host's primary Wi-Fi station) or must restrict identity selection to `OTHER_PC (21)`.
+//! whether the wireless hardware can host a concurrent P2P interface alongside the host's
+//! primary Wi-Fi station (PC (4)) or must restrict identity selection to `OTHER_PC (21)`.
+//!
+//! Two valid combination shapes are recognised:
+//!   * `>= 2` concurrent `managed` (STA) VIFs — legacy path used by the original helper.
+//!   * `1` STA plus `1` `P2P_CLIENT`/`P2P_GO` VIF — the standard Wi-Fi Direct concurrency
+//!     declaration exposed by Realtek `rtw89` and most modern chipsets.
 
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -26,6 +31,8 @@ const NL80211_ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const NL80211_ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
 
 const NL80211_IFTYPE_STATION: u16 = 2;
+const NL80211_IFTYPE_P2P_CLIENT: u16 = 8;
+const NL80211_IFTYPE_P2P_GO: u16 = 9;
 const NL80211_IFACE_LIMIT_MAX: u16 = 1;
 const NL80211_IFACE_LIMIT_TYPES: u16 = 2;
 const NL80211_IFACE_COMB_LIMITS: u16 = 1;
@@ -37,26 +44,47 @@ pub struct WifiConcurrencyInfo {
     /// Maximum number of concurrent `managed` (`NL80211_IFTYPE_STATION`) interfaces
     /// permitted by the best local Wi-Fi hardware wiphy.
     pub max_managed_concurrent: u32,
-    /// Maximum concurrent channels reported alongside a multi-managed combination.
+    /// Maximum concurrent channels reported for the selected combination.
     pub max_channels: u32,
-    /// `true` iff hardware allows `>= 2` concurrent `managed` interfaces (required for
-    /// `PC (4)` concurrent `hcp2p0` Wi-Fi Direct without dropping host Wi-Fi).
+    /// `true` iff hardware can host a station plus a P2P entity concurrently
+    /// (either two `managed` interfaces or one `managed` + one P2P GC/GO),
+    /// which is required for `PC (4)` without dropping host Wi-Fi.
     pub supports_concurrent_p2p: bool,
     /// Human-readable summary suitable for onboarding & diagnostics.
     pub detail: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct WiphyConcurrency {
     max_managed: u32,
+    max_p2p: u32,
+    max_total: u32,
     max_channels: u32,
 }
 
 impl WiphyConcurrency {
     const ONE: Self = Self {
         max_managed: 1,
+        max_p2p: 0,
+        max_total: 1,
         max_channels: 1,
     };
+
+    /// True when a station can stay associated while a P2P VIF is added.
+    fn can_host_station_and_p2p(self) -> bool {
+        self.max_managed >= 1 && self.max_p2p >= 1 && self.max_total >= 2
+    }
+
+    /// Rank wiphy combinations: prefer those that actually enable concurrent P2P,
+    /// then richer channel / interface capacity for diagnostics.
+    fn score(self) -> (bool, u32, u32, u32) {
+        (
+            self.max_managed >= 2 || self.can_host_station_and_p2p(),
+            self.max_channels,
+            self.max_total,
+            self.max_managed.max(self.max_p2p),
+        )
+    }
 }
 
 /// Probe hardware Wi-Fi interface concurrency for the host's physical wireless interfaces.
@@ -91,25 +119,33 @@ pub fn probe_wifi_concurrency(wifi_interfaces: &[String]) -> WifiConcurrencyInfo
         }
     };
 
-    let best = all_wiphys
-        .iter()
-        .filter(|(idx, _)| phy_indices.is_empty() || phy_indices.contains(idx))
-        .map(|(_, info)| *info)
-        .max()
-        .or_else(|| all_wiphys.values().copied().max())
-        .unwrap_or(WiphyConcurrency::ONE)
-        .max(WiphyConcurrency::ONE);
+    let mut best = WiphyConcurrency::ONE;
+    for (idx, info) in &all_wiphys {
+        if phy_indices.is_empty() || phy_indices.contains(idx) {
+            if info.score() > best.score() {
+                best = *info;
+            }
+        }
+    }
 
-    let supports_concurrent_p2p = best.max_managed >= 2;
-    let detail = if supports_concurrent_p2p {
+    let supports_concurrent_p2p = best.max_managed >= 2 || best.can_host_station_and_p2p();
+    let detail = if best.max_managed >= 2 {
         format!(
             "{ifaces} · Supports {m} concurrent managed interfaces (up to {c} channels, PC concurrent P2P supported)",
             m = best.max_managed,
             c = best.max_channels.max(1)
         )
+    } else if best.can_host_station_and_p2p() {
+        format!(
+            "{ifaces} · Supports station + P2P concurrency (managed={m}, p2p={p}, interfaces={t}, channels={c}; PC P2P supported)",
+            m = best.max_managed,
+            p = best.max_p2p,
+            t = best.max_total,
+            c = best.max_channels.max(1)
+        )
     } else {
         format!(
-            "{ifaces} · Hardware supports only {m} managed interface(s); use OTHER_PC (21) for MiShare compatibility",
+            "{ifaces} · Hardware supports only {m} managed interface(s) and no concurrent P2P; use OTHER_PC (21) for MiShare compatibility",
             m = best.max_managed
         )
     };
@@ -282,7 +318,10 @@ fn query_all_wiphys() -> io::Result<BTreeMap<u32, WiphyConcurrency>> {
             if let Some(idx) = wiphy_idx {
                 let entry = results.entry(idx).or_insert(WiphyConcurrency::ONE);
                 if let Some(comb) = comb_nla {
-                    *entry = (*entry).max(parse_interface_combinations(comb.value()));
+                    let parsed = parse_interface_combinations(comb.value());
+                    if parsed.score() > entry.score() {
+                        *entry = parsed;
+                    }
                 }
             }
             false
@@ -291,9 +330,13 @@ fn query_all_wiphys() -> io::Result<BTreeMap<u32, WiphyConcurrency>> {
     Ok(results)
 }
 
-fn parse_managed_limit(limit_bytes: &[u8]) -> u32 {
+/// Parse a single `NL80211_IFACE_LIMIT_*` entry into `(managed, p2p)` capacities.
+/// The `NL80211_IFACE_LIMIT_TYPES` attribute is a set of NLA *types* whose kind is
+/// the iftype number and whose payload is empty.
+fn parse_limit(limit_bytes: &[u8]) -> (u32, u32) {
     let mut limit_max = 0u32;
     let mut has_managed = false;
+    let mut has_p2p = false;
     for field in NlasIterator::new(limit_bytes).flatten() {
         match field.kind() {
             NL80211_IFACE_LIMIT_MAX => {
@@ -302,24 +345,32 @@ fn parse_managed_limit(limit_bytes: &[u8]) -> u32 {
                 }
             }
             NL80211_IFACE_LIMIT_TYPES => {
-                has_managed = NlasIterator::new(field.value())
-                    .flatten()
-                    .any(|t| t.kind() == NL80211_IFTYPE_STATION);
+                for iftype in NlasIterator::new(field.value()).flatten() {
+                    match iftype.kind() {
+                        NL80211_IFTYPE_STATION => has_managed = true,
+                        NL80211_IFTYPE_P2P_CLIENT | NL80211_IFTYPE_P2P_GO => has_p2p = true,
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
     }
-    if has_managed { limit_max } else { 0 }
+    (
+        if has_managed { limit_max } else { 0 },
+        if has_p2p { limit_max } else { 0 },
+    )
 }
 
 /// Parse nested `NL80211_ATTR_INTERFACE_COMBINATIONS` payload into max concurrent
-/// `NL80211_IFTYPE_STATION` (`managed`) interfaces and associated channel count.
+/// managed (STA) and P2P interfaces plus the associated channel count.
 fn parse_interface_combinations(bytes: &[u8]) -> WiphyConcurrency {
     let mut best = WiphyConcurrency::ONE;
     for comb in NlasIterator::new(bytes).flatten() {
         let mut max_total = 0u32;
         let mut num_channels = 1u32;
-        let mut managed_limit_sum = 0u32;
+        let mut managed_sum = 0u32;
+        let mut p2p_sum = 0u32;
         for field in NlasIterator::new(comb.value()).flatten() {
             match field.kind() {
                 NL80211_IFACE_COMB_MAXNUM => {
@@ -334,22 +385,30 @@ fn parse_interface_combinations(bytes: &[u8]) -> WiphyConcurrency {
                 }
                 NL80211_IFACE_COMB_LIMITS => {
                     for limit in NlasIterator::new(field.value()).flatten() {
-                        managed_limit_sum =
-                            managed_limit_sum.saturating_add(parse_managed_limit(limit.value()));
+                        let (managed, p2p) = parse_limit(limit.value());
+                        managed_sum = managed_sum.saturating_add(managed);
+                        p2p_sum = p2p_sum.saturating_add(p2p);
                     }
                 }
                 _ => {}
             }
         }
-        let max_managed = if max_total > 0 {
-            managed_limit_sum.min(max_total)
+        let total = if max_total > 0 {
+            max_total
         } else {
-            managed_limit_sum
+            managed_sum.saturating_add(p2p_sum)
         };
-        best = best.max(WiphyConcurrency {
-            max_managed,
+        let managed = managed_sum.min(total);
+        let p2p = p2p_sum.min(total.saturating_sub(managed));
+        let candidate = WiphyConcurrency {
+            max_managed: managed,
+            max_p2p: p2p,
+            max_total: total,
             max_channels: num_channels.max(1),
-        });
+        };
+        if candidate.score() > best.score() {
+            best = candidate;
+        }
     }
     best
 }
@@ -358,13 +417,27 @@ fn parse_interface_combinations(bytes: &[u8]) -> WiphyConcurrency {
 mod tests {
     use super::*;
 
-    fn build_combination(managed_max: u32, total_max: u32, num_channels: u32) -> Vec<u8> {
-        let types = encode_nlas(&[DefaultNla::new(NL80211_IFTYPE_STATION, Vec::new())]);
-        let limit = encode_nlas(&[
-            DefaultNla::new(NL80211_IFACE_LIMIT_MAX, managed_max.to_ne_bytes().to_vec()),
+    fn build_limit(max: u32, iftypes: &[u16]) -> Vec<u8> {
+        let types = encode_nlas(
+            &iftypes
+                .iter()
+                .map(|t| DefaultNla::new(*t, Vec::new()))
+                .collect::<Vec<_>>(),
+        );
+        encode_nlas(&[
+            DefaultNla::new(NL80211_IFACE_LIMIT_MAX, max.to_ne_bytes().to_vec()),
             DefaultNla::new(NL80211_IFACE_LIMIT_TYPES, types),
-        ]);
-        let limits = encode_nlas(&[DefaultNla::new(1, limit)]);
+        ])
+    }
+
+    fn build_combination(limits: &[Vec<u8>], total_max: u32, num_channels: u32) -> Vec<u8> {
+        let limits = encode_nlas(
+            &limits
+                .iter()
+                .enumerate()
+                .map(|(i, l)| DefaultNla::new(i as u16 + 1, l.clone()))
+                .collect::<Vec<_>>(),
+        );
         let comb = encode_nlas(&[
             DefaultNla::new(NL80211_IFACE_COMB_LIMITS, limits),
             DefaultNla::new(NL80211_IFACE_COMB_MAXNUM, total_max.to_ne_bytes().to_vec()),
@@ -378,18 +451,73 @@ mod tests {
 
     #[test]
     fn parses_single_and_multi_managed_combinations() {
-        let parsed_single = parse_interface_combinations(&build_combination(1, 2, 1));
-        assert_eq!(parsed_single, WiphyConcurrency::ONE);
+        let single = build_combination(
+            &[build_limit(1, &[NL80211_IFTYPE_STATION])],
+            2,
+            1,
+        );
+        let parsed_single = parse_interface_combinations(&single);
+        assert_eq!(parsed_single.max_managed, 1);
+        assert_eq!(parsed_single.max_p2p, 0);
+        assert!(!parsed_single.can_host_station_and_p2p());
 
-        let parsed_dual = parse_interface_combinations(&build_combination(2, 3, 2));
-        assert_eq!(parsed_dual.max_managed, 2);
-        assert_eq!(parsed_dual.max_channels, 2);
+        let dual = build_combination(
+            &[build_limit(2, &[NL80211_IFTYPE_STATION])],
+            3,
+            2,
+        );
+        let parsed = parse_interface_combinations(&dual);
+        assert_eq!(parsed.max_managed, 2);
+        assert_eq!(parsed.max_channels, 2);
 
         // Total cap constrains managed limit even if limit says 3.
-        assert_eq!(
-            parse_interface_combinations(&build_combination(3, 1, 1)).max_managed,
-            1
+        let capped = build_combination(&[build_limit(3, &[NL80211_IFTYPE_STATION])], 1, 1);
+        assert_eq!(parse_interface_combinations(&capped).max_managed, 1);
+    }
+
+    #[test]
+    fn parses_rtw89_station_plus_p2p_combination() {
+        // Realtek RTL8852CE (rtw89_8852ce):
+        //   #{ managed } <= 1, #{ P2P-client, P2P-GO } <= 1, total <= 2, #channels <= 2
+        let comb = build_combination(
+            &[
+                build_limit(1, &[NL80211_IFTYPE_STATION]),
+                build_limit(
+                    1,
+                    &[NL80211_IFTYPE_P2P_CLIENT, NL80211_IFTYPE_P2P_GO],
+                ),
+            ],
+            2,
+            2,
         );
+        let parsed = parse_interface_combinations(&comb);
+        assert_eq!(parsed.max_managed, 1);
+        assert_eq!(parsed.max_p2p, 1);
+        assert_eq!(parsed.max_total, 2);
+        assert_eq!(parsed.max_channels, 2);
+        assert!(parsed.can_host_station_and_p2p());
+    }
+
+    #[test]
+    fn prefers_station_plus_p2p_over_managed_only_combination() {
+        let managed_only = build_combination(
+            &[build_limit(1, &[NL80211_IFTYPE_STATION])],
+            1,
+            1,
+        );
+        let with_p2p = build_combination(
+            &[
+                build_limit(1, &[NL80211_IFTYPE_STATION]),
+                build_limit(1, &[NL80211_IFTYPE_P2P_GO]),
+            ],
+            2,
+            2,
+        );
+        let mut bytes = managed_only;
+        bytes.extend_from_slice(&with_p2p);
+        let parsed = parse_interface_combinations(&bytes);
+        assert!(parsed.can_host_station_and_p2p());
+        assert_eq!(parsed.max_p2p, 1);
     }
 
     #[test]

@@ -19,6 +19,7 @@ import {
 import {
   formatLinkBadge,
   type AccountSummary,
+  type DeviceSession,
   type RelayStateDto,
   type SessionSummary,
 } from '../lib/api';
@@ -37,6 +38,9 @@ interface SidebarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   session: SessionSummary;
+  devices: DeviceSession[];
+  onSelectDevice: (sessionId: number) => void;
+  onAddDevice: () => void;
   accounts: AccountSummary[];
   activeAccount: AccountSummary | null;
   relayState: RelayStateDto;
@@ -53,6 +57,9 @@ export function Sidebar({
   activeTab,
   onSelectTab,
   session,
+  devices,
+  onSelectDevice,
+  onAddDevice,
   accounts,
   activeAccount,
   relayState,
@@ -269,25 +276,87 @@ export function Sidebar({
           <div className="space-y-0.5">
             {session.connected ? (
               <>
+                {devices.length > 1 ? (
+                  <div className="space-y-0.5">
+                    {devices.map((device) => (
+                      <button
+                        key={device.id}
+                        type="button"
+                        onClick={() => {
+                          if (!device.selected) void onSelectDevice(device.id);
+                        }}
+                        className="ln-nav justify-between"
+                        title={
+                          device.device_name ||
+                          device.session.peer_name ||
+                          t('common.deviceFallback')
+                        }
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <span
+                            className="w-1.5 h-1.5 rounded-full shrink-0"
+                            style={{
+                              background: device.selected
+                                ? 'var(--hc-success)'
+                                : 'var(--hc-text-dim, var(--hc-border))',
+                              opacity: device.selected ? 1 : 0.45,
+                            }}
+                          />
+                          <span
+                            className="truncate"
+                            style={{
+                              color: device.selected
+                                ? 'var(--hc-text)'
+                                : 'var(--hc-text-dim, var(--hc-text))',
+                              opacity: device.selected ? 1 : 0.7,
+                            }}
+                          >
+                            {device.device_name ||
+                              device.session.peer_name ||
+                              t('common.deviceFallback')}
+                          </span>
+                        </span>
+                        {device.selected ? (
+                          <Check size={12} className="shrink-0 opacity-70" />
+                        ) : (
+                          <span className="text-[10px] font-mono opacity-55 shrink-0">
+                            {formatLinkBadge(device.session.link_kind)}
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onSelectTab('dashboard')}
+                    className="ln-nav justify-between"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <span
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ background: 'var(--hc-success)' }}
+                      />
+                      <span className="truncate" style={{ color: 'var(--hc-text)' }}>
+                        {session.peer_name || t('common.deviceFallback')}
+                      </span>
+                    </span>
+                    {linkBadge && (
+                      <span className="text-[10px] font-mono opacity-55 shrink-0">
+                        {linkBadge}
+                      </span>
+                    )}
+                  </button>
+                )}
+
                 <button
                   type="button"
-                  onClick={() => onSelectTab('dashboard')}
-                  className="ln-nav justify-between"
+                  onClick={onAddDevice}
+                  className="ln-nav opacity-65 hover:opacity-100"
+                  title={t('sidebar.addDeviceHint')}
                 >
-                  <span className="flex items-center gap-2 min-w-0">
-                    <span
-                      className="w-1.5 h-1.5 rounded-full shrink-0"
-                      style={{ background: 'var(--hc-success)' }}
-                    />
-                    <span className="truncate" style={{ color: 'var(--hc-text)' }}>
-                      {session.peer_name || t('common.connectedPhone')}
-                    </span>
-                  </span>
-                  {linkBadge && (
-                    <span className="text-[10px] font-mono opacity-55 shrink-0">
-                      {linkBadge}
-                    </span>
-                  )}
+                  <Plus size={13.5} strokeWidth={1.75} className="shrink-0" />
+                  <span className="truncate">{t('sidebar.addDevice')}</span>
                 </button>
 
                 {relayLabel && (

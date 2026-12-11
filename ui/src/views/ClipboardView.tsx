@@ -20,6 +20,7 @@ export function ClipboardView({
 }: ClipboardViewProps) {
   const { t, locale } = useI18n();
   const [draft, setDraft] = useState('');
+  const deviceLabel = session.peer_name || t('common.deviceFallback');
 
   const handleSend = () => {
     const val = draft;
@@ -37,6 +38,15 @@ export function ClipboardView({
       >
         <div className="flex items-center gap-3">
           <span className="text-[13px] font-medium tracking-[-0.015em]">{t('nav.clipboard')}</span>
+          {session.connected && (
+            <span
+              className="text-[11px] truncate max-w-[180px]"
+              style={{ color: 'var(--hc-text-muted)' }}
+              title={deviceLabel}
+            >
+              {deviceLabel}
+            </span>
+          )}
           <Switch
             checked={session.clipboard_enabled}
             disabled={!session.connected}
@@ -63,7 +73,7 @@ export function ClipboardView({
             disabled={!session.connected || !session.clipboard_enabled}
             placeholder={
               session.clipboard_enabled
-                ? t('clipboard.placeholderEnabled')
+                ? t('clipboard.placeholderEnabled', { device: deviceLabel })
                 : t('clipboard.placeholderDisabled')
             }
             className="ln-sub w-full p-2.5 text-xs outline-none resize-none selectable disabled:opacity-45"
@@ -77,7 +87,7 @@ export function ClipboardView({
               className="ln-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
             >
               <Send size={12} />
-              <span>{t('clipboard.sendToPhone')}</span>
+              <span>{t('clipboard.sendToPhone', { device: deviceLabel })}</span>
             </button>
           </div>
         </div>
@@ -103,8 +113,8 @@ export function ClipboardView({
                 <div className="flex items-center justify-between text-[11px]">
                   <span style={{ color: 'var(--hc-text-muted)' }}>
                     {entry.direction === 'incoming'
-                      ? t('common.dir.incoming')
-                      : t('common.dir.outgoing')}
+                      ? t('common.dir.incoming', { device: deviceLabel })
+                      : t('common.dir.outgoing', { device: deviceLabel })}
                   </span>
                   <div className="flex items-center gap-2">
                     <span className="tabular font-mono" style={{ color: 'var(--hc-text-subtle)' }}>

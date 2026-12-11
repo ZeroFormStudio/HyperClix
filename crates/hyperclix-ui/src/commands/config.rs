@@ -40,10 +40,81 @@ pub(crate) fn is_debug_mode() -> bool {
 }
 
 #[tauri::command]
-pub(crate) async fn take_pending_ui_action(
-    state: State<'_, UiState>,
+pub(crate) async fn take_pending_ui_action(    state: State<'_, UiState>,
 ) -> Result<Option<String>, String> {
     Ok(state.pending_ui_action.lock().await.take())
+}
+
+/// Trim a remembered address, treating blank strings as "unknown".
+fn clean_address(value: Option<String>) -> Option<String> {
+    value
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty())
+}
+
+/// Remember a phone for one-click / startup reconnect (deduplicated in Rust so
+/// the on-disk list cannot grow duplicates).
+#[tauri::command]
+pub(crate) async fn remember_device(
+    app: AppHandle,
+    state: State<'_, UiState>,
+    name: String,
+    ble_address: Option<String>,
+    lan_ip: Option<String>,
+    lan_port: Option<u16>,
+    account_id: String,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.remember_device(config::LastDeviceConfig {
+        name: name.trim().to_owned(),
+        ble_address: clean_address(ble_address),
+        lan_ip: clean_address(lan_ip),
+        lan_port,
+        account_id,
+    });
+    config::save_config(&cfg).map_err(err_str)?;
+    let updated = cfg.clone();
+    drop(cfg);
+    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+    Ok(updated)
+}
+
+/// Drop one remembered phone.
+#[tauri::command]
+pub(crate) async fn forget_device(
+    app: AppHandle,
+    state: State<'_, UiState>,
+    ble_address: Option<String>,
+    lan_ip: Option<String>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.forget_device(&config::LastDeviceConfig {
+        name: String::new(),
+        ble_address: clean_address(ble_address),
+        lan_ip: clean_address(lan_ip),
+        lan_port: None,
+        account_id: String::new(),
+    });
+    config::save_config(&cfg).map_err(err_str)?;
+    let updated = cfg.clone();
+    drop(cfg);
+    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+    Ok(updated)
+}
+
+/// Drop every remembered phone.
+#[tauri::command]
+pub(crate) async fn forget_devices(
+    app: AppHandle,
+    state: State<'_, UiState>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.forget_all_devices();
+    config::save_config(&cfg).map_err(err_str)?;
+    let updated = cfg.clone();
+    drop(cfg);
+    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+    Ok(updated)
 }
 
 #[tauri::command]

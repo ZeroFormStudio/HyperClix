@@ -3,10 +3,6 @@ import type { LastDeviceConfig } from "./LastDeviceConfig";
 
 export type AppConfig = { eula_accepted: boolean, onboarding_completed: boolean, 
 /**
- * `"system"` | `"dark"` | `"light"`
- */
-theme: 'system' | 'dark' | 'light', 
-/**
  * Blur the translucent shell behind the sidebar and window chrome (Wayland).
  */
 background_blur: boolean, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, v4l2_enabled: boolean, v4l2_device: string, 
@@ -20,10 +16,19 @@ viewer_right_click_back: boolean,
  */
 viewer_volume_bp: number, 
 /**
- * Last successfully connected phone for one-click reconnect (cleared automatically if reconnect fails).
+ * Phones remembered for one-click / startup reconnect, most recent first.
+ * Legacy configs stored a single `last_device` object; both shapes are read.
  */
-last_device: LastDeviceConfig | null, 
+last_devices: Array<LastDeviceConfig>, 
 /**
  * Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
  */
-app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, };
+app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, 
+/**
+ * `"system"` | `"dark"` | `"light"`; also selects the system tray icon variant.
+ */
+theme: 'system' | 'dark' | 'light', 
+/**
+ * Whether the daemon should reconnect the last device automatically on startup.
+ */
+auto_connect_last: boolean, };

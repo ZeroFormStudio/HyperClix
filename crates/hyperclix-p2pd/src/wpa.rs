@@ -53,7 +53,7 @@ pub(crate) async fn wpa_ctrl_command(
     Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
 }
 
-fn read_stderr_tail(path: &Path, max_bytes: usize) -> String {
+fn read_log_tail(path: &Path, max_bytes: usize) -> String {
     let Ok(mut file) = fs::File::open(path) else {
         return String::new();
     };
@@ -70,6 +70,31 @@ fn read_stderr_tail(path: &Path, max_bytes: usize) -> String {
         return String::new();
     }
     String::from_utf8_lossy(&buf).trim().to_owned()
+}
+
+/// Startup failures land at the top of the supplicant log while association
+/// errors land at the bottom, so diagnostics keep both ends.
+fn read_log_excerpt(path: &Path, edge_bytes: usize) -> String {
+    let Ok(mut file) = fs::File::open(path) else {
+        return String::new();
+    };
+    let Ok(meta) = file.metadata() else {
+        return String::new();
+    };
+    let len = meta.len();
+    let mut head = vec![0u8; len.min(edge_bytes as u64) as usize];
+    if file.read_exact(&mut head).is_err() {
+        return String::new();
+    }
+    let head = String::from_utf8_lossy(&head).trim().to_owned();
+    if len <= (edge_bytes as u64) * 2 {
+        return head;
+    }
+    format!(
+        "{head}\n... [{} bytes omitted] ...\n{}",
+        len - (edge_bytes as u64) * 2,
+        read_log_tail(path, edge_bytes)
+    )
 }
 
 /// Best-effort runtime safeguard: mark ONLY `hcp2pN` unmanaged in NetworkManager
@@ -119,21 +144,50 @@ pub(crate) async fn unmanage_in_network_manager(vif: &str) {
     }
 }
 
+/// Phone-provided P2P group hints used to build the private supplicant config.
+pub(crate) struct WpaGroup<'a> {
+    pub ssid: &'a str,
+    pub password: &'a str,
+    pub server_mac: &'a str,
+    pub channel: u32,
+}
+
 pub(crate) fn write_wpa_conf(
     path: &Path,
     ctrl_dir: &Path,
-    ssid: &str,
-    password: &str,
+    group: &WpaGroup<'_>,
+    p2p_group: bool,
 ) -> Result<()> {
-    let ssid_hex = hex::encode(ssid.as_bytes());
-    let psk_line = if password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()) {
-        format!("    psk={password}")
+    let ssid_hex = hex::encode(group.ssid.as_bytes());
+    let psk_line = if group.password.len() == 64
+        && group.password.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        format!("    psk={}", group.password)
     } else {
-        let escaped = password.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = group.password.replace('\\', "\\\\").replace('"', "\\\"");
         format!("    psk=\"{escaped}\"")
     };
+    let p2p_line = if p2p_group {
+        // Internal supplicant flag: keeps the interface type as P2P-client during
+        // association instead of switching back to managed. Requires a
+        // wpa_supplicant build that accepts this network field.
+        "    p2p_group=1\n"
+    } else {
+        ""
+    };
+    let bssid_line = {
+        let bssid = group.server_mac.trim();
+        if bssid.is_empty() {
+            String::new()
+        } else {
+            format!("    bssid={bssid}\n")
+        }
+    };
+    let freq_line = crate::net::channel_to_mhz(group.channel)
+        .map(|mhz| format!("    scan_freq={mhz}\n"))
+        .unwrap_or_default();
     let conf = format!(
-        "ctrl_interface={}\nap_scan=1\np2p_disabled=1\nnetwork={{\n    ssid={}\n{}\n    scan_ssid=1\n    proto=RSN\n    key_mgmt=WPA-PSK\n    pairwise=CCMP\n}}\n",
+        "ctrl_interface={}\nap_scan=1\np2p_disabled=1\nnetwork={{\n    ssid={}\n{}\n    scan_ssid=1\n    proto=RSN\n    key_mgmt=WPA-PSK\n    pairwise=CCMP\n{p2p_line}{bssid_line}{freq_line}}}\n",
         ctrl_dir.display(),
         ssid_hex,
         psk_line,
@@ -151,22 +205,74 @@ pub(crate) fn write_wpa_conf(
     Ok(())
 }
 
+/// States in which a subsequent `CTRL-EVENT-DISCONNECTED` means the association
+/// we were building fell over (rather than the iface never being connected).
+const ASSOCIATION_STATES: &[&str] = &[
+    "ASSOCIATING",
+    "ASSOCIATED",
+    "4WAY_HANDSHAKE",
+    "GROUP_HANDSHAKE",
+    "COMPLETED",
+];
+
+/// Scan the supplicant log tail for a terminal failure. Returns the offending
+/// line so the caller can fail immediately instead of burning the whole
+/// deadline (which keeps the phone's GO up and disrupts its main Wi-Fi link).
+fn fatal_wpa_marker(log_tail: &str, state: &str) -> Option<String> {
+    for line in log_tail.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.contains("CTRL-EVENT-ASSOC-REJECT")
+            || line.contains("4-Way Handshake failed")
+            || line.contains("pre-shared key may be incorrect")
+            // Terminal only when the mode change really failed; a bare
+            // "Failed to set interface N to mode M: -16" is benign because
+            // wpa_supplicant then compares against the live iftype and clears it.
+            || (line.contains("Interface mode change to") && line.contains("failed"))
+            || line.contains("Failed to set interface up after switching mode")
+        {
+            return Some(line.to_owned());
+        }
+        if line.contains("CTRL-EVENT-DISCONNECTED") && ASSOCIATION_STATES.contains(&state) {
+            return Some(line.to_owned());
+        }
+    }
+    None
+}
+
 pub(crate) async fn wait_wpa_completed(
     wpa_child: &mut Option<Child>,
     run_dir: &Path,
     ctrl_dir: &Path,
-    stderr_path: &Path,
+    log_path: &Path,
     vif: &str,
     deadline: Instant,
 ) -> Result<()> {
     let ctrl_socket = ctrl_dir.join(vif);
     let mut last_state = String::from("UNKNOWN");
+    let mut previous_state = String::from("UNKNOWN");
+    let started = Instant::now();
+    let mut last_log_check = Instant::now();
     while Instant::now() < deadline {
         if let Some(child) = wpa_child.as_mut()
             && let Some(status) = child.try_wait()?
         {
-            let err = read_stderr_tail(stderr_path, 4096);
-            bail!("private wpa_supplicant exited early ({status}), last_state={last_state}: {err}");
+            let err = read_log_excerpt(log_path, 2048);
+            let detail = if err.is_empty() {
+                format!("no output captured in {}", log_path.display())
+            } else {
+                err
+            };
+            // This build exits 0 after printing usage when an option is not
+            // recognised, which otherwise looks like an opaque wall of text.
+            let hint = if detail.contains("usage: wpa_supplicant") {
+                "wpa_supplicant rejected its command line (unsupported option); "
+            } else {
+                ""
+            };
+            bail!("private wpa_supplicant exited early ({status}), last_state={last_state}: {hint}{detail}");
         }
         if let Ok(text) = wpa_ctrl_command(&ctrl_socket, run_dir, b"STATUS").await
             && let Some(state) = text
@@ -177,10 +283,34 @@ pub(crate) async fn wait_wpa_completed(
             if last_state == "COMPLETED" {
                 return Ok(());
             }
+            if last_state != previous_state {
+                eprintln!(
+                    "[hyperclix-p2pd] wpa_supplicant state={last_state} iface={vif} elapsed={:?}",
+                    started.elapsed()
+                );
+                previous_state.clone_from(&last_state);
+            }
+        }
+        if last_log_check.elapsed() >= Duration::from_millis(500) {
+            last_log_check = Instant::now();
+            let tail = read_log_tail(log_path, 8192);
+            if let Some(marker) = fatal_wpa_marker(&tail, &last_state) {
+                bail!(
+                    "private wpa_supplicant reported a fatal error (last_state={last_state}): {marker}"
+                );
+            }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    bail!("timed out waiting for phone P2P GO WPA2 association (last_state={last_state})")
+    let excerpt = read_log_excerpt(log_path, 2048);
+    let detail = if excerpt.is_empty() {
+        format!("no output captured in {}", log_path.display())
+    } else {
+        excerpt
+    };
+    bail!(
+        "timed out waiting for phone P2P GO WPA2 association (last_state={last_state}): {detail}"
+    )
 }
 
 #[cfg(test)]
@@ -196,30 +326,110 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let conf_path = dir.join("wpa.conf");
         let ctrl_dir = dir.join("ctrl");
-        write_wpa_conf(&conf_path, &ctrl_dir, "DIRECT-ab-Phone", r#"pass"word\12"#).unwrap();
+        let group = WpaGroup {
+            ssid: "DIRECT-ab-Phone",
+            password: r#"pass"word\12"#,
+            server_mac: "",
+            channel: 0,
+        };
+        write_wpa_conf(&conf_path, &ctrl_dir, &group, false).unwrap();
         let meta = fs::metadata(&conf_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         let text = fs::read_to_string(&conf_path).unwrap();
         assert!(text.contains(r#"psk="pass\"word\\12""#));
         assert!(text.contains("ssid=4449524543542d61622d50686f6e65"));
+        assert!(!text.contains("p2p_group=1"));
+        assert!(!text.contains("bssid="));
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn read_stderr_tail_clamps_to_max_bytes() {
+    fn write_wpa_conf_emits_p2p_group_bssid_and_scan_freq_hints() {
         let dir = std::env::temp_dir().join(format!(
-            "hyperclix-stderr-test-{}",
+            "hyperclix-wpa-hints-{}",
             uuid::Uuid::new_v4().simple()
         ));
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("wpa.stderr");
-        assert_eq!(read_stderr_tail(&path, 4096), "");
-        let mut payload = vec![b'a'; 5000];
-        payload.extend_from_slice(b"TAIL_MARKER\n");
+        let conf_path = dir.join("wpa.conf");
+        let ctrl_dir = dir.join("ctrl");
+        let group = WpaGroup {
+            ssid: "DIRECT-ab-Phone",
+            password: "12345678",
+            server_mac: "aa:bb:cc:dd:ee:ff",
+            channel: 6,
+        };
+        write_wpa_conf(&conf_path, &ctrl_dir, &group, true).unwrap();
+        let text = fs::read_to_string(&conf_path).unwrap();
+        assert!(text.contains("p2p_group=1"));
+        assert!(text.contains("bssid=aa:bb:cc:dd:ee:ff"));
+        // Channel 6 -> 2437 MHz.
+        assert!(text.contains("scan_freq=2437"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_markers_only_fire_on_terminal_failures() {
+        // Rejection of an association is terminal.
+        assert!(fatal_wpa_marker("wlan: CTRL-EVENT-ASSOC-REJECT status_code=1", "ASSOCIATING").is_some());
+        // Handshake failure is terminal.
+        assert!(
+            fatal_wpa_marker("wlan: WPA: 4-Way Handshake failed - pre-shared key may be incorrect", "4WAY_HANDSHAKE")
+                .is_some()
+        );
+        // EBUSY from SET_INTERFACE on an already-P2P-client iface is recovered
+        // internally, so it must NOT abort the wait.
+        assert!(
+            fatal_wpa_marker(
+                "nl80211: Failed to set interface 13 to mode 8: -16 (Device or resource busy)",
+                "AUTHENTICATING"
+            )
+            .is_none()
+        );
+        // The terminal mode-change failure is worded differently.
+        assert!(
+            fatal_wpa_marker("nl80211: Interface mode change to 8 from 2 failed", "SCANNING")
+                .is_some()
+        );
+        // A disconnect before we ever associated is the normal starting state.
+        assert!(
+            fatal_wpa_marker("wlan: CTRL-EVENT-DISCONNECTED bssid=.. reason=3", "DISCONNECTED").is_none()
+        );
+        // ...but the same event after associating means the link fell over.
+        assert!(
+            fatal_wpa_marker("wlan: CTRL-EVENT-DISCONNECTED bssid=.. reason=15", "ASSOCIATED")
+                .is_some()
+        );
+        // Ordinary progress must not abort the wait.
+        assert!(fatal_wpa_marker("wlan: Trying to associate with 7a:63:1f:50:32:dd", "ASSOCIATING").is_none());
+    }
+
+    #[test]
+    fn log_excerpt_keeps_head_and_tail_within_bounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "hyperclix-wpa-log-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wpa.log");
+        assert_eq!(read_log_tail(&path, 64), "");
+        assert_eq!(read_log_excerpt(&path, 64), "");
+
+        fs::write(&path, b"HEAD_MARKER\nshort\n").unwrap();
+        assert!(read_log_excerpt(&path, 64).starts_with("HEAD_MARKER"));
+
+        let mut payload = b"HEAD_MARKER\n".to_vec();
+        payload.extend_from_slice(&vec![b'a'; 5000]);
+        payload.extend_from_slice(b"\nTAIL_MARKER\n");
         fs::write(&path, &payload).unwrap();
-        let tail = read_stderr_tail(&path, 64);
+
+        let tail = read_log_tail(&path, 64);
         assert!(tail.len() <= 64);
         assert!(tail.ends_with("TAIL_MARKER"));
+
+        let excerpt = read_log_excerpt(&path, 64);
+        assert!(excerpt.starts_with("HEAD_MARKER"));
+        assert!(excerpt.contains("bytes omitted"));
+        assert!(excerpt.ends_with("TAIL_MARKER"));
         let _ = fs::remove_dir_all(&dir);
     }
 

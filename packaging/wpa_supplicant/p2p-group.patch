@@ -1,0 +1,10 @@
+--- a/wpa_supplicant/config.c	2026-12-11 22:20:33.155140310 +0800
++++ b/wpa_supplicant/config.c	2026-12-11 22:20:33.156682025 +0800
+@@ -2704,6 +2704,7 @@
+  */
+ static const struct parse_data ssid_fields[] = {
+ 	{ STR_RANGE(ssid, 0, SSID_MAX_LEN) },
++	{ INT(p2p_group), 0 },
+ 	{ INT_RANGE(scan_ssid, 0, 1) },
+ 	{ FUNC(bssid) },
+ 	{ FUNC(bssid_hint) },

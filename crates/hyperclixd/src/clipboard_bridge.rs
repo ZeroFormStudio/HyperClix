@@ -64,7 +64,7 @@ impl ClipboardBridge {
             if !*stopped_check.borrow() {
                 let cleared = {
                     let mut st = daemon.state.lock().await;
-                    st.active.as_mut().and_then(|active| {
+                    st.sessions.values_mut().find_map(|active| {
                         active
                             .clipboard_bridge
                             .as_ref()

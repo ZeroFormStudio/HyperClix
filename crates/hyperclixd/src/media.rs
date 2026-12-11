@@ -34,9 +34,7 @@ impl HyperClixDaemon {
                                 .state
                                 .lock()
                                 .await
-                                .active
-                                .as_ref()
-                                .and_then(|s| s.screens.get(&stream_id))
+                                .screen(&stream_id)
                             && let Some(bridge) = &active.bridge
                         {
                             bridge.request_keyframe();
@@ -118,7 +116,7 @@ impl HyperClixDaemon {
     ) -> Result<(String, OwnedFd)> {
         let session_valid = {
             let st = self.state.lock().await;
-            st.active.is_some() && st.session_id == expected_session_id
+            st.sessions.contains_key(&expected_session_id)
         };
         if !session_valid {
             let _ = screen.close().await;
@@ -169,9 +167,8 @@ impl HyperClixDaemon {
         let watcher_task = self.spawn_bridge_watcher(closed_rx, stream_id.clone(), true);
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active_session) if session_id == expected_session_id => {
+            match st.session_mut(expected_session_id) {
+                Some(active_session) => {
                     active_session.screens.insert(
                         stream_id,
                         ActiveScreen {
@@ -250,9 +247,8 @@ impl HyperClixDaemon {
         let watcher_task = self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), false);
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active_session) if session_id == expected_session_id => {
+            match st.session_mut(expected_session_id) {
+                Some(active_session) => {
                     active_session.cameras.insert(
                         stream_id,
                         ActiveCamera {
@@ -286,9 +282,7 @@ impl HyperClixDaemon {
             .state
             .lock()
             .await
-            .active
-            .as_ref()
-            .and_then(|a| a.screens.get(stream_id))
+            .screen(stream_id)
             .map(|a| a.screen.clone())
             .ok_or_else(|| fdo::Error::InvalidArgs("unknown screen stream".into()))?;
         match input {
@@ -346,7 +340,21 @@ impl HyperClixDaemon {
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
         let active = {
             let mut st = self.state.lock().await;
-            let Some(active_session) = st.active.as_mut() else {
+            let Some(active_session) = st
+                .sessions
+                .values_mut()
+                .find(|a| a.screens.contains_key(stream_id))
+            else {
+                // Either the stream never existed, or a concurrent release is
+                // already tearing the same stream down; wait for it to finish.
+                let pending = st
+                    .sessions
+                    .values()
+                    .find_map(|a| a.closing_screens.get(stream_id).cloned());
+                drop(st);
+                if let Some(mut pending) = pending {
+                    let _ = pending.wait_for(|done| *done).await;
+                }
                 return;
             };
             if let Some(active) = active_session.screens.remove(stream_id) {
@@ -355,11 +363,6 @@ impl HyperClixDaemon {
                     .insert(stream_id.to_owned(), done_rx);
                 Some(active)
             } else {
-                let pending = active_session.closing_screens.get(stream_id).cloned();
-                drop(st);
-                if let Some(mut pending) = pending {
-                    let _ = pending.wait_for(|done| *done).await;
-                }
                 None
             }
         };
@@ -382,20 +385,26 @@ impl HyperClixDaemon {
                 let _ = screen.close().await;
             }
         );
-        if let Some(active_session) = self.state.lock().await.active.as_mut() {
+        if let Some(active_session) = self
+            .state
+            .lock()
+            .await
+            .sessions
+            .values_mut()
+            .find(|a| a.closing_screens.contains_key(stream_id))
+        {
             active_session.closing_screens.remove(stream_id);
         }
         done_tx.send_replace(true);
     }
 
     pub(crate) async fn release_camera(&self, stream_id: &str, from_watcher: bool) {
-        let active = self
-            .state
-            .lock()
-            .await
-            .active
-            .as_mut()
-            .and_then(|a| a.cameras.remove(stream_id));
+        let active = {
+            let mut st = self.state.lock().await;
+            st.sessions
+                .values_mut()
+                .find_map(|a| a.cameras.remove(stream_id))
+        };
         if let Some(mut active) = active {
             if !from_watcher {
                 active.watcher_task.abort();

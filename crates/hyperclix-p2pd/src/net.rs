@@ -46,6 +46,33 @@ pub(crate) fn find_tool(name: &str) -> Result<PathBuf> {
     bail!("system tool {name} not found (checked /usr/sbin, /usr/bin, /sbin, /bin)")
 }
 
+/// Prefer the HyperClix build that accepts the internal `p2p_group` network
+/// field, then fall back to the distribution `wpa_supplicant`.
+pub(crate) fn find_wpa_supplicant() -> Result<PathBuf> {
+    // The patched build installs to `/usr/local/bin`, so that tree must be
+    // searched first; otherwise the stock binary wins and `p2p_group` is
+    // rejected, forcing a plain-station retry that fails on hardware with a
+    // single-managed-interface limit.
+    for name in ["hyperclix-wpa_supplicant", "wpa_supplicant"] {
+        for dir in [
+            "/usr/local/sbin",
+            "/usr/local/bin",
+            "/usr/sbin",
+            "/usr/bin",
+            "/sbin",
+            "/bin",
+        ] {
+            let candidate = Path::new(dir).join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    bail!(
+        "wpa_supplicant not found; install it or build hyperclix-wpa_supplicant for Wi-Fi Direct support"
+    )
+}
+
 pub(crate) fn ensure_net_capabilities() -> Result<()> {
     let status = fs::read_to_string("/proc/self/status").context("failed to read /proc/self/status")?;
     let eff = parse_cap_eff(&status).context("failed to parse process effective capabilities (CapEff)")?;
@@ -70,6 +97,40 @@ pub(crate) fn read_ifindex(vif: &str) -> Result<u32> {
         .trim()
         .parse()
         .context("failed to parse ifindex")
+}
+
+pub(crate) fn read_wiphy_index(station: &str) -> Result<u32> {
+    fs::read_to_string(format!("/sys/class/net/{station}/phy80211/index"))
+        .with_context(|| format!("failed to read wiphy index for {station}"))?
+        .trim()
+        .parse()
+        .context("failed to parse wiphy index")
+}
+
+/// Reject malformed GO hints before they reach the wpa_supplicant config.
+pub(crate) fn validate_group_hints(server_mac: &str, channel: u32) -> Result<()> {
+    let bssid = server_mac.trim();
+    if !bssid.is_empty() {
+        ensure!(
+            mac::parse(bssid).is_some(),
+            "invalid P2P GO BSSID {bssid:?}"
+        );
+    }
+    ensure!(channel <= 233, "invalid P2P GO channel {channel}");
+    Ok(())
+}
+
+/// Map a P2P channel number to MHz for `scan_freq`. Values above 233 are
+/// already frequencies and pass through unchanged.
+pub(crate) fn channel_to_mhz(channel: u32) -> Option<u32> {
+    match channel {
+        0 => None,
+        2412..=7125 => Some(channel),
+        1..=13 => Some(2407 + 5 * channel),
+        14 => Some(2484),
+        32..=177 => Some(5000 + 5 * channel),
+        _ => None,
+    }
 }
 
 pub(crate) async fn netlink_set_link_state(
@@ -183,22 +244,6 @@ pub(crate) fn pick_vif_mac(station: &str) -> Result<[u8; 6]> {
         mac_addr[0] ^= 0x04;
     }
     Ok(mac_addr)
-}
-
-pub(crate) async fn run_cmd(program: &Path, args: &[&str]) -> Result<()> {
-    let output = tokio::process::Command::new(program)
-        .args(args)
-        .output()
-        .await
-        .with_context(|| format!("failed to execute {}", program.display()))?;
-    ensure!(
-        output.status.success(),
-        "{} {:?} failed: {}",
-        program.display(),
-        args,
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(())
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@ import { useI18n } from '../../lib/i18n';
 
 interface QuickFeatureCardsProps {
   receivedDir: string;
+  peerName: string;
   clipboardEnabled: boolean;
   latestClipboard: ClipboardHistoryEntry | null;
   onSendFiles: (paths: string[]) => void;
@@ -15,6 +16,7 @@ interface QuickFeatureCardsProps {
 
 export function QuickFeatureCards({
   receivedDir,
+  peerName,
   clipboardEnabled,
   latestClipboard,
   onSendFiles,
@@ -22,6 +24,7 @@ export function QuickFeatureCards({
   onToggleClipboard,
 }: QuickFeatureCardsProps) {
   const { t, locale } = useI18n();
+  const deviceLabel = peerName || t('common.deviceFallback');
 
   const handlePickFiles = async () => {
     const picked = await openDialog({ multiple: true, directory: false });
@@ -82,8 +85,8 @@ export function QuickFeatureCards({
               >
                 <span>
                   {latestClipboard.direction === 'incoming'
-                    ? t('common.dir.incoming')
-                    : t('common.dir.outgoing')}
+                    ? t('common.dir.incoming', { device: deviceLabel })
+                    : t('common.dir.outgoing', { device: deviceLabel })}
                 </span>
                 <span className="tabular">
                   {new Date(latestClipboard.timestamp_ms).toLocaleTimeString(locale, {

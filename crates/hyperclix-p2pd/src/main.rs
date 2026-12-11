@@ -9,6 +9,7 @@ mod dbus;
 mod dhcp;
 mod lease;
 mod net;
+mod nl80211;
 mod stdio;
 mod wpa;
 

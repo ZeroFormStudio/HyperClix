@@ -18,6 +18,7 @@ export function MediaSettingsSection({
       | 'auto_enable_clipboard'
       | 'auto_open_phone_mirror'
       | 'viewer_right_click_back'
+      | 'auto_connect_last'
       | 'hw_decode_enabled'
       | 'audio_enabled',
   ) => onSaveConfig({ ...config, [key]: !config[key] });
@@ -26,6 +27,12 @@ export function MediaSettingsSection({
     <>
       {/* Automation */}
       <div className="ln-card divide-y divide-[var(--hc-border)]">
+        <SettingToggleRow
+          title={t('settings.autoConnectLast')}
+          description={t('settings.autoConnectLastHint')}
+          checked={config.auto_connect_last}
+          onToggle={() => toggle('auto_connect_last')}
+        />
         <SettingToggleRow
           title={t('settings.autoRelay')}
           checked={config.auto_enable_relay}

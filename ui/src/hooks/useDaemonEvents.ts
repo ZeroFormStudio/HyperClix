@@ -4,6 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
   AppConfig,
   ClipboardHistoryEntry,
+  DeviceSession,
   LogEntryDto,
   LoginFinishedPayload,
   RelayEventDto,
@@ -20,6 +21,11 @@ export function useDaemonEvents() {
     const subs = [
       listen<SessionSummary>('daemon://session-state', (e) => {
         useAppStore.getState().applySessionUpdate(e.payload);
+      }),
+      listen<DeviceSession[]>('daemon://sessions', (e) => {
+        if (Array.isArray(e.payload)) {
+          useAppStore.getState().applyDevicesUpdate(e.payload);
+        }
       }),
       listen<LogEntryDto[]>('log://entries', (e) => {
         if (Array.isArray(e.payload)) {

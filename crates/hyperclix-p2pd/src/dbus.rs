@@ -72,6 +72,8 @@ impl P2pService {
         password: &str,
         client_ip: &str,
         timeout_ms: u64,
+        server_mac: &str,
+        channel: u32,
     ) -> fdo::Result<(String, String, String)> {
         let sender = header
             .sender()
@@ -120,6 +122,8 @@ impl P2pService {
                 ssid,
                 password,
                 client_ip: parsed_client_ip,
+                server_mac,
+                channel,
                 timeout_ms,
             },
         )

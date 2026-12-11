@@ -7,6 +7,7 @@ import type {
   BleDeviceDto,
   ClipboardHistoryEntry,
   DeviceEndpointDto,
+  DeviceSession,
   FullEnvCheck,
   InterfaceDto,
   LogEntryDto,
@@ -45,6 +46,26 @@ export const api = {
   takePendingUiAction: () => invoke<string | null>('take_pending_ui_action'),
   getConfig: () => invoke<AppConfig>('get_config'),
   saveConfig: (cfg: AppConfig) => invoke<AppConfig>('save_config', { cfg }),
+  rememberDevice: (device: {
+    name: string;
+    bleAddress: string | null;
+    lanIp: string | null;
+    lanPort: number | null;
+    accountId: string;
+  }) =>
+    invoke<AppConfig>('remember_device', {
+      name: device.name,
+      bleAddress: device.bleAddress,
+      lanIp: device.lanIp,
+      lanPort: device.lanPort,
+      accountId: device.accountId,
+    }),
+  forgetDevice: (device: { bleAddress: string | null; lanIp: string | null }) =>
+    invoke<AppConfig>('forget_device', {
+      bleAddress: device.bleAddress,
+      lanIp: device.lanIp,
+    }),
+  forgetDevices: () => invoke<AppConfig>('forget_devices'),
   setBackgroundBlur: (enabled: boolean) =>
     invoke<void>('set_background_blur', { enabled }),
   backgroundBlurSupported: () => invoke<boolean>('background_blur_supported'),
@@ -79,6 +100,9 @@ export const api = {
   discoverLan: (localIp: string, timeoutSecs = 4) =>
     invoke<DeviceEndpointDto[]>('discover_lan', { localIp, timeoutSecs }),
   sessionInfo: () => invoke<SessionSummary>('session_info'),
+  sessionsList: () => invoke<DeviceSession[]>('sessions_list'),
+  selectSession: (sessionId: number) =>
+    invoke<SessionSummary>('select_session', { sessionId }),
   connectLan: (
     localIp: string,
     peerIp: string,

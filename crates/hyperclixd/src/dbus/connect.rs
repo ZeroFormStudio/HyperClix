@@ -5,7 +5,7 @@ use crate::{
     state::{ConnectGuard, HyperClixDaemon, wait_cancelled},
 };
 use hyperclix_core::{
-    Account, ConnectOptions, DeviceProfile, LinkKind, Session,
+    Account, ConnectOptions, DeviceProfile, LinkKind, Session, paths,
     discovery::{self, DeviceEndpoint},
     proximity::{NearbyOptions, NearbyScanner, UpgradeClient, UpgradeTarget},
 };
@@ -244,8 +244,7 @@ impl HyperClixDaemon {
             .await
     }
 
-    pub(super) async fn handle_upgrade_to_p2p(&self, wifi_iface: &str) -> fdo::Result<String> {
-        let (session, expected_session_id) = self.require_session_with_id().await?;
+    pub(super) async fn handle_upgrade_to_p2p(&self, wifi_iface: &str) -> fdo::Result<String> {        let (session, expected_session_id) = self.require_session_with_id().await?;
         if session.account().profile() != DeviceProfile::Pc {
             return Err(fdo::Error::Failed(
                 "OTHER_PC profile does not support Wi-Fi Direct; switch to a PC (4) account".into(),
@@ -271,11 +270,10 @@ impl HyperClixDaemon {
             .map_err(dbus_err)?;
         guard.finish().await;
         let should_restart_relay = {
-            let st = self.state.lock().await;
-            st.session_id == expected_session_id
+            let mut st = self.state.lock().await;
+            st.selected_id() == Some(expected_session_id)
                 && st
-                    .active
-                    .as_ref()
+                    .session_mut(expected_session_id)
                     .is_some_and(|a| a.relay.is_some() && a.screens.is_empty())
         };
         if should_restart_relay {
@@ -307,6 +305,129 @@ impl HyperClixDaemon {
             .ok_or_else(|| fdo::Error::Failed("local account identity not loaded".into()))
     }
 
+    /// Reconnect every remembered device on daemon startup if the user enabled
+    /// it. LAN is attempted first (with BLE smart fallback), mirroring the UI's
+    /// one-click reconnect so both paths behave identically. Devices connect one
+    /// at a time: the Bluetooth/Wi-Fi adapter is shared, so parallel attempts
+    /// would fight over it.
+    pub(crate) async fn auto_connect_last(&self) {
+        let enabled = self.state.lock().await.auto_connect_last;
+        if !enabled {
+            return;
+        }
+        if self.state.lock().await.selected().is_some() {
+            return;
+        }
+        let targets = load_last_devices();
+        if targets.is_empty() {
+            tracing::info!("[hyperclixd] auto-connect skipped: no remembered device");
+            return;
+        }
+        let name = resolve_device_name(&self.device_name().await);
+        let wifi_iface = self.wifi_iface().await;
+
+        let mut connected = 0usize;
+        for target in &targets {
+            // Only reconnect for the account that was active when the device was saved.
+            {
+                let st = self.state.lock().await;
+                if let (Some(account), Some(saved_account)) =
+                    (st.account.as_ref(), target.account_id.as_deref())
+                    && account.account_key() != saved_account
+                {
+                    tracing::info!(
+                        "[hyperclixd] auto-connect skipped: remembered device belongs to another account"
+                    );
+                    continue;
+                }
+            }
+            if auto_connect_one(self, target, &name, &wifi_iface).await {
+                connected += 1;
+            }
+        }
+
+        if connected > 0 {
+            tracing::info!(
+                "[hyperclixd] auto-connected {connected}/{} remembered device(s)",
+                targets.len()
+            );
+            self.apply_auto_connect_defaults().await;
+        } else {
+            tracing::info!(
+                "[hyperclixd] auto-connect could not reach any remembered device; leaving them remembered"
+            );
+        }
+    }
+
+    /// UI-only "on connect" switches are normally applied by the Tauri connect
+    /// commands. Auto-connect runs inside the daemon, so apply them here too.
+    async fn apply_auto_connect_defaults(&self) {
+        let (relay, clipboard) = std::fs::read_to_string(paths::config_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .map(|v| {
+                (
+                    v.get("auto_enable_relay")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true),
+                    v.get("auto_enable_clipboard")
+                        .and_then(|b| b.as_bool())
+                        .unwrap_or(true),
+                )
+            })
+            .unwrap_or((true, true));
+        if !clipboard && !relay {
+            return;
+        }
+        // Every auto-connected device gets the same treatment: the switches are
+        // per-session, so walk the list and restore the selection afterwards.
+        let (ids, previous) = {
+            let st = self.state.lock().await;
+            (
+                st.sessions.keys().copied().collect::<Vec<_>>(),
+                st.selected_id(),
+            )
+        };
+        for id in ids {
+            if !self.select_session_by_id(id).await {
+                continue;
+            }
+            if clipboard
+                && let Err(err) = self.apply_clipboard_enabled(true).await
+            {
+                tracing::warn!("[hyperclixd] auto-enable clipboard failed for session {id}: {err:#}");
+            }
+            if relay
+                && let Err(err) = self.apply_relay_enabled(true).await
+            {
+                tracing::warn!("[hyperclixd] auto-enable relay failed for session {id}: {err:#}");
+            }
+        }
+        if let Some(previous) = previous {
+            self.select_session_by_id(previous).await;
+        }
+    }
+
+    async fn device_name(&self) -> String {
+        std::fs::read_to_string(paths::config_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("device_name").and_then(|n| n.as_str()).map(str::to_owned))
+            .unwrap_or_default()
+    }
+
+    async fn wifi_iface(&self) -> String {
+        std::fs::read_to_string(paths::config_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| {
+                v.get("preferred_wifi_iface")
+                    .and_then(|n| n.as_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+
     async fn finalize_connect(
         &self,
         session: Session,
@@ -329,6 +450,86 @@ impl HyperClixDaemon {
         guard.finish().await;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
+}
+
+struct LastDeviceRecord {
+    ble_address: Option<String>,
+    lan_ip: Option<String>,
+    lan_port: Option<u16>,
+    account_id: Option<String>,
+}
+
+/// Try LAN first, then the BLE smart path, for one remembered device.
+async fn auto_connect_one(
+    daemon: &HyperClixDaemon,
+    target: &LastDeviceRecord,
+    name: &str,
+    wifi_iface: &str,
+) -> bool {
+    if let (Some(ip), Some(port)) = (target.lan_ip.as_deref(), target.lan_port)
+        && !ip.trim().is_empty()
+    {
+        match daemon.handle_connect_lan("", ip, port, name, wifi_iface).await {
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::info!("[hyperclixd] auto-connect LAN attempt failed for {ip}: {err}")
+            }
+        }
+    }
+    if let Some(ble) = target.ble_address.as_deref()
+        && !ble.trim().is_empty()
+    {
+        match daemon
+            .handle_connect_ble_smart(ble, "", name, wifi_iface)
+            .await
+        {
+            Ok(_) => return true,
+            Err(err) => {
+                tracing::info!("[hyperclixd] auto-connect BLE attempt failed for {ble}: {err}")
+            }
+        }
+    }
+    false
+}
+
+fn parse_last_device(value: &serde_json::Value) -> Option<LastDeviceRecord> {
+    Some(LastDeviceRecord {
+        ble_address: value
+            .get("ble_address")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        lan_ip: value
+            .get("lan_ip")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+        lan_port: value
+            .get("lan_port")
+            .and_then(|v| v.as_u64())
+            .map(|p| p as u16),
+        account_id: value
+            .get("account_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_owned),
+    })
+}
+
+/// Read every remembered phone, accepting both the current `last_devices`
+/// array and the legacy single `last_device` object.
+fn load_last_devices() -> Vec<LastDeviceRecord> {
+    let Ok(raw) = std::fs::read_to_string(paths::config_path()) else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Vec::new();
+    };
+    if let Some(list) = value.get("last_devices").and_then(|v| v.as_array()) {
+        return list.iter().filter_map(parse_last_device).collect();
+    }
+    value
+        .get("last_device")
+        .and_then(parse_last_device)
+        .into_iter()
+        .collect()
 }
 
 fn parse_optional_ipv4(raw: &str, field: &str) -> fdo::Result<Option<Ipv4Addr>> {
