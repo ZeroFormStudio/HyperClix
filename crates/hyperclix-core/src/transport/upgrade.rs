@@ -406,7 +406,7 @@ impl UpgradeClient {
                 Some(other) => {
                     bail!("phone selected unsupported P2P role pair {other}")
                 }
-                // Older phones omit field 5 and expect the historical GC role.
+                // Older phones omit the optional role-pair list and expect the default GC role.
                 None => P2pRole::GroupClient,
             }
         } else {
@@ -517,6 +517,7 @@ fn resolve_helper_path() -> PathBuf {
         }
     }
     for dir in [
+        "/usr/lib/hyperclix",
         "/usr/libexec",
         "/usr/local/libexec",
         "/usr/bin",

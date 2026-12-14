@@ -24,7 +24,10 @@ rm -f \
     /usr/share/applications/xyz.zeroform.HyperClix.desktop \
     /usr/share/icons/hicolor/256x256/apps/xyz.zeroform.HyperClix.png \
     /usr/share/icons/hicolor/128x128/apps/xyz.zeroform.HyperClix.png \
-    /usr/share/icons/hicolor/32x32/apps/xyz.zeroform.HyperClix.png
+    /usr/share/icons/hicolor/32x32/apps/xyz.zeroform.HyperClix.png \
+    /usr/share/licenses/hyperclix/LICENSE \
+    /usr/share/licenses/hyperclix/THIRD-PARTY-LICENSES.txt
+rmdir /usr/share/licenses/hyperclix 2>/dev/null || true
 update-desktop-database /usr/share/applications 2>/dev/null || true
 gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
 systemctl daemon-reload

@@ -1,0 +1,33 @@
+HyperClix Third-Party Licenses
+==============================
+
+This document lists the third-party software components used by HyperClix
+along with their license notices.
+
+------------------------------------------------------------------------
+Vendored C Components
+------------------------------------------------------------------------
+
+- KCP (crates/hyperclix-core/vendor/kcp/) — MIT License
+  Copyright (c) 2010-2011 skywind3000 (https://github.com/skywind3000/kcp)
+
+------------------------------------------------------------------------
+Rust Crates Summary
+------------------------------------------------------------------------
+{{#each overview}}
+- {{{name}}} ({{count}} crates)
+{{/each}}
+
+{{#each licenses}}
+========================================================================
+{{{name}}} ({{id}})
+========================================================================
+
+Used by:
+{{#each used_by}}
+- {{{crate.name}}} {{crate.version}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{/each}}
+
+{{{text}}}
+
+{{/each}}

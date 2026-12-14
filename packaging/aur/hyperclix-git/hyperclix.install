@@ -1,0 +1,24 @@
+post_install() {
+  if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    nmcli general reload conf 2>/dev/null || systemctl reload NetworkManager.service 2>/dev/null || true
+  fi
+  cat <<'EOF'
+==> Enable the user session daemon to run HyperClix in the background:
+    systemctl --user enable --now hyperclixd.service
+EOF
+}
+
+post_upgrade() {
+  if systemctl is-active --quiet NetworkManager.service 2>/dev/null; then
+    nmcli general reload conf 2>/dev/null || systemctl reload NetworkManager.service 2>/dev/null || true
+  fi
+  systemctl try-restart hyperclix-p2pd.service 2>/dev/null || true
+  cat <<'EOF'
+==> Restart the user session daemon if it is currently running:
+    systemctl --user daemon-reload && systemctl --user restart hyperclixd.service
+EOF
+}
+
+pre_remove() {
+  systemctl stop hyperclix-p2pd.service 2>/dev/null || true
+}

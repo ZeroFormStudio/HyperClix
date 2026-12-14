@@ -1,0 +1,73 @@
+# Maintainer: ZeroFormStudio <https://github.com/ZeroFormStudio/HyperClix>
+
+pkgname=hyperclix
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Unofficial Linux cross-device interconnect client compatible with Xiaomi HyperConnect'
+arch=('x86_64' 'aarch64')
+url='https://github.com/ZeroFormStudio/HyperClix'
+license=('MIT')
+depends=(
+  'alsa-lib'
+  'dbus'
+  'ffmpeg'
+  'gtk3'
+  'hicolor-icon-theme'
+  'iw'
+  'libpipewire'
+  'librsvg'
+  'openssl'
+  'polkit'
+  'wayland'
+  'webkit2gtk-4.1'
+  'wpa_supplicant'
+)
+makedepends=(
+  'cargo'
+  'cargo-about'
+  'clang'
+  'nodejs'
+  'pkgconf'
+  'pnpm'
+  'protobuf'
+)
+optdepends=(
+  'bluez: Pairing-free Bluetooth LE device discovery'
+  'libva: VA-API hardware video decoding'
+  'networkmanager: Automatic unmanaged-interface rules for Wi-Fi Direct'
+  'pipewire: Virtual webcam output from phone camera'
+  'xdg-desktop-portal: Native desktop file picker dialogs'
+)
+options=('!lto')
+install=hyperclix.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+# Run `updpkgsums` after publishing the release tag.
+sha256sums=('SKIP')
+
+prepare() {
+  cd "HyperClix-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+  pnpm --dir ui install --frozen-lockfile
+}
+
+build() {
+  cd "HyperClix-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  pnpm --dir ui build
+  cargo build --frozen --release --workspace
+  cargo about generate --workspace --frozen -c about.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt
+}
+
+package() {
+  cd "HyperClix-$pkgver"
+  DESTDIR="$pkgdir" LICENSE_DIR="/usr/share/licenses/$pkgname" ./packaging/install.sh
+
+  # Follow Arch Linux FHS: move helper from /usr/libexec to /usr/lib/hyperclix.
+  install -Dm755 "$pkgdir/usr/libexec/hyperclix-p2pd" "$pkgdir/usr/lib/hyperclix/hyperclix-p2pd"
+  rm -rf "$pkgdir/usr/libexec"
+  sed -i 's|/usr/libexec/hyperclix-p2pd|/usr/lib/hyperclix/hyperclix-p2pd|g' \
+    "$pkgdir/usr/lib/systemd/system/hyperclix-p2pd.service" \
+    "$pkgdir/usr/share/dbus-1/system-services/xyz.zeroform.HyperClix.P2P.service"
+}

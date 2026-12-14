@@ -5,6 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PKG_DIR="$ROOT_DIR/packaging"
 BIN_DIR="${BIN_DIR:-$ROOT_DIR/target/release}"
 DESTDIR="${DESTDIR:-}"
+LICENSE_DIR="${LICENSE_DIR:-/usr/share/licenses/hyperclix}"
 
 if [[ -z "$DESTDIR" && $EUID -ne 0 ]]; then
     echo "Run as root: sudo $0 (or set DESTDIR for staged packaging)" >&2
@@ -18,6 +19,20 @@ for bin in hyperclix-p2pd hyperclixd hyperclix-ui; do
         exit 1
     fi
 done
+
+if [[ ! -f "$ROOT_DIR/THIRD-PARTY-LICENSES.txt" ]]; then
+    if command -v cargo-about >/dev/null 2>&1; then
+        cargo-about generate --workspace --frozen \
+            -m "$ROOT_DIR/Cargo.toml" \
+            -c "$ROOT_DIR/about.toml" \
+            "$ROOT_DIR/packaging/about.hbs" \
+            -o "$ROOT_DIR/THIRD-PARTY-LICENSES.txt"
+    else
+        echo "Missing $ROOT_DIR/THIRD-PARTY-LICENSES.txt" >&2
+        echo "Generate it first: cargo about generate --workspace --frozen -c about.toml packaging/about.hbs -o THIRD-PARTY-LICENSES.txt" >&2
+        exit 1
+    fi
+fi
 
 install -Dm755 "$BIN_DIR/hyperclix-p2pd" "$DESTDIR/usr/libexec/hyperclix-p2pd"
 install -Dm755 "$BIN_DIR/hyperclixd"     "$DESTDIR/usr/bin/hyperclixd"
@@ -37,6 +52,8 @@ install -Dm644 "$PKG_DIR/xyz.zeroform.HyperClix.desktop"       "$DESTDIR/usr/sha
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/icon.png"    "$DESTDIR/usr/share/icons/hicolor/256x256/apps/xyz.zeroform.HyperClix.png"
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/128x128.png" "$DESTDIR/usr/share/icons/hicolor/128x128/apps/xyz.zeroform.HyperClix.png"
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/32x32.png"   "$DESTDIR/usr/share/icons/hicolor/32x32/apps/xyz.zeroform.HyperClix.png"
+install -Dm644 "$ROOT_DIR/LICENSE"                               "$DESTDIR$LICENSE_DIR/LICENSE"
+install -Dm644 "$ROOT_DIR/THIRD-PARTY-LICENSES.txt"              "$DESTDIR$LICENSE_DIR/THIRD-PARTY-LICENSES.txt"
 
 if [[ -z "$DESTDIR" ]]; then
     systemd-sysusers /usr/lib/sysusers.d/hyperclix-p2p.conf
