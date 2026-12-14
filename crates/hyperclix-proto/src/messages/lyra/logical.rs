@@ -71,7 +71,7 @@ pub enum LogicalBody {
     Close(LogicalClose),
     Sync(LogicalSync),
     Auth(AuthExchange),
-    /// `LOGICAL_CONN_UPGRADE` (frame_type = 7) carrying `LogiConnUpgradeFrame` in field 8.
+    /// Link-upgrade frame carrying an encoded `LinkUpgradeFrame`.
     Upgrade(Vec<u8>),
     Unknown {
         kind: u64,

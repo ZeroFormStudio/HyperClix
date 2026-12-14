@@ -561,8 +561,8 @@ impl PhysicalActor {
         encrypted: bool,
         full: u32,
     ) -> Result<bool> {
-        // In `LogiConnResponseAckFrame`, `status_code == 0` (or omitted) means
-        // accepted; any non-zero value means rejected by the peer.
+        // A zero or omitted `status_code` in the logical ACK means accepted;
+        // any non-zero value means rejected by the peer.
         let status = status_code.unwrap_or(0);
         if connection.upgrade.is_client() {
             ensure!(

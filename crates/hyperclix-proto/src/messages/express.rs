@@ -33,7 +33,7 @@ pub fn handshake(port: u16, lanes: u8, key: &[u8; 16]) -> Vec<u8> {
     let mut fields = Vec::new();
     put_int(&mut fields, 0, 0);
     put_int(&mut fields, 1, 1);
-    // Single-link mode (tag 2 = 0): avoids spawning a secondary multi-link channel.
+    // Single-link mode: avoids spawning a secondary multi-link channel.
     put_int(&mut fields, 2, 0);
     put_int(&mut fields, 3, port.into());
     put(&mut fields, 5, 4, key);

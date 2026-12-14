@@ -65,10 +65,10 @@ impl PhysicalActor {
                 .connections
                 .get(&full)
                 .context("pending upgrade Logical is closed")?;
-            // Outbound upgrade (local requestor): send `LOGICAL_CONN_RESPONSE_ACK(type=3,
-            // status=0, tunnel_port)` with `field 8 = CLIENT_INTRODUCTION` on the new link.
-            // Inbound upgrade (phone requestor): send `LOGICAL_CONN_UPGRADE(type=7)` with
-            // `field 8 = CLIENT_INTRODUCTION`.
+            // Outbound upgrade (local requestor): send `LogicalBody::Ack` with
+            // `ClientIntroduction` on the new link.
+            // Inbound upgrade (phone requestor): send `LogicalBody::Upgrade` with
+            // `ClientIntroduction`.
             let inner = if connection.outgoing {
                 LogicalBody::Ack {
                     status_code: Some(0),

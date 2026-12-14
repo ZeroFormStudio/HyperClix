@@ -1,4 +1,4 @@
-//! Sandboxed non-root Wi-Fi Direct GC daemon (`hyperclix-p2pd`, P1 architecture).
+//! Sandboxed non-root Wi-Fi Direct GC daemon (`hyperclix-p2pd`).
 //!
 //! Creates an isolated concurrent virtual interface (`hcp2p0..7`), runs a private
 //! `wpa_supplicant` + built-in `AF_PACKET` DHCPv4 (`dhcproto` + `etherparse`) and

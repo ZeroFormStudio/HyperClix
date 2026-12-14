@@ -3,7 +3,7 @@ syntax = "proto2";
 package hyperclix.proto.features;
 
 // ---------------------------------------------------------------------------
-// Camera distributedHardware metadata
+// Camera hardware discovery and control metadata
 // ---------------------------------------------------------------------------
 
 message HardwareInfo {
@@ -40,7 +40,7 @@ message CameraEnvelope {
 }
 
 // ---------------------------------------------------------------------------
-// UniversalClipboard control messages
+// Cross-device clipboard control messages
 // ---------------------------------------------------------------------------
 
 message ClipboardTextRequest {
@@ -125,7 +125,7 @@ message ClipboardEnvelope {
 }
 
 // ---------------------------------------------------------------------------
-// MiShare FileSendProtocol
+// File transfer control messages
 // ---------------------------------------------------------------------------
 
 message WireFileInfo {

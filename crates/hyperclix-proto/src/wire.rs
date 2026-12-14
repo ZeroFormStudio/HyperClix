@@ -140,7 +140,7 @@ mod tests {
         let parsed = UpgradeFrame::decode(&raw).unwrap();
         assert_eq!(parsed.kind_enum(), Some(UpgradeFrameKind::ServerQuery));
         assert_eq!(upgrade::query_medium(&raw), Some(32));
-        let pb_frame = lyra::LogiConnUpgradeFrame::decode(raw.as_slice()).unwrap();
+        let pb_frame = lyra::LinkUpgradeFrame::decode(raw.as_slice()).unwrap();
         let q = pb_frame.server_query.unwrap();
         assert_eq!(q.can_be_server, None);
         assert_eq!(q.can_be_client, Some(1));

@@ -46,7 +46,7 @@ pub struct UpgradeOffer {
 
 impl UpgradeOffer {
     pub fn decode(data: &[u8]) -> Result<Option<Self>> {
-        let frame = pb::LogiConnUpgradeFrame::decode(data)?;
+        let frame = pb::LinkUpgradeFrame::decode(data)?;
         if frame.upgrade_type() != UpgradeFrameKind::ServerAvailable as u64 {
             return Ok(None);
         }
@@ -123,7 +123,7 @@ impl UpgradeOffer {
     }
 }
 
-/// `LogiConnUpgradeFrame.upgrade_type` (field 1).
+/// Link upgrade frame discriminator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeFrameKind {
     ServerAvailable = 1,
@@ -144,15 +144,15 @@ impl UpgradeFrameKind {
     }
 }
 
-/// Decoded `LogiConnClientIntroductionAckFrame` (`upgrade_type = 4`, field 5).
+/// True when `data` is a client-introduction acknowledgement frame.
 pub fn is_client_introduction_ack(data: &[u8]) -> Result<bool> {
-    let frame = pb::LogiConnUpgradeFrame::decode(data)?;
+    let frame = pb::LinkUpgradeFrame::decode(data)?;
     Ok(frame.upgrade_type() == UpgradeFrameKind::ClientIntroductionAck as u64)
 }
 
-/// Extract requested medium from an incoming `SERVER_QUERY` frame, if present.
+/// Extract requested medium from an incoming `ServerQuery` frame, if present.
 pub fn query_medium(data: &[u8]) -> Option<u64> {
-    let frame = pb::LogiConnUpgradeFrame::decode(data).ok()?;
+    let frame = pb::LinkUpgradeFrame::decode(data).ok()?;
     let medium = frame.server_query?.config?.medium();
     (medium != 0).then_some(medium)
 }
@@ -164,7 +164,7 @@ fn client_config(address: &str, medium: UpgradeMedium) -> pb::ClientConfig {
     }
 }
 
-/// One GC-only entry of `LogiConnP2pRolePairInfo` (`can_client = 1`, `can_server = 0`)
+/// One GC-only P2P role-pair entry (`can_be_client = 1`, `can_be_server = 0`)
 /// so role negotiation selects `Phone = GO, PC = GC` in both directions.
 fn gc_only_role_frame() -> pb::P2pRolePairs {
     pb::P2pRolePairs {
@@ -182,10 +182,9 @@ fn gc_only_role_frame() -> pb::P2pRolePairs {
     }
 }
 
-/// Build a GC-only `SERVER_QUERY` (`upgrade_type = 2`, `can_be_server = false`,
-/// `can_be_client = true`).
+/// Build a GC-only `ServerQuery` (`can_be_server = false`, `can_be_client = true`).
 pub fn query(address: &str, medium: UpgradeMedium) -> Vec<u8> {
-    pb::LogiConnUpgradeFrame {
+    pb::LinkUpgradeFrame {
         upgrade_type: Some(UpgradeFrameKind::ServerQuery as u64),
         server_query: Some(pb::ServerQuery {
             config: Some(client_config(address, medium)),
@@ -205,7 +204,7 @@ pub fn introduction(
     address: &str,
     medium: UpgradeMedium,
 ) -> Vec<u8> {
-    pb::LogiConnUpgradeFrame {
+    pb::LinkUpgradeFrame {
         upgrade_type: Some(UpgradeFrameKind::ClientIntroduction as u64),
         client_introduction: Some(pb::ClientIntroduction {
             device_id: Some(device_id.to_vec()),
@@ -227,7 +226,7 @@ pub struct UpgradeFrame {
 impl UpgradeFrame {
     pub fn decode(data: &[u8]) -> Result<Self> {
         Ok(Self {
-            kind: pb::LogiConnUpgradeFrame::decode(data)?.upgrade_type(),
+            kind: pb::LinkUpgradeFrame::decode(data)?.upgrade_type(),
         })
     }
 

@@ -1,4 +1,4 @@
-//! Camera distributedHardware metadata envelopes backed directly by `features.proto`.
+//! Camera hardware metadata envelopes backed by `features.proto`.
 use crate::Result;
 use crate::epoch_ms;
 pub use crate::wire::features::{CameraBody, CameraEnvelope, HardwareInfo};
@@ -59,8 +59,7 @@ pub fn hardware_message(
     .encode_to_vec()
 }
 
-/// Response to the phone's hardware metadata request, used by the PC-side
-/// distributedHardware service.
+/// Empty hardware metadata response sent by the PC peer.
 pub fn metadata_response(
     own_id: &str,
     seq_id: u64,

@@ -23,7 +23,7 @@ pub enum ChannelBody {
     Unknown(Vec<u8>),
 }
 
-/// Decode a raw `PeerPortRequest` protobuf embedded in QuickConnect `UserInfo` field 10.
+/// Decode a raw `PeerPortRequest` protobuf embedded in the initial `UserInfo`.
 pub fn decode_quick_peer_port(data: &[u8]) -> Result<(u64, Vec<u8>)> {
     let req = pb::PeerPortRequest::decode(data)?;
     Ok((req.id(), req.key.unwrap_or_default()))

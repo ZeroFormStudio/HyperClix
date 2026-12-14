@@ -115,7 +115,7 @@ impl PhysicalActor {
         if c.service_responded {
             // The phone retransmits the same ServiceRequest when its ACK was
             // delayed. Re-send the cached acceptance (including any pending
-            // field 8 upgrade payload) without creating a duplicate SDK port.
+            // upgrade payload) without creating a duplicate SDK port.
             self.send_inner(
                 c,
                 &LogicalBody::ServiceResponse {
@@ -178,7 +178,7 @@ impl PhysicalActor {
                 .wifi_capabilities
                 .is_some_and(crate::WifiCapabilities::supports_gc)
             {
-                // Reply with `LOGICAL_CONN_RESPONSE(status=0)` + `field 8 = SERVER_QUERY(GC-only)`
+                // Reply with an accepted `ServiceResponse` carrying a GC-only `ServerQuery`
                 // so the phone starts its own P2P GO while Linux joins as GC.
                 let address = self
                     .session

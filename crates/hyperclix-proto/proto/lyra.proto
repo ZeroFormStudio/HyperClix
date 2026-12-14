@@ -55,11 +55,8 @@ message NetworkDevice {
   optional string market_name = 20;
   optional uint64 supported_medium = 21;
   optional string short_id = 23;
-  // TrustedDeviceInfoFrame field 25 (`kcp_port`).
   optional uint32 lan_port = 25;
-  // TrustedDeviceInfoFrame field 35 (`ip`).
   optional bytes lan_ip = 35;
-  // TrustedDeviceInfoFrame field 36 (`ssid`).
   optional bytes wifi_ssid = 36;
 }
 
@@ -312,7 +309,7 @@ message ClientIntroduction {
 
 message ClientIntroductionAck {}
 
-message LogiConnUpgradeFrame {
+message LinkUpgradeFrame {
   optional uint64 upgrade_type = 1;
   optional ServerAvailable server_available = 2;
   optional ServerQuery server_query = 3;
@@ -321,7 +318,7 @@ message LogiConnUpgradeFrame {
 }
 
 // ---------------------------------------------------------------------------
-// MessageCenter Networking module-1 envelope
+// Networking topic envelope
 // ---------------------------------------------------------------------------
 
 message MessageCenterBody {

@@ -1,4 +1,4 @@
-//! Continuity SDK FILE packets (`ChannelFrame`).
+//! SDK FILE stream packets.
 use super::media::MediaPacket;
 use crate::Result;
 use anyhow::{Context, ensure};

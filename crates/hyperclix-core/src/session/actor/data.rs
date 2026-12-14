@@ -287,9 +287,9 @@ impl PhysicalActor {
         }
         Ok(())
     }
-    /// Minimal PC-side distributedHardware service: answer the phone's metadata
-    /// requests so its HardwareController keeps this PC online. The PC exposes
-    /// no distributable hardware, so the response carries an empty list.
+    /// Minimal PC-side hardware metadata responder so the phone keeps this peer
+    /// online. The PC exposes no distributable hardware, so the response carries
+    /// an empty list.
     async fn receive_hardware_service(&mut self, c: &mut LogicalConnection, data: &[u8]) {
         tracing::debug!(
             target: "session",

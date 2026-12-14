@@ -1,5 +1,4 @@
-//! Normal-account MiShare transfer using `FileSendProtocol` + MiExpress TCP
-//! over LAN and Wi-Fi Direct (`miLyraShareTransfer`).
+//! MiShare file transfer over LAN and Wi-Fi Direct.
 
 mod express;
 mod receive;

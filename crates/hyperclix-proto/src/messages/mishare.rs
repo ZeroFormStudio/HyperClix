@@ -1,11 +1,11 @@
-//! MiShare `FileSendProtocol` envelopes backed directly by `features.proto`.
+//! File transfer control envelopes backed by `features.proto`.
 pub use crate::wire::features::{
     FileSendCancelBody, FileSendCompleteRequestBody, FileSendCompleteResponseBody,
     FileSendEnvelope, FileSendRequestBody, FileSendRequestResponseBody, WireFileInfo,
 };
 use prost::Message as _;
 
-/// `FileSendProtocol.tag` values (phone `y2.d`, authoritative).
+/// Control envelope tag values.
 pub const TAG_REQUEST: u64 = 1;
 pub const TAG_REQUEST_RESPONSE: u64 = 2;
 pub const TAG_CANCEL: u64 = 3;

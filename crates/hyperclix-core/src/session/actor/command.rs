@@ -126,8 +126,8 @@ impl PhysicalActor {
             "Networking Logical has not completed service response"
         );
         // Already-connected logical channels reject non-Disconnect frames (error 15014).
-        // Medium upgrade opens a fresh logical channel carrying `ServiceRequest` + `medium`
-        // + `field 8 = SERVER_QUERY`, leaving `self.network_full` untouched.
+        // Medium upgrade opens a fresh logical channel carrying a `ServiceRequest`, target
+        // medium, and `ServerQuery` upgrade payload, leaving `self.network_full` untouched.
         let full = self.start_logical(
             crate::session::NETWORKING,
             crate::session::TRUST_PAIR,
