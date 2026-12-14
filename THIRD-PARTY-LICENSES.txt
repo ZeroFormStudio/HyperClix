@@ -14,7 +14,7 @@ Vendored C Components
 ------------------------------------------------------------------------
 Rust Crates Summary
 ------------------------------------------------------------------------
-- MIT License (417 crates)
+- MIT License (410 crates)
 - ISC License (24 crates)
 - Unicode License v3 (19 crates)
 - Apache License 2.0 (13 crates)
@@ -6597,35 +6597,6 @@ MIT License (MIT)
 ========================================================================
 
 Used by:
-- hyperclix-core 0.1.0
-
-MIT License
-
-Copyright (c) 2017 Lin Wei (skywind3000 at gmail.com)
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
-========================================================================
-MIT License (MIT)
-========================================================================
-
-Used by:
 - cfb 0.14.0 (https://github.com/mdsteele/rust-cfb)
 
 MIT License
@@ -7346,12 +7317,6 @@ MIT License (MIT)
 ========================================================================
 
 Used by:
-- hyperclix-ipc 0.1.0
-- hyperclix-media 0.1.0
-- hyperclix-p2pd 0.1.0
-- hyperclix-proto 0.1.0
-- hyperclix-ui 0.1.0
-- hyperclixd 0.1.0
 - brotli-decompressor 6.4.0 (https://github.com/dropbox/rust-brotli-decompressor)
 - cookie-factory 0.3.3 (https://github.com/rust-bakery/cookie-factory)
 - dhcproto-macros 0.2.0 (https://github.com/bluecatengineering/dhcproto)

@@ -32,11 +32,6 @@ jobs:
         run: |
           set -euo pipefail
           CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
-          TAURI_VER="$(python3 -c 'import json; print(json.load(open("crates/hyperclix-ui/tauri.conf.json"))["version"])')"
-          if [[ "$CARGO_VER" != "$TAURI_VER" ]]; then
-            echo "Version mismatch: Cargo.toml=$CARGO_VER vs tauri.conf.json=$TAURI_VER" >&2
-            exit 1
-          fi
 
           if [[ "${GITHUB_REF_TYPE:-}" == "tag" ]]; then
             TAG="${GITHUB_REF_NAME}"

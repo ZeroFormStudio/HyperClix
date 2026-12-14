@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish.workspace = true
 description = "HyperClix xyz.zeroform.HyperClix D-Bus identifiers, DTOs and Session D-Bus client"
 
 [features]
