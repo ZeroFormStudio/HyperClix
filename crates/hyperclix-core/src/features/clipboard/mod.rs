@@ -159,8 +159,11 @@ impl Clipboard {
         let capability = session.peer_service_data(PHONE_SERVICE).context(
             "phone has not advertised the universalClipboard service; enable cross-device clipboard on the phone and reconnect",
         )?;
+        // EEA phones advertise the universalClipboard service with empty data
+        // even when clipboard is enabled (real PC clients proceed on service
+        // presence alone), so only treat an explicit cleared bit as disabled.
         ensure!(
-            capability.first().is_some_and(|value| value & 1 != 0),
+            capability.first().is_none_or(|value| value & 1 != 0),
             "phone universalClipboard capability bit is disabled"
         );
         let cache = cache.as_ref().to_path_buf();
