@@ -27,7 +27,7 @@
 | **妙享桌面 & 独立应用窗口** | H.264/HEVC VA-API 硬件解码（支持设置页一键切换软解）+ WebGL2 零拷贝 YUV 渲染、键鼠与中文 IME 输入、文件拖入、本机独立投屏音量（默认静音）、独立 App 窗口自由拖拽调整画布尺寸（保持手机原生 DPI） |
 | **跨设备剪贴板** | `hyperclixd` 后台双向同步（文本、HTML、图片、文件），自动适配 Wayland (`ext-data-control-v1` / `zwlr-data-control-v1`) 与 X11 / Ubuntu GNOME XWayland (`XFixes`) |
 | **应用接力（App Relay）** | 监听手机当前接力状态，支持一键接力打开独立 App 窗口、浏览器 URL 与文档 |
-| **手机相机 & 虚拟摄像头** | 无线预览手机前后摄，支持输出至 `v4l2loopback` 虚拟摄像头节点 |
+| **手机相机 & 虚拟摄像头** | 无线预览手机前后摄，支持原生 PipeWire 虚拟摄像头输出 |
 | **后台守护与系统托盘** | `hyperclixd`（Session D-Bus + `OwnedFd` 原始码流 + `StatusNotifierItem` 托盘）+ `hyperclix-p2pd`（非 root 能力沙盒 + Polkit + `rtnetlink` + `dhcproto`），关闭主界面后释放 WebKit/GPU 内存并保持后台互联 |
 | **现代桌面客户端** | Tauri 2 + React 19 + Tailwind v4 薄客户端，提供首次启动引导向导、多语言界面（`ui/src/locales/*.json`，支持社区翻译扩展）、深浅双色主题、可展开编辑的独立应用窗口尺寸记忆、统一实时 `daemon` + `ui` 日志查看与动态调级、版本校验与手动检查更新、配置持久化及独立 WebGL2 投屏/相机窗口 |
 
@@ -77,7 +77,7 @@
 项目采用分层 Rust Workspace 与最小权限分离设计，主业务进程以普通用户权限运行：
 
 - **`crates/hyperclix-proto`**：冻结的 `.proto`（`prost`）线协议与底层分帧定义（Lyra / Auth / Mirror / Camera / Clipboard / MiShare），零网络与媒体依赖。
-- **`crates/hyperclix-media`**：WFD RTSP/RTP 桥接与可选的 `libav`（VA-API 硬件解码优先、零 `sws_scale` NV12/YUV420P 平面输出）/ ALSA / V4L2 播放管线（`decode` feature）。
+- **`crates/hyperclix-media`**：WFD RTSP/RTP 桥接与可选的 `libav`（VA-API 硬件解码优先、零 `sws_scale` NV12/YUV420P 平面输出）/ ALSA / PipeWire 播放管线（`decode` feature）。
 - **`crates/hyperclix-ipc`**：`xyz.zeroform.HyperClix` D-Bus 契约、DTO 与 `DaemonClient`（极轻依赖，供前端与工具共用）。
 - **`crates/hyperclix-core`**：多账号身份与证书、网络传输（LAN KCP / 无配对 BLE L2CAP ATT / Wi-Fi Direct）、会话状态机与全部互联业务（不链接 FFmpeg / ALSA）。
 - **`crates/hyperclixd`**（`systemd --user` 用户态守护进程）：
@@ -103,8 +103,9 @@
 - **工具链**：C 编译器、`pkg-config`、`libclang`、`protoc`（Protobuf 编译器）
 - **系统开发库**：
   - OpenSSL（`libssl` / `libcrypto`）
-  - FFmpeg 9 开发库（`libavcodec`、`libavformat`、`libavutil`、`libswscale`、`libswresample`、`libavdevice`）
+  - FFmpeg 9 开发库（`libavcodec`、`libavformat`、`libavutil`、`libswscale`、`libswresample`）
   - ALSA 开发库（`libasound`）
+  - PipeWire 开发库（`libpipewire-0.3`）
   - Tauri 2 Linux 运行库：`webkit2gtk-4.1`、`gtk3`、`librsvg`
 
 ### 运行时依赖
@@ -112,7 +113,7 @@
 - **蓝牙发现**：BlueZ（`bluetoothd`）
 - **并发 Wi-Fi Direct**：`iw`、`wpa_supplicant`、`wpa_cli`（开发模式未安装系统服务时需 `pkexec`）
 - **硬件视频解码（推荐）**：VA-API 驱动（AMD/Intel 核显或 Mesa VA-API，不可用时自动回退软件解码）
-- **虚拟摄像头（可选）**：`v4l2loopback` 内核模块
+- **虚拟摄像头（可选）**：PipeWire（原生 `Video/Source` 虚拟摄像头节点，无需加载内核模块）
 
 ---
 
@@ -146,11 +147,7 @@ sudo ./packaging/uninstall.sh
 ./run.sh
 ```
 
-可选：为手机相机输出创建虚拟摄像头节点（例如 `/dev/video10`）：
-
-```sh
-sudo modprobe v4l2loopback video_nr=10 card_label="HyperClix Camera" exclusive_caps=1
-```
+Arch Linux 用户也可使用仓库内置的 AUR `PKGBUILD`（正式版 `packaging/aur/hyperclix/` 与开发版 `packaging/aur/hyperclix-git/`）。
 
 ---
 

@@ -105,6 +105,7 @@
   "qr.loadFailed": "二维码加载失败",
   "qr.remaining": "剩余 {mins}:{secs}",
   "qr.expired": "已过期",
+  "qr.scanPathHint": "设置 → 小米账号 → 扫一扫",
 
   "dashboard.title": "连接手机",
   "dashboard.hideNetwork": "收起网络",
@@ -163,8 +164,8 @@
   "camera.rear": "后置镜头",
   "camera.front": "前置镜头",
   "camera.resolution": "采集规格",
-  "camera.v4l2Toggle": "输出到 v4l2loopback 虚拟摄像头",
-  "camera.deviceNode": "设备节点",
+  "camera.virtualCameraToggle": "输出到 PipeWire 虚拟摄像头",
+  "camera.virtualCameraName": "设备名称",
 
   "settings.theme": "外观主题",
   "settings.language": "界面语言",

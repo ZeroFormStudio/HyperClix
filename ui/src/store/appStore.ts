@@ -405,7 +405,13 @@ export const useAppStore = create<AppStore>((set, get) => {
       const cur = get().config;
       if (!cur) return;
       void runAction(() =>
-        api.openCameraViewer(cameraId, width, height, cur.v4l2_enabled, cur.v4l2_device),
+        api.openCameraViewer(
+          cameraId,
+          width,
+          height,
+          cur.virtual_camera_enabled,
+          cur.virtual_camera_name,
+        ),
       );
     },
 

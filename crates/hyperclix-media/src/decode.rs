@@ -4,7 +4,7 @@ use super::{
     Control, PlaybackOptions, VideoFrame, VideoPixelFormat,
     audio::{AudioDecoder, audio_playback},
     audio_queue,
-    v4l2::VirtualCamera,
+    pipewire::VirtualCamera,
 };
 use crate::Result;
 use anyhow::{Context, ensure};
@@ -585,6 +585,18 @@ impl VideoOutput {
             }
         };
 
+        if let Some(name) = &options.virtual_camera {
+            if self
+                .sink
+                .as_ref()
+                .is_none_or(|s| s.width != width || s.height != height)
+            {
+                self.sink = None;
+                self.sink = Some(VirtualCamera::new(name, width, height, pixel_format)?);
+            }
+            self.sink.as_ref().unwrap().write(pixel_format, &packed);
+        }
+
         let mut shared = control.shared.lock().unwrap();
         let pts = pts.unwrap_or(0.0);
         // Live mirroring keeps a short 3-frame ring so latency stays minimal and audio
@@ -605,18 +617,6 @@ impl VideoOutput {
         shared.stats.decoded_frames += 1;
         shared.stats.width = width;
         shared.stats.height = height;
-        drop(shared);
-        if let Some(path) = &options.v4l2_device {
-            if self
-                .sink
-                .as_ref()
-                .is_none_or(|s| s.width != width || s.height != height)
-            {
-                self.sink = None;
-                self.sink = Some(VirtualCamera::new(path, width, height)?);
-            }
-            self.sink.as_mut().unwrap().write(frame)?;
-        }
         Ok(())
     }
 }

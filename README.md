@@ -27,7 +27,7 @@ An independent, open-source Linux cross-device interconnect client compatible wi
 | **Screen Mirror & Standalone App Windows** | H.264/HEVC VA-API hardware decoding (one-click switch to software decode in Settings) + zero-copy WebGL2 YUV rendering, keyboard/mouse & CJK IME input, file drag-and-drop, independent local viewer volume (muted by default), and resizable standalone app windows that preserve phone-native DPI |
 | **Cross-Device Clipboard** | Background bidirectional sync (text, HTML, images, files) inside `hyperclixd`, automatically supporting Wayland (`ext-data-control-v1` / `zwlr-data-control-v1`) and X11 / Ubuntu GNOME XWayland (`XFixes`) |
 | **App Relay** | Tracks the phone's active relay state for one-click handoff to standalone app windows, browser URLs, and documents |
-| **Phone Camera & Virtual Webcam** | Wireless preview of front/rear phone cameras with optional output to a `v4l2loopback` virtual webcam device |
+| **Phone Camera & Virtual Webcam** | Wireless preview of front/rear phone cameras with optional native PipeWire virtual webcam output |
 | **Background Daemon & System Tray** | `hyperclixd` (Session D-Bus + `OwnedFd` raw stream handoff + `StatusNotifierItem` tray) + `hyperclix-p2pd` (non-root capability sandbox + Polkit + `rtnetlink` + `dhcproto`); closing the main UI frees WebKit/GPU memory while keeping background connectivity alive |
 | **Modern Desktop Client** | Thin Tauri 2 + React 19 + Tailwind v4 UI with first-run setup wizard, community-extensible i18n (`ui/src/locales/*.json`), light/dark themes, expandable per-app window size editor, unified real-time `daemon` + `ui` Logs viewer with live capture-level switching, version mismatch & update checks, and standalone WebGL2 viewer windows |
 
@@ -77,7 +77,7 @@ An independent, open-source Linux cross-device interconnect client compatible wi
 HyperClix uses a layered Rust workspace with strict privilege separation so all primary application logic runs as a regular unprivileged user:
 
 - **`crates/hyperclix-proto`**: Wire-level `.proto` (`prost`) schemas and low-level framing (Lyra / Auth / Mirror / Camera / Clipboard / MiShare) with zero networking or media dependencies.
-- **`crates/hyperclix-media`**: WFD RTSP/RTP bridge and optional `libav` (VA-API hardware decode first, zero-`sws_scale` NV12/YUV420P planar output) / ALSA / V4L2 playback pipeline (`decode` feature).
+- **`crates/hyperclix-media`**: WFD RTSP/RTP bridge and optional `libav` (VA-API hardware decode first, zero-`sws_scale` NV12/YUV420P planar output) / ALSA / PipeWire playback pipeline (`decode` feature).
 - **`crates/hyperclix-ipc`**: `xyz.zeroform.HyperClix` D-Bus contract, DTOs, and lightweight `DaemonClient`.
 - **`crates/hyperclix-core`**: Multi-account identity & certificates, transports (LAN KCP / pairing-free BLE L2CAP ATT / Wi-Fi Direct), session state machine, and all interconnect features (no FFmpeg or ALSA dependency).
 - **`crates/hyperclixd`** (`systemd --user` daemon):
@@ -103,8 +103,9 @@ Supports **Wayland and X11 Linux desktops** (KDE Plasma, GNOME / Ubuntu, Sway, H
 - **Toolchain**: C compiler, `pkg-config`, `libclang`, `protoc` (Protobuf compiler)
 - **System Development Libraries**:
   - OpenSSL (`libssl` / `libcrypto`)
-  - FFmpeg 9 dev libraries (`libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`, `libavdevice`)
+  - FFmpeg 9 dev libraries (`libavcodec`, `libavformat`, `libavutil`, `libswscale`, `libswresample`)
   - ALSA dev library (`libasound`)
+  - PipeWire dev library (`libpipewire-0.3`)
   - Tauri 2 Linux libraries: `webkit2gtk-4.1`, `gtk3`, `librsvg`
 
 ### Runtime Dependencies
@@ -112,7 +113,7 @@ Supports **Wayland and X11 Linux desktops** (KDE Plasma, GNOME / Ubuntu, Sway, H
 - **Bluetooth discovery**: BlueZ (`bluetoothd`)
 - **Concurrent Wi-Fi Direct**: `iw`, `wpa_supplicant`, `wpa_cli` (`pkexec` needed when running uninstalled from source)
 - **Hardware video decoding (recommended)**: VA-API driver (AMD/Intel iGPU or Mesa VA-API; falls back to CPU decode automatically)
-- **Virtual webcam (optional)**: `v4l2loopback` kernel module
+- **Virtual webcam (optional)**: PipeWire (`Video/Source` camera node, no kernel module required)
 
 ---
 
@@ -148,11 +149,7 @@ sudo ./packaging/uninstall.sh
 ./run.sh
 ```
 
-Optional: create a virtual webcam node (e.g. `/dev/video10`) for phone camera output:
-
-```sh
-sudo modprobe v4l2loopback video_nr=10 card_label="HyperClix Camera" exclusive_caps=1
-```
+Arch Linux AUR `PKGBUILD` templates for both release (`packaging/aur/hyperclix/`) and git (`packaging/aur/hyperclix-git/`) builds are also provided.
 
 ---
 

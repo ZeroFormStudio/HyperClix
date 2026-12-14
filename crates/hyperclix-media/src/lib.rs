@@ -6,7 +6,6 @@ use std::collections::VecDeque;
 #[cfg(feature = "decode")]
 use std::sync::atomic::AtomicU32;
 use std::{
-    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -28,7 +27,7 @@ mod decode;
 mod player;
 mod rtsp;
 #[cfg(feature = "decode")]
-mod v4l2;
+mod pipewire;
 mod wfd;
 mod wfd_bridge;
 
@@ -86,11 +85,13 @@ pub struct CameraFeed {
     pub height: u32,
 }
 
+pub const DEFAULT_VIRTUAL_CAMERA_NAME: &str = "HyperClix Camera";
+
 #[derive(Clone, Debug)]
 pub struct PlaybackOptions {
     pub audio: bool,
     pub audio_device: String,
-    pub v4l2_device: Option<PathBuf>,
+    pub virtual_camera: Option<String>,
     pub hw_decode: bool,
 }
 
@@ -99,7 +100,7 @@ impl Default for PlaybackOptions {
         Self {
             audio: true,
             audio_device: "auto".into(),
-            v4l2_device: None,
+            virtual_camera: None,
             hw_decode: true,
         }
     }

@@ -58,8 +58,9 @@ rtnetlink = "0.24"
 netlink-packet-core = "0.9"
 netlink-sys = "0.9"
 socket2 = { version = "0.6", features = ["all"] }
-ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "device", "software-scaling", "software-resampling"] }
+ffmpeg-next = { version = "9", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 alsa = "0.11"
+pipewire = { version = "0.10", features = ["v0_3_34"] }
 libc = "0.2"
 flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp"] }

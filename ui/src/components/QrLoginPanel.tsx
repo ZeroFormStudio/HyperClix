@@ -141,6 +141,10 @@ export function QrLoginPanel({
             {t('common.refresh')}
           </button>
         </div>
+
+        <p className="text-[11px] text-center" style={{ color: 'var(--hc-text-subtle)' }}>
+          {t('qr.scanPathHint')}
+        </p>
       </div>
     </div>
   );

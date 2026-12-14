@@ -142,15 +142,15 @@ export const api = {
     cameraId: number,
     width: number,
     height: number,
-    useV4l2: boolean,
-    v4l2Path: string,
+    virtualCamera: boolean,
+    virtualCameraName: string,
   ) =>
     invoke<ViewerBootstrap>('open_camera_viewer', {
       cameraId,
       width,
       height,
-      useV4l2,
-      v4l2Path,
+      virtualCamera,
+      virtualCameraName,
     }),
   getViewerBootstrap: (streamId: string) =>
     invoke<ViewerBootstrap>('get_viewer_bootstrap', { streamId }),

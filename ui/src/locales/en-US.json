@@ -105,6 +105,7 @@
   "qr.loadFailed": "Failed to load QR code",
   "qr.remaining": "Expires in {mins}:{secs}",
   "qr.expired": "Expired",
+  "qr.scanPathHint": "Settings → Xiaomi Account → Scan",
 
   "dashboard.title": "Connect Phone",
   "dashboard.hideNetwork": "Hide network",
@@ -163,8 +164,8 @@
   "camera.rear": "Rear",
   "camera.front": "Front",
   "camera.resolution": "Resolution",
-  "camera.v4l2Toggle": "Output to v4l2loopback virtual camera",
-  "camera.deviceNode": "Device node",
+  "camera.virtualCameraToggle": "Output to PipeWire virtual camera",
+  "camera.virtualCameraName": "Camera name",
 
   "settings.theme": "Theme",
   "settings.language": "Language",

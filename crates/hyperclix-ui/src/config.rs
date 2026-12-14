@@ -42,8 +42,8 @@ pub(crate) struct AppConfig {
     pub audio_enabled: bool,
     pub audio_device: String,
     pub hw_decode_enabled: bool,
-    pub v4l2_enabled: bool,
-    pub v4l2_device: String,
+    pub virtual_camera_enabled: bool,
+    pub virtual_camera_name: String,
     /// When `false` (default), right-click sends native mouse right button.
     /// When `true`, right-click sends Android Back navigation.
     pub viewer_right_click_back: bool,
@@ -73,8 +73,8 @@ impl Default for AppConfig {
             audio_enabled: true,
             audio_device: "auto".into(),
             hw_decode_enabled: true,
-            v4l2_enabled: false,
-            v4l2_device: "/dev/video10".into(),
+            virtual_camera_enabled: false,
+            virtual_camera_name: hyperclix_media::DEFAULT_VIRTUAL_CAMERA_NAME.into(),
             viewer_right_click_back: false,
             viewer_volume_bp: 5000,
             last_device: None,

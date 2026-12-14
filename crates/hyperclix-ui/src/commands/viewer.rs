@@ -4,7 +4,6 @@ use super::{UiState, err_str, normalize_app_size};
 use crate::{config, keymap, video_server::ViewerBootstrap, viewer};
 use hyperclix_ipc::{ScreenInputDto, ScreenStreamMeta, events, stream_hints};
 use hyperclix_media::{MediaPlayer, PlaybackOptions};
-use std::path::PathBuf;
 use tauri::{AppHandle, Emitter, State};
 
 async fn launch_screen_viewer(
@@ -21,7 +20,7 @@ async fn launch_screen_viewer(
         PlaybackOptions {
             audio: cfg.audio_enabled,
             audio_device: cfg.audio_device,
-            v4l2_device: None,
+            virtual_camera: None,
             hw_decode: cfg.hw_decode_enabled,
         },
     );
@@ -94,8 +93,8 @@ pub(crate) async fn open_camera_viewer(
     camera_id: u32,
     width: u32,
     height: u32,
-    use_v4l2: bool,
-    v4l2_path: String,
+    virtual_camera: bool,
+    virtual_camera_name: String,
 ) -> Result<ViewerBootstrap, String> {
     let client = state.require_daemon().await?;
     let (meta, stream) = client
@@ -107,8 +106,7 @@ pub(crate) async fn open_camera_viewer(
     } else {
         stream_hints::CAMERA_H264
     };
-    let v4l2_device =
-        (use_v4l2 && !v4l2_path.trim().is_empty()).then(|| PathBuf::from(v4l2_path.trim()));
+    let virtual_camera = virtual_camera.then_some(virtual_camera_name);
     let hw_decode = state.config.lock().await.hw_decode_enabled;
     let player = MediaPlayer::play_fd(
         stream,
@@ -116,7 +114,7 @@ pub(crate) async fn open_camera_viewer(
         PlaybackOptions {
             audio: false,
             audio_device: "auto".into(),
-            v4l2_device,
+            virtual_camera,
             hw_decode,
         },
     );

@@ -9,7 +9,7 @@ theme: 'system' | 'dark' | 'light',
 /**
  * Blur the translucent shell behind the sidebar and window chrome (Wayland).
  */
-background_blur: boolean, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, v4l2_enabled: boolean, v4l2_device: string, 
+background_blur: boolean, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, virtual_camera_enabled: boolean, virtual_camera_name: string, 
 /**
  * When `false` (default), right-click sends native mouse right button.
  * When `true`, right-click sends Android Back navigation.

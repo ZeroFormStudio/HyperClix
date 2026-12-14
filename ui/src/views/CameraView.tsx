@@ -21,16 +21,16 @@ export function CameraView({
   const { t } = useI18n();
   const [cameraId, setCameraId] = useState(0);
   const [resolution, setResolution] = useState<'720p' | '1080p'>('720p');
-  const [v4l2Draft, setV4l2Draft] = useState(config.v4l2_device);
+  const [cameraNameDraft, setCameraNameDraft] = useState(config.virtual_camera_name);
 
   useEffect(() => {
-    setV4l2Draft(config.v4l2_device);
-  }, [config.v4l2_device]);
+    setCameraNameDraft(config.virtual_camera_name);
+  }, [config.virtual_camera_name]);
 
-  const commitV4l2 = () => {
-    const trimmed = v4l2Draft.trim() || '/dev/video10';
-    if (trimmed !== config.v4l2_device) {
-      onUpdateConfig({ ...config, v4l2_device: trimmed });
+  const commitCameraName = () => {
+    const trimmed = cameraNameDraft.trim() || 'HyperClix Camera';
+    if (trimmed !== config.virtual_camera_name) {
+      onUpdateConfig({ ...config, virtual_camera_name: trimmed });
     }
   };
 
@@ -116,26 +116,28 @@ export function CameraView({
         <div className="ln-card p-4 space-y-3">
           <SettingToggleRow
             className=""
-            title={t('camera.v4l2Toggle')}
-            checked={config.v4l2_enabled}
-            onToggle={() => onUpdateConfig({ ...config, v4l2_enabled: !config.v4l2_enabled })}
+            title={t('camera.virtualCameraToggle')}
+            checked={config.virtual_camera_enabled}
+            onToggle={() =>
+              onUpdateConfig({ ...config, virtual_camera_enabled: !config.virtual_camera_enabled })
+            }
           />
-          {config.v4l2_enabled && (
+          {config.virtual_camera_enabled && (
             <div className="flex items-center gap-2">
               <span className="text-[11px] shrink-0" style={{ color: 'var(--hc-text-subtle)' }}>
-                {t('camera.deviceNode')}
+                {t('camera.virtualCameraName')}
               </span>
               <input
-                value={v4l2Draft}
-                onChange={(e) => setV4l2Draft(e.target.value)}
-                onBlur={commitV4l2}
+                value={cameraNameDraft}
+                onChange={(e) => setCameraNameDraft(e.target.value)}
+                onBlur={commitCameraName}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     e.currentTarget.blur();
                   }
                 }}
-                placeholder="/dev/video10"
-                className="ln-sub flex-1 px-2.5 py-1.5 text-xs font-mono outline-none"
+                placeholder="HyperClix Camera"
+                className="ln-sub flex-1 px-2.5 py-1.5 text-xs outline-none"
                 style={{ color: 'var(--hc-text)' }}
               />
             </div>
