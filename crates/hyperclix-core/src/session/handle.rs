@@ -760,6 +760,18 @@ impl Session {
             .context("Networking is closed; cannot update service registration")?;
         wait.await?
     }
+    /// Toggle local acceptance of inbound UniversalClipboard channels without
+    /// withdrawing `pcmanager:universalClipboard` from Networking discovery.
+    pub(crate) async fn set_clipboard_active(&self, active: bool) -> Result<()> {
+        let (reply, wait) = oneshot::channel();
+        self.inner
+            .commands
+            .send(Command::SetClipboardActive { active, reply })
+            .await
+            .context("Networking is closed; cannot update clipboard state")?;
+        wait.await
+            .context("Networking closed before clipboard state updated")
+    }
     /// Publish the PC-side hardware service after Networking is up. Doing it
     /// in the initial NetworkDevice makes the phone open a reverse logical
     /// while the Physical/auth handshake is still in flight.

@@ -64,8 +64,9 @@ impl WfdBridge {
         let control = Control::new();
         let (closed_tx, closed_rx) = watch::channel(false);
         tracing::info!(
-            "[media-bridge={:p}] RTSP={peer}:{port} RTP={local_ip}:{rtp_port}",
-            Arc::as_ptr(&control)
+            "[media-bridge={:p}] RTSP={peer}:{port} (local={local_ip}) RTP={}:{rtp_port}",
+            Arc::as_ptr(&control),
+            Ipv4Addr::UNSPECIFIED
         );
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
         let c = control.clone();

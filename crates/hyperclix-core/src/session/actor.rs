@@ -181,7 +181,6 @@ impl PhysicalActor {
         let own_device = network_device(session.account(), &session.inner.options)?;
         let (network_events, media_events) = mpsc::channel(32);
         let peer_type = session.inner.endpoint.device_type;
-        let clipboard_active = session.inner.options.publish_clipboard;
         let primary_route = (session.inner.endpoint.local_ip, session.inner.endpoint.ip);
         Ok(Self {
             session,
@@ -197,7 +196,7 @@ impl PhysicalActor {
             ready: Some(ready),
             own_device,
             service_version: 0,
-            clipboard_active,
+            clipboard_active: false,
             network_full: 0,
             media_events,
             media_sender: network_events,

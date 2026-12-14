@@ -59,7 +59,6 @@ pub struct ConnectOptions {
     pub publish_mishare: bool,
     /// Publish the notification service used by the phone's device-info filter.
     pub publish_notifications: bool,
-    pub publish_clipboard: bool,
     /// Protocol region. None follows the authenticated peer's advertised region.
     pub build_region: Option<String>,
     pub timeout: Duration,
@@ -79,7 +78,6 @@ impl Default for ConnectOptions {
             p2p_device_address: None,
             publish_mishare: true,
             publish_notifications: true,
-            publish_clipboard: false,
             build_region: None,
             timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
@@ -231,6 +229,10 @@ enum Command {
         name: String,
         data: Option<Vec<u8>>,
         reply: oneshot::Sender<Result<()>>,
+    },
+    SetClipboardActive {
+        active: bool,
+        reply: oneshot::Sender<()>,
     },
     CloseChannel(u32, bool, oneshot::Sender<Result<()>>),
     RetrySdk {

@@ -243,4 +243,15 @@ mod tests {
         assert_eq!(unbound.peer_addr().unwrap().port(), port);
         accept_task.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn bind_rtp_rtcp_pair_binds_adjacent_wildcard_ports() {
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair().await.unwrap();
+        let rtp_addr = rtp.local_addr().unwrap();
+        let rtcp_addr = rtcp.local_addr().unwrap();
+        assert_eq!(rtp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(rtcp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(rtp_addr.port(), rtp_port);
+        assert_eq!(rtcp_addr.port(), rtp_port + 1);
+    }
 }

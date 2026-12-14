@@ -31,8 +31,7 @@ the fixes required for this environment stay traceable.
 
 ## Fixes required on this setup
 
-Three bugs surfaced on this configuration; each is an isolated commit on
-this branch:
+Three bugs surfaced on this configuration (fixed in PR #4):
 
 1. **Wildcard RTP/RTCP bind** (`fix(media)`): with several interfaces on
    one subnet, the phone delivered RTP to the interface address chosen by

@@ -66,6 +66,10 @@ impl PhysicalActor {
             } => {
                 let _ = reply.send(self.update_service(&app, &name, data.as_deref()));
             }
+            Command::SetClipboardActive { active, reply } => {
+                self.set_clipboard_active(active);
+                let _ = reply.send(());
+            }
             Command::CloseChannel(id, force, reply) => {
                 let result = self.close_channel(id, force).await;
                 let _ = reply.send(result);
@@ -349,26 +353,31 @@ impl PhysicalActor {
         let physical = connection.physical;
         let packet = network_transport(connection, 0, &sync)?;
         self.queue_on(physical, &packet)?;
-        if app == "pcmanager" && name == "universalClipboard" {
-            self.clipboard_active = data.is_some();
-            if data.is_none() {
-                for channel in self
-                    .accepted
-                    .remove(crate::protocol::service::CLIPBOARD_LOCAL)
-                    .unwrap_or_default()
-                {
-                    tokio::spawn(async move {
-                        let _ = channel.close().await;
-                    });
-                }
-            }
-        }
         self.phase(&format!(
             "Networking: {} service {app}:{name} state_version={}",
             if data.is_some() { "published" } else { "withdrew" },
             self.service_version
         ));
         Ok(())
+    }
+
+    fn set_clipboard_active(&mut self, active: bool) {
+        self.clipboard_active = active;
+        if !active {
+            for channel in self
+                .accepted
+                .remove(crate::protocol::service::CLIPBOARD_LOCAL)
+                .unwrap_or_default()
+            {
+                tokio::spawn(async move {
+                    let _ = channel.close().await;
+                });
+            }
+        }
+        self.phase(&format!(
+            "Networking: clipboard inbound channels {}",
+            if active { "enabled" } else { "paused" }
+        ));
     }
 
     async fn close_channel(&mut self, id: u32, force: bool) -> Result<()> {

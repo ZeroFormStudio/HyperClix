@@ -35,7 +35,9 @@ impl PhysicalActor {
                     self.phase(&format!("P2P CAST SDK ready full={full}"));
                     let _ = upgrade.reply.send(Ok(()));
                 }
-                if channel.service() == "pcmanager:universalClipboard" && !self.clipboard_active {
+                if channel.service() == crate::protocol::service::CLIPBOARD_LOCAL
+                    && !self.clipboard_active
+                {
                     tokio::spawn(async move {
                         let _ = channel.close().await;
                     });

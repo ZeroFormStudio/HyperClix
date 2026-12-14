@@ -159,11 +159,8 @@ impl Clipboard {
         let capability = session.peer_service_data(PHONE_SERVICE).context(
             "phone has not advertised the universalClipboard service; enable cross-device clipboard on the phone and reconnect",
         )?;
-        // EEA phones advertise the universalClipboard service with empty data
-        // even when clipboard is enabled (real PC clients proceed on service
-        // presence alone), so only treat an explicit cleared bit as disabled.
         ensure!(
-            capability.first().is_none_or(|value| value & 1 != 0),
+            clipboard_capability_enabled(&capability),
             "phone universalClipboard capability bit is disabled"
         );
         let cache = cache.as_ref().to_path_buf();
@@ -176,9 +173,9 @@ impl Clipboard {
         let (stop, stopped) = watch::channel(false);
         let incoming = session.events();
         session
-            .set_service("pcmanager", "universalClipboard", Some(&[1]))
+            .set_clipboard_active(true)
             .await
-            .context("failed to advertise UniversalClipboard service")?;
+            .context("failed to activate UniversalClipboard channel")?;
         let (updates, _) = watch::channel(());
         let context = ContextData {
             session: session.clone(),
@@ -280,13 +277,13 @@ impl Clipboard {
         if self.inner.closed.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
-        let withdrawn = withdraw(&self.inner.context).await;
+        let deactivated = deactivate(&self.inner.context).await;
         self.inner.stop.send_replace(true);
         let task = self.inner.task.lock().unwrap().take();
         if let Some(task) = task {
             task.await?;
         }
-        withdrawn
+        deactivated
     }
 }
 
@@ -357,10 +354,10 @@ async fn run(
             },
         }
     };
-    if let Err(error) = withdraw(&context).await {
+    if let Err(error) = deactivate(&context).await {
         context
             .session
-            .report_phase(format!("failed to withdraw UniversalClipboard service: {error:#}"));
+            .report_phase(format!("failed to deactivate UniversalClipboard channel: {error:#}"));
     }
     context.stop.send_replace(true);
     let channels = std::mem::take(&mut *context.channels.lock().unwrap());
@@ -370,15 +367,15 @@ async fn run(
     while jobs.join_next().await.is_some() {}
     state.send_replace(ClipboardState::Closed(reason));
 }
-async fn withdraw(context: &ContextData) -> Result<()> {
+async fn deactivate(context: &ContextData) -> Result<()> {
     if !context.service_enabled.swap(false, Ordering::AcqRel) {
         return Ok(());
     }
     context
         .session
-        .set_service("pcmanager", "universalClipboard", None)
+        .set_clipboard_active(false)
         .await
-        .context("failed to withdraw UniversalClipboard service advertisement")
+        .context("failed to deactivate UniversalClipboard channel")
 }
 async fn with_channel(
     context: &ContextData,
@@ -408,4 +405,25 @@ async fn release(context: &ContextData, channel: &Channel) {
         .lock()
         .unwrap()
         .retain(|value| value.id() != channel.id());
+}
+
+fn clipboard_capability_enabled(capability: &[u8]) -> bool {
+    // EEA phones advertise the universalClipboard service with empty data
+    // even when clipboard is enabled (real PC clients proceed on service
+    // presence alone), so only treat an explicit cleared bit as disabled.
+    capability.first().is_none_or(|value| value & 1 != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clipboard_capability_enabled;
+
+    #[test]
+    fn capability_accepts_empty_and_set_bit_rejects_cleared_bit() {
+        assert!(clipboard_capability_enabled(&[]));
+        assert!(clipboard_capability_enabled(&[1]));
+        assert!(clipboard_capability_enabled(&[0x03, 0x00]));
+        assert!(!clipboard_capability_enabled(&[0]));
+        assert!(!clipboard_capability_enabled(&[0x02, 0x01]));
+    }
 }
