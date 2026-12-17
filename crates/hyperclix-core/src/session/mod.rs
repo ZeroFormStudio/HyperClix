@@ -141,6 +141,7 @@ struct SessionInner {
     events: broadcast::Sender<SessionEvent>,
     peer_short: Mutex<String>,
     peer_lan: Mutex<Option<PeerLanInfo>>,
+    peer_lan_port: Mutex<Option<u16>>,
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,
     cast: Arc<CastPool>,
