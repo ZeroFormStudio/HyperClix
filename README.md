@@ -149,7 +149,22 @@ sudo ./packaging/uninstall.sh
 ./run.sh
 ```
 
-Arch Linux AUR `PKGBUILD` templates for both release (`packaging/aur/hyperclix/`) and git (`packaging/aur/hyperclix-git/`) builds are also provided.
+### Arch Linux (AUR)
+
+Community packages maintained by [@Nixie24](https://github.com/Nixie24/aur-hyperclix):
+
+- [`hyperclix`](https://aur.archlinux.org/packages/hyperclix) — builds from source
+- [`hyperclix-bin`](https://aur.archlinux.org/packages/hyperclix-bin) — prebuilt binary package
+
+```sh
+# Build from source
+yay -S hyperclix
+
+# Or install the prebuilt binary
+yay -S hyperclix-bin
+```
+
+In-tree PKGBUILD templates (`packaging/aur/hyperclix/` and `packaging/aur/hyperclix-git/`) are also provided in this repository.
 
 ---
 

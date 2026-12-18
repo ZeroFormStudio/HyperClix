@@ -147,7 +147,22 @@ sudo ./packaging/uninstall.sh
 ./run.sh
 ```
 
-Arch Linux 用户也可使用仓库内置的 AUR `PKGBUILD`（正式版 `packaging/aur/hyperclix/` 与开发版 `packaging/aur/hyperclix-git/`）。
+### Arch Linux（AUR）
+
+由 [@Nixie24](https://github.com/Nixie24/aur-hyperclix) 维护的社区包：
+
+- [`hyperclix`](https://aur.archlinux.org/packages/hyperclix) — 从源码构建
+- [`hyperclix-bin`](https://aur.archlinux.org/packages/hyperclix-bin) — 预编译二进制包
+
+```sh
+# 源码构建
+yay -S hyperclix
+
+# 或安装预编译版本
+yay -S hyperclix-bin
+```
+
+仓库内同时提供 `PKGBUILD` 模板（正式版 `packaging/aur/hyperclix/` 与开发版 `packaging/aur/hyperclix-git/`）。
 
 ---
 
