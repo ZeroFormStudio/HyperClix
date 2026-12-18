@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { ArrowRight } from 'lucide-react';
 import {
   api,
@@ -54,26 +54,47 @@ export function OnboardingWizard({
   const [envCheck, setEnvCheck] = useState<FullEnvCheck | null>(null);
   const [envSettled, setEnvSettled] = useState(false);
   const [envLoading, setEnvLoading] = useState(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const runEnvCheck = async () => {
     setEnvLoading(true);
     try {
       const res = await api.checkEnvironment();
+      if (!mountedRef.current) return;
       setEnvCheck(res);
     } catch (err) {
+      if (!mountedRef.current) return;
       onError(String(err));
     } finally {
-      setEnvLoading(false);
-      setEnvSettled(true);
+      if (mountedRef.current) {
+        setEnvLoading(false);
+        setEnvSettled(true);
+      }
     }
   };
 
   useEffect(() => {
+    let cancelled = false;
     if (!config.received_dir) {
-      void api.getReceivedDir().then(setReceivedDir).catch(() => {});
+      void api
+        .getReceivedDir()
+        .then((dir) => {
+          if (!cancelled) setReceivedDir(dir);
+        })
+        .catch(() => {});
     }
     // Probe hardware Wi-Fi concurrency immediately on wizard open so Step 2 picks the safe profile.
     void runEnvCheck();
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 

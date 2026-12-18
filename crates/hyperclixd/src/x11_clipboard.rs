@@ -92,23 +92,24 @@ impl Atoms {
 
 fn create_wake_pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0i32; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
         return Err(std::io::Error::last_os_error()).context("failed to create X11 wake pipe");
-    }
-    for fd in fds {
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFL);
-            libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
 }
 
 fn poll_fds(x11_fd: i32, wake_fd: i32, timeout_ms: i32) -> Result<()> {
     let mut pfds = [
-        libc::pollfd { fd: x11_fd, events: libc::POLLIN, revents: 0 },
-        libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
+        libc::pollfd {
+            fd: x11_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: wake_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        },
     ];
     loop {
         let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
@@ -130,7 +131,8 @@ pub(crate) fn probe_available() -> Result<String> {
     if std::env::var_os("DISPLAY").is_none() {
         bail!("DISPLAY not set; X11/XWayland unavailable");
     }
-    let (conn, _) = RustConnection::connect(None).context("failed to connect to X11/XWayland DISPLAY")?;
+    let (conn, _) =
+        RustConnection::connect(None).context("failed to connect to X11/XWayland DISPLAY")?;
     conn.xfixes_query_version(5, 0)
         .context("XFixes extension request failed")?
         .reply()
@@ -142,11 +144,17 @@ pub(crate) fn probe_available() -> Result<String> {
     })
 }
 
-pub(crate) async fn start() -> Result<(X11Handle, mpsc::Receiver<SelectionData>, JoinHandle<Result<()>>)> {
+pub(crate) async fn start() -> Result<(
+    X11Handle,
+    mpsc::Receiver<SelectionData>,
+    JoinHandle<Result<()>>,
+)> {
     let (events, receive) = mpsc::channel(8);
     let (ready, started) = oneshot::channel();
     let task = tokio::task::spawn_blocking(move || run_x11_loop(events, ready));
-    let handle = started.await.context("X11 clipboard monitor startup interrupted")??;
+    let handle = started
+        .await
+        .context("X11 clipboard monitor startup interrupted")??;
     Ok((handle, receive, task))
 }
 
@@ -164,7 +172,8 @@ impl X11State {
         if let Some(name) = self.atom_names.get(&atom) {
             return Some(name.clone());
         }
-        let name = String::from_utf8(self.conn.get_atom_name(atom).ok()?.reply().ok()?.name).ok()?;
+        let name =
+            String::from_utf8(self.conn.get_atom_name(atom).ok()?.reply().ok()?.name).ok()?;
         self.atom_names.insert(atom, name.clone());
         Some(name)
     }
@@ -179,30 +188,55 @@ impl X11State {
             }
         }
         if data.0.contains_key("text/plain;charset=utf-8") {
-            for a in [self.atoms.utf8_string, self.atoms.text_plain, self.atoms.string] {
-                atom_map.entry(a).or_insert_with(|| "text/plain;charset=utf-8".into());
+            for a in [
+                self.atoms.utf8_string,
+                self.atoms.text_plain,
+                self.atoms.string,
+            ] {
+                atom_map
+                    .entry(a)
+                    .or_insert_with(|| "text/plain;charset=utf-8".into());
             }
         }
         self.owned = Some(data);
         self.owned_atoms = atom_map;
-        self.conn.set_selection_owner(self.win, self.atoms.clipboard, CURRENT_TIME)?;
+        self.conn
+            .set_selection_owner(self.win, self.atoms.clipboard, CURRENT_TIME)?;
         self.conn.flush()?;
         Ok(())
     }
 
     fn handle_selection_request(&self, req: &SelectionRequestEvent) {
-        let prop = if req.property == NONE { req.target } else { req.property };
+        let prop = if req.property == NONE {
+            req.target
+        } else {
+            req.property
+        };
         let mut reply_prop = NONE;
-        if req.selection == self.atoms.clipboard && let Some(owned) = &self.owned {
+        if req.selection == self.atoms.clipboard
+            && let Some(owned) = &self.owned
+        {
             let ok = if req.target == self.atoms.targets {
                 let mut list = vec![self.atoms.targets, self.atoms.timestamp];
                 list.extend(self.owned_atoms.keys().copied());
                 self.conn
-                    .change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::ATOM, &list)
+                    .change_property32(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        prop,
+                        AtomEnum::ATOM,
+                        &list,
+                    )
                     .is_ok()
             } else if req.target == self.atoms.timestamp {
                 self.conn
-                    .change_property32(PropMode::REPLACE, req.requestor, prop, AtomEnum::INTEGER, &[CURRENT_TIME])
+                    .change_property32(
+                        PropMode::REPLACE,
+                        req.requestor,
+                        prop,
+                        AtomEnum::INTEGER,
+                        &[CURRENT_TIME],
+                    )
                     .is_ok()
             } else if let Some(mime) = self.owned_atoms.get(&req.target)
                 && let Some(bytes) = owned.0.get(mime)
@@ -260,7 +294,12 @@ impl X11State {
                     }
                 }
             }
-            if cmds.lock().unwrap().iter().any(|c| matches!(c, X11Cmd::Stop)) {
+            if cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, X11Cmd::Stop))
+            {
                 return None;
             }
             let rem = deadline.saturating_duration_since(Instant::now());
@@ -279,7 +318,13 @@ impl X11State {
     ) -> Option<Vec<u8>> {
         let _ = self.conn.delete_property(self.win, self.atoms.prop);
         self.conn
-            .convert_selection(self.win, self.atoms.clipboard, target, self.atoms.prop, CURRENT_TIME)
+            .convert_selection(
+                self.win,
+                self.atoms.clipboard,
+                target,
+                self.atoms.prop,
+                CURRENT_TIME,
+            )
             .ok()?;
         self.conn.flush().ok()?;
 
@@ -295,7 +340,14 @@ impl X11State {
         }
         let reply = self
             .conn
-            .get_property(true, self.win, prop, AtomEnum::ANY, 0, (MAX_CLIPBOARD_BYTES / 4) as u32)
+            .get_property(
+                true,
+                self.win,
+                prop,
+                AtomEnum::ANY,
+                0,
+                (MAX_CLIPBOARD_BYTES / 4) as u32,
+            )
             .ok()?
             .reply()
             .ok()?;
@@ -316,7 +368,14 @@ impl X11State {
             })?;
             let chunk = self
                 .conn
-                .get_property(true, win, p, AtomEnum::ANY, 0, (MAX_CLIPBOARD_BYTES / 4) as u32)
+                .get_property(
+                    true,
+                    win,
+                    p,
+                    AtomEnum::ANY,
+                    0,
+                    (MAX_CLIPBOARD_BYTES / 4) as u32,
+                )
                 .ok()?
                 .reply()
                 .ok()?
@@ -347,7 +406,10 @@ impl X11State {
             })
             .collect();
         let names: Vec<String> = offered.iter().map(|(_, n)| n.clone()).collect();
-        let plain = PLAIN_MIMES.iter().copied().find(|m| names.iter().any(|o| o == m));
+        let plain = PLAIN_MIMES
+            .iter()
+            .copied()
+            .find(|m| names.iter().any(|o| o == m));
         let image = select_image_mime(&names).map(str::to_owned);
 
         let mut data = SelectionData::default();
@@ -448,7 +510,11 @@ fn run_x11_loop(
             }
         }
         let mut selection_changed = false;
-        while let Some(ev) = state.conn.poll_for_event().context("failed to read X11 clipboard event")? {
+        while let Some(ev) = state
+            .conn
+            .poll_for_event()
+            .context("failed to read X11 clipboard event")?
+        {
             match ev {
                 Event::SelectionRequest(req) => state.handle_selection_request(&req),
                 Event::SelectionClear(_) => {

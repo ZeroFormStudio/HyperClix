@@ -120,7 +120,10 @@ impl RelayMonitor {
 
     /// Open the current application in a standalone Mirror app window.
     pub async fn open_app(&self, options: AppOptions) -> Result<Screen> {
-        let app = self.state().app.context("no relayable app currently available on phone")?;
+        let app = self
+            .state()
+            .app
+            .context("no relayable app currently available on phone")?;
         ensure!(!app.package.is_empty(), "relay app package name is empty");
         tracing::info!(
             "[relay] open app package={} name={} kind={:?}",
@@ -691,7 +694,8 @@ fn is_network_url(value: &str) -> bool {
 
 fn open_external(target: &str) -> Result<()> {
     ensure!(!target.is_empty(), "open target is empty");
-    open::that_detached(target).with_context(|| format!("failed to open relay target: {target}"))?;
+    open::that_detached(target)
+        .with_context(|| format!("failed to open relay target: {target}"))?;
     tracing::info!("[relay] opened target={target}");
     Ok(())
 }
@@ -710,7 +714,12 @@ async fn download_office(
     let directory = paths::cache_dir().join("relay");
     tokio::fs::create_dir_all(&directory)
         .await
-        .with_context(|| format!("failed to create relay cache directory: {}", directory.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to create relay cache directory: {}",
+                directory.display()
+            )
+        })?;
     let file_name = office_file_name(download_path, office_type, session_id);
     let target = directory.join(&file_name);
     tracing::info!(
@@ -730,7 +739,10 @@ async fn download_office(
     let status = response.status();
     ensure!(status.is_success(), "WPS download returned HTTP {status}");
     if let Some(length) = response.content_length() {
-        ensure!(length <= MAX_OFFICE_BYTES, "WPS file too large: {length} bytes");
+        ensure!(
+            length <= MAX_OFFICE_BYTES,
+            "WPS file too large: {length} bytes"
+        );
     }
     let tmp_path = directory.join(format!(".{file_name}.part-{}", uuid::Uuid::new_v4()));
     let mut file = tokio::fs::File::create(&tmp_path)
@@ -747,7 +759,9 @@ async fn download_office(
             downloaded = downloaded
                 .checked_add(chunk.len() as u64)
                 .filter(|&total| total <= MAX_OFFICE_BYTES)
-                .ok_or_else(|| anyhow::anyhow!("WPS file too large: exceeds {MAX_OFFICE_BYTES} bytes"))?;
+                .ok_or_else(|| {
+                    anyhow::anyhow!("WPS file too large: exceeds {MAX_OFFICE_BYTES} bytes")
+                })?;
             file.write_all(&chunk)
                 .await
                 .with_context(|| format!("failed to write WPS file: {}", tmp_path.display()))?;
@@ -765,9 +779,8 @@ async fn download_office(
     }
     if let Err(error) = tokio::fs::rename(&tmp_path, &target).await {
         let _ = tokio::fs::remove_file(&tmp_path).await;
-        return Err(
-            anyhow::Error::new(error).context(format!("failed to save WPS file: {}", target.display()))
-        );
+        return Err(anyhow::Error::new(error)
+            .context(format!("failed to save WPS file: {}", target.display())));
     }
     tracing::info!(
         "[relay] office download complete path={} bytes={downloaded} session={session_id}",
@@ -776,8 +789,13 @@ async fn download_office(
     Ok(target)
 }
 
+const ALLOWED_OFFICE_EXTENSIONS: &[&str] = &[
+    "doc", "docx", "wps", "rtf", "odt", "xls", "xlsx", "et", "csv", "ods", "ppt", "pptx", "dps",
+    "odp", "pdf", "txt", "md",
+];
+
 fn office_file_name(download_path: &str, office_type: u32, session_id: u64) -> String {
-    let extension = match office_type {
+    let fallback_ext = match office_type {
         0 => "doc",
         1 => "xls",
         2 => "ppt",
@@ -799,12 +817,27 @@ fn office_file_name(download_path: &str, office_type: u32, session_id: u64) -> S
             }
         })
         .collect();
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        format!("relay-{session_id}.{extension}")
-    } else if Path::new(&sanitized).extension().is_none() {
-        format!("{sanitized}.{extension}")
+    let trimmed = sanitized.trim_start_matches('.');
+    if trimmed.is_empty() {
+        return format!("relay-{session_id}.{fallback_ext}");
+    }
+    let ext_allowed = Path::new(trimmed)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_OFFICE_EXTENSIONS
+                .iter()
+                .any(|allowed| allowed.eq_ignore_ascii_case(ext))
+        });
+    if ext_allowed {
+        trimmed.to_owned()
     } else {
-        sanitized
+        let stem = Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("relay");
+        format!("{stem}.{fallback_ext}")
     }
 }
 
@@ -824,5 +857,21 @@ impl std::fmt::Debug for RelayOpened {
             Self::External(value) => formatter.debug_tuple("External").field(value).finish(),
             Self::File(path) => formatter.debug_tuple("File").field(path).finish(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::office_file_name;
+
+    #[test]
+    fn office_file_name_allows_safe_extensions_and_replaces_unsafe_ones() {
+        assert_eq!(office_file_name("/sdcard/report.docx", 0, 1), "report.docx");
+        assert_eq!(office_file_name("Deck.PPTX", 2, 1), "Deck.PPTX");
+        assert_eq!(office_file_name("notes", 4, 7), "notes.txt");
+        assert_eq!(office_file_name("/tmp/evil.desktop", 3, 9), "evil.pdf");
+        assert_eq!(office_file_name(".hidden.sh", 0, 9), "hidden.doc");
+        assert_eq!(office_file_name("..", 1, 42), "relay-42.xls");
+        assert_eq!(office_file_name("", 3, 42), "relay-42.pdf");
     }
 }

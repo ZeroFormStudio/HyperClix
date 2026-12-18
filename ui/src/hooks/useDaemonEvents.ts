@@ -64,7 +64,7 @@ export function useDaemonEvents() {
 
     return () => {
       for (const p of subs) {
-        void p.then((fn) => fn());
+        void p.then((fn) => fn()).catch(() => {});
       }
     };
   }, []);
@@ -89,7 +89,8 @@ export function useDaemonEvents() {
         } else {
           unlisten = fn;
         }
-      });
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();

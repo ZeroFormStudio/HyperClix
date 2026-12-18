@@ -76,7 +76,7 @@ export function ViewerWindow({ streamId }: ViewerWindowProps) {
         onMouseEnter={() => {
           if (stream.isFullscreen) setToolbarVisible(true);
         }}
-        onNav={(action) => void api.sendScreenNav(streamId, action)}
+        onNav={(action) => void api.sendScreenNav(streamId, action).catch(() => {})}
         onVolume={(deltaBp) => stream.applyVolume(stream.gainBp + deltaBp)}
         onToggleMute={stream.toggleMute}
         onToggleHud={() => setHudVisible((v) => !v)}

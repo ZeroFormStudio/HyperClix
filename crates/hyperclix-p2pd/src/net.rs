@@ -23,7 +23,12 @@ pub(crate) fn runtime_base_dir() -> Result<PathBuf> {
         .recursive(true)
         .mode(0o700)
         .create(&dir)
-        .with_context(|| format!("failed to create privileged runtime directory {}", dir.display()))?;
+        .with_context(|| {
+            format!(
+                "failed to create privileged runtime directory {}",
+                dir.display()
+            )
+        })?;
     let meta = fs::symlink_metadata(&dir)
         .with_context(|| format!("failed to inspect runtime directory {}", dir.display()))?;
     ensure!(
@@ -47,8 +52,10 @@ pub(crate) fn find_tool(name: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn ensure_net_capabilities() -> Result<()> {
-    let status = fs::read_to_string("/proc/self/status").context("failed to read /proc/self/status")?;
-    let eff = parse_cap_eff(&status).context("failed to parse process effective capabilities (CapEff)")?;
+    let status =
+        fs::read_to_string("/proc/self/status").context("failed to read /proc/self/status")?;
+    let eff = parse_cap_eff(&status)
+        .context("failed to parse process effective capabilities (CapEff)")?;
     let needed = (1u64 << CAP_NET_ADMIN_BIT) | (1u64 << CAP_NET_RAW_BIT);
     ensure!(
         (eff & needed) == needed,
@@ -125,8 +132,14 @@ pub(crate) fn validate_params(station: &str, ssid: &str, password: &str) -> Resu
         && bytes[1..]
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-    ensure!(valid_station, "invalid wireless interface name: {station:?}");
-    ensure!(!ssid.is_empty() && ssid.len() <= 32, "invalid P2P SSID length");
+    ensure!(
+        valid_station,
+        "invalid wireless interface name: {station:?}"
+    );
+    ensure!(
+        !ssid.is_empty() && ssid.len() <= 32,
+        "invalid P2P SSID length"
+    );
     ensure!(
         (8..=64).contains(&password.len())
             && !password.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0')),
@@ -176,13 +189,24 @@ pub(crate) fn pick_vif_mac(station: &str) -> Result<[u8; 6]> {
     }
     let station_text = fs::read_to_string(format!("/sys/class/net/{station}/address"))
         .with_context(|| format!("failed to read MAC address for {station}"))?;
-    let mut mac_addr = mac::parse(station_text.trim()).context("failed to parse station MAC address")?;
-    let orig = mac_addr;
-    mac_addr[0] = (mac_addr[0] | 0x02) & !0x01;
-    if mac_addr == orig || used.contains(&mac_addr) {
-        mac_addr[0] ^= 0x04;
+    let station_mac =
+        mac::parse(station_text.trim()).context("failed to parse station MAC address")?;
+    derive_unused_local_mac(station_mac, &used)
+}
+
+fn derive_unused_local_mac(station_mac: [u8; 6], used: &HashSet<[u8; 6]>) -> Result<[u8; 6]> {
+    let local_first = (station_mac[0] | 0x02) & !0x01;
+    for step in 0..=u8::MAX {
+        let mut candidate = station_mac;
+        candidate[0] = local_first;
+        if step > 0 {
+            candidate[5] = station_mac[5].wrapping_add(step);
+        }
+        if candidate != station_mac && !used.contains(&candidate) {
+            return Ok(candidate);
+        }
     }
-    Ok(mac_addr)
+    bail!("no unused locally-administered MAC address available for P2P virtual interface")
 }
 
 pub(crate) async fn run_cmd(program: &Path, args: &[&str]) -> Result<()> {
@@ -240,5 +264,20 @@ mod tests {
                 "expected {bad_name:?} to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn derive_unused_local_mac_avoids_collisions_across_multiple_vifs() {
+        let station = [0x10, 0x22, 0x33, 0x44, 0x55, 0x66];
+        let mut used = HashSet::from([station]);
+        let mut allocated = HashSet::new();
+        for _ in 0..8 {
+            let mac = derive_unused_local_mac(station, &used).unwrap();
+            assert_eq!(mac[0] & 0x03, 0x02, "must be unicast locally-administered");
+            assert_ne!(mac, station);
+            assert!(used.insert(mac));
+            assert!(allocated.insert(mac));
+        }
+        assert_eq!(allocated.len(), 8);
     }
 }

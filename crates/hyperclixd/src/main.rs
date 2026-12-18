@@ -32,6 +32,8 @@ use tokio::sync::{Mutex, mpsc};
 use zbus::Connection;
 
 const MAX_LOG_BUFFER: usize = 1000;
+const LOG_CHANNEL_CAPACITY: usize = 1024;
+const LOG_BATCH_LIMIT: usize = 64;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,7 +59,7 @@ async fn main() -> Result<()> {
     let log_buffer = Arc::new(StdMutex::new(VecDeque::<LogEntryDto>::with_capacity(
         MAX_LOG_BUFFER,
     )));
-    let (log_tx, mut log_rx) = mpsc::unbounded_channel::<LogEntryDto>();
+    let (log_tx, mut log_rx) = mpsc::channel::<LogEntryDto>(LOG_CHANNEL_CAPACITY);
     let sink_buf = log_buffer.clone();
     let _log_path = logging::init_with_sink(
         &log_dir,
@@ -76,7 +78,7 @@ async fn main() -> Result<()> {
                 }
                 buf.push_back(entry.clone());
             }
-            let _ = log_tx.send(entry);
+            let _ = log_tx.try_send(entry);
         })),
     )?;
 
@@ -114,21 +116,34 @@ async fn main() -> Result<()> {
 
     let log_daemon = daemon.clone();
     tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(64);
+        let mut batch = Vec::with_capacity(LOG_BATCH_LIMIT);
         while let Some(first) = log_rx.recv().await {
             batch.push(first);
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            while batch.len() < 64
+            while batch.len() < LOG_BATCH_LIMIT
                 && let Ok(more) = log_rx.try_recv()
             {
                 batch.push(more);
             }
+            let saturated = if batch.len() < LOG_BATCH_LIMIT {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while batch.len() < LOG_BATCH_LIMIT
+                    && let Ok(more) = log_rx.try_recv()
+                {
+                    batch.push(more);
+                }
+                false
+            } else {
+                true
+            };
             if let Some(em) = log_daemon.emitter()
                 && let Ok(json) = serde_json::to_string(&batch)
             {
                 let _ = HyperClixDaemon::logs_emitted(&em, &json).await;
             }
             batch.clear();
+            if saturated {
+                tokio::task::yield_now().await;
+            }
         }
     });
 

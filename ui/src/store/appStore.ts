@@ -381,13 +381,13 @@ export const useAppStore = create<AppStore>((set, get) => {
 
     cancelTransfers: () => {
       for (const tid of useLiveStore.getState().activeTransferIds) {
-        void api.cancelTransfer(tid);
+        void runAction(() => api.cancelTransfer(tid));
       }
     },
 
     openReceivedDir: () => {
       const dir = get().receivedDir;
-      if (dir) void api.openDir(dir);
+      if (dir) void runAction(() => api.openDir(dir));
     },
 
     toggleClipboard: (enabled) => {

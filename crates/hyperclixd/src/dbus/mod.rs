@@ -4,7 +4,10 @@ mod account;
 mod connect;
 mod features;
 
-use crate::{account::dbus_err, state::HyperClixDaemon};
+use crate::{
+    account::dbus_err,
+    state::{ConnectOrigin, HyperClixDaemon},
+};
 use zbus::{fdo, object_server::SignalEmitter, zvariant::OwnedFd};
 
 #[zbus::interface(name = "xyz.zeroform.HyperClix.Daemon")]
@@ -102,9 +105,15 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
-        self.handle_connect_lan(local_ip, peer_ip, port, device_name, wifi_iface)
-            .await
+        self.handle_connect_lan(
+            local_ip,
+            peer_ip,
+            port,
+            device_name,
+            wifi_iface,
+            ConnectOrigin::Manual,
+        )
+        .await
     }
 
     async fn connect_ble_to_lan(
@@ -114,7 +123,6 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
         self.handle_connect_ble_to_lan(ble_address, local_ip, device_name, wifi_iface)
             .await
     }
@@ -125,7 +133,6 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
         self.handle_connect_ble_to_p2p(ble_address, device_name, wifi_iface)
             .await
     }
@@ -137,9 +144,14 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
-        self.handle_connect_ble_smart(ble_address, local_ip, device_name, wifi_iface)
-            .await
+        self.handle_connect_ble_smart(
+            ble_address,
+            local_ip,
+            device_name,
+            wifi_iface,
+            ConnectOrigin::Manual,
+        )
+        .await
     }
 
     async fn cancel_connect(&self) -> fdo::Result<()> {
@@ -231,12 +243,7 @@ impl HyperClixDaemon {
         self.handle_send_screen_input(stream_id, input_json).await
     }
 
-    async fn resize_app_screen(
-        &self,
-        stream_id: &str,
-        width: u32,
-        height: u32,
-    ) -> fdo::Result<()> {
+    async fn resize_app_screen(&self, stream_id: &str, width: u32, height: u32) -> fdo::Result<()> {
         self.handle_resize_app_screen(stream_id, width, height)
             .await
     }

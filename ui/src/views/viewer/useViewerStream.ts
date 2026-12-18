@@ -128,12 +128,14 @@ export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStre
                   phoneDimsRef.current = dims;
                   setPhoneDims(dims);
                   if (!boot.is_app_window) {
-                    void api.fitViewerAspect(
-                      streamId,
-                      dims.width,
-                      dims.height,
-                      flipped ? 'orientation' : 'contain',
-                    );
+                    void api
+                      .fitViewerAspect(
+                        streamId,
+                        dims.width,
+                        dims.height,
+                        flipped ? 'orientation' : 'contain',
+                      )
+                      .catch(() => {});
                   }
                 }
               }

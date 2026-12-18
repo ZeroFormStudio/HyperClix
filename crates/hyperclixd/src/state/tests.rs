@@ -62,6 +62,40 @@ async fn connect_guard_cancels_stale_without_clobbering_new_attempt() {
 }
 
 #[tokio::test]
+async fn boot_reconnect_yields_to_manual_connect_and_manual_preempts_boot() {
+    let (state, _shutdown) = DaemonState::new(None);
+    let state = Arc::new(Mutex::new(state));
+
+    // Boot auto-reconnect acquires the connect slot when idle.
+    let (boot_guard, boot_rx) = begin_connect_attempt(&state, ConnectOrigin::BootReconnect)
+        .await
+        .expect("boot reconnect should start while idle");
+    assert!(!*boot_rx.borrow());
+
+    // A concurrent manual connect atomically stops boot_reconnect and cancels the in-flight boot attempt.
+    let (manual_guard, manual_rx) = begin_connect_attempt(&state, ConnectOrigin::Manual)
+        .await
+        .expect("manual connect must preempt boot reconnect");
+    assert!(
+        *boot_rx.borrow(),
+        "in-flight boot attempt must be cancelled"
+    );
+    assert!(!*manual_rx.borrow(), "manual attempt must stay active");
+    assert!(*state.lock().await.boot_reconnect_stop.borrow());
+
+    // Any subsequent boot attempt must yield without cancelling the active manual attempt.
+    assert!(
+        begin_connect_attempt(&state, ConnectOrigin::BootReconnect)
+            .await
+            .is_none()
+    );
+    assert!(!*manual_rx.borrow(), "manual attempt must not be cancelled");
+
+    drop(boot_guard);
+    manual_guard.finish().await;
+}
+
+#[tokio::test]
 async fn wait_cancelled_unblocks_when_sender_fires() {
     let (tx, mut rx) = watch::channel(false);
     let task = tokio::spawn(async move {
@@ -98,7 +132,10 @@ async fn stale_teardown_session_if_does_not_clobber_newer_session() {
     {
         let st = state.lock().await;
         assert_eq!(st.session_id, 2);
-        let active = st.active.as_ref().expect("stale teardown must preserve active session");
+        let active = st
+            .active
+            .as_ref()
+            .expect("stale teardown must preserve active session");
         assert!(
             active.receiver_stop.is_some(),
             "stale teardown must preserve receiver_stop"

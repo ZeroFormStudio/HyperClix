@@ -9,14 +9,8 @@ pub(crate) use session::transfer_event_to_dto;
 
 use crate::{clipboard_bridge::ClipboardBridge, i18n, tray::HyperClixTray};
 use hyperclix_core::{
-    Account, Session,
-    camera::CameraPreview,
-    clipboard::Clipboard,
-    desktop::Screen,
-    mishare::TransferTask,
-    paths,
-    proximity::BleDevice,
-    relay::RelayMonitor,
+    Account, Session, camera::CameraPreview, clipboard::Clipboard, desktop::Screen,
+    mishare::TransferTask, paths, proximity::BleDevice, relay::RelayMonitor,
 };
 use hyperclix_ipc::{
     ClipboardHistoryEntry, DAEMON_OBJECT_PATH, DaemonSettings, LogEntryDto, SessionSummary,
@@ -176,11 +170,27 @@ pub(crate) struct ReceiveSettings {
 }
 
 pub(crate) fn load_daemon_settings_from(path: &std::path::Path) -> DaemonSettings {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<DaemonSettings>(&raw).ok())
-        .map(|s| s.normalized())
-        .unwrap_or_default()
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return DaemonSettings::default(),
+        Err(err) => {
+            tracing::warn!(
+                "[hyperclixd] failed to read daemon settings {}: {err}; using defaults",
+                path.display()
+            );
+            return DaemonSettings::default();
+        }
+    };
+    match serde_json::from_str::<DaemonSettings>(&raw) {
+        Ok(settings) => settings.normalized(),
+        Err(err) => {
+            tracing::warn!(
+                "[hyperclixd] failed to parse daemon settings {}: {err}; using defaults",
+                path.display()
+            );
+            DaemonSettings::default()
+        }
+    }
 }
 
 pub(crate) fn resolve_received_dir(raw: &str) -> anyhow::Result<PathBuf> {
@@ -316,26 +326,62 @@ pub(crate) struct HyperClixDaemon {
     pub bus: Connection,
 }
 
-impl HyperClixDaemon {
-    /// Register a new active connection attempt, cancelling any stale in-flight attempt.
-    pub(crate) async fn begin_connect(&self) -> (ConnectGuard, watch::Receiver<bool>) {
-        let (tx, rx) = watch::channel(false);
-        let seq = {
-            let mut st = self.state.lock().await;
-            if let Some(prev) = st.connect_cancel.replace(tx) {
-                prev.send_replace(true);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConnectOrigin {
+    Manual,
+    BootReconnect,
+}
+
+pub(crate) async fn begin_connect_attempt(
+    state: &Arc<Mutex<DaemonState>>,
+    origin: ConnectOrigin,
+) -> Option<(ConnectGuard, watch::Receiver<bool>)> {
+    let (tx, rx) = watch::channel(false);
+    let seq = {
+        let mut st = state.lock().await;
+        match origin {
+            ConnectOrigin::Manual => {
+                st.boot_reconnect_stop.send_replace(true);
+                if let Some(prev) = st.connect_cancel.replace(tx) {
+                    prev.send_replace(true);
+                }
             }
-            st.connect_seq = st.connect_seq.wrapping_add(1);
-            st.connect_seq
-        };
-        (
-            ConnectGuard {
-                state: self.state.clone(),
-                seq,
-                cleared: false,
-            },
-            rx,
-        )
+            ConnectOrigin::BootReconnect => {
+                if *st.boot_reconnect_stop.borrow()
+                    || st.active.is_some()
+                    || st.connect_cancel.is_some()
+                {
+                    return None;
+                }
+                st.connect_cancel = Some(tx);
+            }
+        }
+        st.connect_seq = st.connect_seq.wrapping_add(1);
+        st.connect_seq
+    };
+    Some((
+        ConnectGuard {
+            state: state.clone(),
+            seq,
+            cleared: false,
+        },
+        rx,
+    ))
+}
+
+impl HyperClixDaemon {
+    /// Register a new active connection attempt.
+    ///
+    /// Manual attempts atomically stop boot auto-reconnect and preempt stale attempts;
+    /// boot auto-reconnect attempts yield without preempting when stopped, connected,
+    /// or another connection attempt is already in flight.
+    pub(crate) async fn begin_connect(
+        &self,
+        origin: ConnectOrigin,
+    ) -> zbus::fdo::Result<(ConnectGuard, watch::Receiver<bool>)> {
+        begin_connect_attempt(&self.state, origin)
+            .await
+            .ok_or_else(|| zbus::fdo::Error::Failed("connection cancelled".into()))
     }
 
     /// Stop any background boot auto-reconnect loop without cancelling an
@@ -432,7 +478,11 @@ impl HyperClixDaemon {
 
     pub(crate) async fn build_session_summary(&self) -> SessionSummary {
         let st = self.state.lock().await;
-        match st.active.as_ref().and_then(|a| a.session.as_ref().map(|s| (a, s))) {
+        match st
+            .active
+            .as_ref()
+            .and_then(|a| a.session.as_ref().map(|s| (a, s)))
+        {
             Some((active, session)) => SessionSummary {
                 connected: true,
                 state: session.state().to_string(),

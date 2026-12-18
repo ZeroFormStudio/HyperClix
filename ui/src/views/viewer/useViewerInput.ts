@@ -142,16 +142,20 @@ export function useViewerInput({
       focusImeInput();
       e.preventDefault();
       if (isPlainCharKey(e)) {
-        void api.sendScreenText(streamId, e.key);
+        void api.sendScreenText(streamId, e.key).catch(() => {});
       } else {
-        void api.sendScreenKey(streamId, e.code, true, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
+        void api
+          .sendScreenKey(streamId, e.code, true, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey)
+          .catch(() => {});
       }
     };
     const onKeyUp = (e: KeyboardEvent) => {
       if (!isScreen || e.target === imeInputRef.current || isSystemOrImeKey(e) || isPlainCharKey(e)) {
         return;
       }
-      void api.sendScreenKey(streamId, e.code, false, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
+      void api
+        .sendScreenKey(streamId, e.code, false, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey)
+        .catch(() => {});
     };
     window.addEventListener('focus', onFocus);
     window.addEventListener('keydown', onKeyDown);
@@ -182,14 +186,16 @@ export function useViewerInput({
     });
     focusImeInput();
     if (e.button === 2 && rightClickBackRef.current) {
-      void api.sendScreenNav(streamId, 'back');
+      void api.sendScreenNav(streamId, 'back').catch(() => {});
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
     activeDragRef.current = { pointerId: e.pointerId, button: e.button };
     buttonsRef.current = e.buttons;
     const action = e.button === 2 ? MOUSE_RIGHT_DOWN : MOUSE_LEFT_DOWN;
-    void api.sendScreenMouse(streamId, action, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0);
+    void api
+      .sendScreenMouse(streamId, action, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0)
+      .catch(() => {});
   };
 
   const handlePointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
@@ -201,7 +207,9 @@ export function useViewerInput({
     const dragging = activeDragRef.current?.pointerId === e.pointerId && e.buttons !== 0;
     const pos = toPhonePoint(e.clientX, e.clientY, dragging);
     if (!pos) return;
-    void api.sendScreenMouse(streamId, MOUSE_MOVE, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0);
+    void api
+      .sendScreenMouse(streamId, MOUSE_MOVE, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0)
+      .catch(() => {});
   };
 
   const finishPointerDrag = (e: PointerEvent<HTMLCanvasElement>) => {
@@ -214,7 +222,9 @@ export function useViewerInput({
     const pos = toPhonePoint(e.clientX, e.clientY, true);
     if (!pos) return;
     const action = active.button === 2 ? MOUSE_RIGHT_UP : MOUSE_LEFT_UP;
-    void api.sendScreenMouse(streamId, action, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0);
+    void api
+      .sendScreenMouse(streamId, action, buildModifierFlags(e.buttons, e), pos.x, pos.y, 0)
+      .catch(() => {});
   };
 
   const handleWheel = (e: WheelEvent<HTMLCanvasElement>) => {
@@ -231,13 +241,15 @@ export function useViewerInput({
         : e.deltaX < 0
           ? MOUSE_WHEEL_LEFT
           : MOUSE_WHEEL_RIGHT;
-    void api.sendScreenMouse(streamId, action, flags, pos.x, pos.y, 1);
+    void api.sendScreenMouse(streamId, action, flags, pos.x, pos.y, 1).catch(() => {});
   };
 
   const forwardKey = (e: ReactKeyboardEvent<HTMLInputElement>, down: boolean) => {
     if (!isScreen || isSystemOrImeKey(e.nativeEvent) || isPlainCharKey(e)) return;
     if (down) e.preventDefault();
-    void api.sendScreenKey(streamId, e.code, down, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey);
+    void api
+      .sendScreenKey(streamId, e.code, down, e.shiftKey, e.ctrlKey, e.altKey, e.metaKey)
+      .catch(() => {});
   };
 
   const handleCompositionEnd = (e: CompositionEvent<HTMLInputElement>) => {
@@ -247,7 +259,7 @@ export function useViewerInput({
     e.currentTarget.value = '';
     if (committed && isScreen) {
       lastCommittedRef.current = { text: committed, at: performance.now() };
-      void api.sendScreenText(streamId, committed);
+      void api.sendScreenText(streamId, committed).catch(() => {});
     }
   };
 
@@ -263,7 +275,7 @@ export function useViewerInput({
     ) {
       return;
     }
-    void api.sendScreenText(streamId, val);
+    void api.sendScreenText(streamId, val).catch(() => {});
   };
 
   const handleImePaste = (e: ClipboardEvent<HTMLInputElement>) => {
@@ -271,7 +283,7 @@ export function useViewerInput({
     const text = e.clipboardData?.getData('text');
     if (text) {
       e.preventDefault();
-      void api.sendScreenText(streamId, text);
+      void api.sendScreenText(streamId, text).catch(() => {});
     }
   };
 

@@ -58,13 +58,15 @@ export function useViewerAspect({
           const flipped = didOrientationFlip(phoneDimsRef.current, next);
           setPhoneDims(next);
           if (!isAppWindow) {
-            void api.fitViewerAspect(streamId, w, h, flipped ? 'orientation' : 'contain');
+            void api
+              .fitViewerAspect(streamId, w, h, flipped ? 'orientation' : 'contain')
+              .catch(() => {});
           }
         }
       },
     );
     return () => {
-      void unlistenPromise.then((fn) => fn());
+      void unlistenPromise.then((fn) => fn()).catch(() => {});
     };
   }, [isAppWindow, nativePhoneDimsRef, phoneDimsRef, setPhoneDims, streamId]);
 

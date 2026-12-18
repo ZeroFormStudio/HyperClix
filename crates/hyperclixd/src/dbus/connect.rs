@@ -2,7 +2,7 @@
 
 use crate::{
     account::{dbus_err, prepare_optional_upgrader, resolve_device_name},
-    state::{ConnectGuard, HyperClixDaemon, wait_cancelled},
+    state::{ConnectGuard, ConnectOrigin, HyperClixDaemon, wait_cancelled},
 };
 use hyperclix_core::{
     Account, ConnectOptions, DeviceProfile, LinkKind, Session,
@@ -125,17 +125,19 @@ impl HyperClixDaemon {
         port: u16,
         device_name: &str,
         wifi_iface: &str,
+        origin: ConnectOrigin,
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
         let peer_ip: Ipv4Addr = peer_ip
             .trim()
             .parse()
             .map_err(|e| fdo::Error::InvalidArgs(format!("invalid peer_ip: {e}")))?;
-        let (local_ip, name, wifi_iface) =
-            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let (local_ip, name, wifi_iface) = self
+            .resolve_connect_prefs(local_ip, device_name, wifi_iface)
+            .await;
         let requested_local = parse_optional_ipv4(&local_ip, "local_ip")?;
         let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
-        let (guard, mut cancelled) = self.begin_connect().await;
+        let (guard, mut cancelled) = self.begin_connect(origin).await?;
         let upgrader = prepare_upgrader_cancellable(&account, &wifi_iface, &mut cancelled).await?;
         let options = connect_options(&name, upgrader.as_deref());
         let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
@@ -154,10 +156,11 @@ impl HyperClixDaemon {
         wifi_iface: &str,
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
-        let (local_ip, name, wifi_iface) =
-            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let (local_ip, name, wifi_iface) = self
+            .resolve_connect_prefs(local_ip, device_name, wifi_iface)
+            .await;
         let local_ip = parse_optional_ipv4(&local_ip, "local_ip")?.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let (guard, mut cancelled) = self.begin_connect().await;
+        let (guard, mut cancelled) = self.begin_connect(ConnectOrigin::Manual).await?;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
             .await?;
@@ -183,8 +186,10 @@ impl HyperClixDaemon {
                 "OTHER_PC profile does not support Wi-Fi Direct; switch to a PC (4) account".into(),
             ));
         }
-        let (_, name, wifi_iface) = self.resolve_connect_prefs("", device_name, wifi_iface).await;
-        let (guard, mut cancelled) = self.begin_connect().await;
+        let (_, name, wifi_iface) = self
+            .resolve_connect_prefs("", device_name, wifi_iface)
+            .await;
+        let (guard, mut cancelled) = self.begin_connect(ConnectOrigin::Manual).await?;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
             .await?;
@@ -220,12 +225,14 @@ impl HyperClixDaemon {
         local_ip: &str,
         device_name: &str,
         wifi_iface: &str,
+        origin: ConnectOrigin,
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
-        let (local_ip, name, wifi_iface) =
-            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let (local_ip, name, wifi_iface) = self
+            .resolve_connect_prefs(local_ip, device_name, wifi_iface)
+            .await;
         let preferred_local_ip = parse_optional_ipv4(&local_ip, "local_ip")?;
-        let (guard, mut cancelled) = self.begin_connect().await;
+        let (guard, mut cancelled) = self.begin_connect(origin).await?;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
             .await?;
@@ -264,7 +271,7 @@ impl HyperClixDaemon {
             return Err(fdo::Error::Failed("not currently on a LAN link".into()));
         }
         let (_, _, wifi_iface) = self.resolve_connect_prefs("", "", wifi_iface).await;
-        let (guard, mut cancelled) = self.begin_connect().await;
+        let (guard, mut cancelled) = self.begin_connect(ConnectOrigin::Manual).await?;
         let upgrader = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancelled) => return Err(fdo::Error::Failed("connection cancelled".into())),
@@ -325,7 +332,8 @@ impl HyperClixDaemon {
     ) -> (String, String, String) {
         let settings = self.state.lock().await.settings.clone();
         let effective_local_ip = fallback_trimmed(local_ip, &settings.preferred_lan_ip);
-        let effective_name = resolve_device_name(&fallback_trimmed(device_name, &settings.device_name));
+        let effective_name =
+            resolve_device_name(&fallback_trimmed(device_name, &settings.device_name));
         let effective_wifi = fallback_trimmed(wifi_iface, &settings.preferred_wifi_iface);
         (effective_local_ip, effective_name, effective_wifi)
     }

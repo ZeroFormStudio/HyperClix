@@ -3,7 +3,7 @@
 //! Runs in `hyperclixd` right after startup so users with `hyperclixd.service`
 //! enabled reconnect automatically after reboot without opening the UI.
 
-use crate::state::HyperClixDaemon;
+use crate::state::{ConnectOrigin, HyperClixDaemon};
 use hyperclix_core::{Account, discovery::DeviceEndpoint};
 use hyperclix_ipc::{DaemonSettings, LastDeviceConfig};
 use std::{net::Ipv4Addr, time::Duration};
@@ -115,7 +115,7 @@ async fn try_connect_once(
 
     if let Some(ble) = non_empty(last.ble_address.as_deref()) {
         if let Err(err) = daemon
-            .handle_connect_ble_smart(ble, local_ip, name, wifi)
+            .handle_connect_ble_smart(ble, local_ip, name, wifi, ConnectOrigin::BootReconnect)
             .await
         {
             tracing::info!("[hyperclixd] boot auto-reconnect BLE smart ({ble}) failed: {err}");
@@ -132,7 +132,7 @@ async fn try_connect_once(
         last.lan_port.filter(|&p| p != 0),
     ) {
         if let Err(err) = daemon
-            .handle_connect_lan(local_ip, ip, port, name, wifi)
+            .handle_connect_lan(local_ip, ip, port, name, wifi, ConnectOrigin::BootReconnect)
             .await
         {
             tracing::info!("[hyperclixd] boot auto-reconnect LAN ({ip}:{port}) failed: {err}");
@@ -148,9 +148,7 @@ async fn try_connect_once(
     if non_empty(Some(&last.name)).is_none() {
         return false;
     }
-    let hint_ip = local_ip
-        .parse::<Ipv4Addr>()
-        .map_or("", |_| local_ip);
+    let hint_ip = local_ip.parse::<Ipv4Addr>().map_or("", |_| local_ip);
     let discovered = HyperClixDaemon::discover_lan_endpoints(hint_ip, MDNS_DISCOVERY_TIMEOUT)
         .await
         .unwrap_or_default();
@@ -162,7 +160,14 @@ async fn try_connect_once(
     };
     let (ep_local, ep_peer) = (ep.local_ip.to_string(), ep.ip.to_string());
     if let Err(err) = daemon
-        .handle_connect_lan(&ep_local, &ep_peer, ep.port, name, wifi)
+        .handle_connect_lan(
+            &ep_local,
+            &ep_peer,
+            ep.port,
+            name,
+            wifi,
+            ConnectOrigin::BootReconnect,
+        )
         .await
     {
         tracing::info!(
@@ -208,7 +213,9 @@ fn find_matching_lan_endpoint<'a>(
     {
         return Some(found);
     }
-    let target_ip = non_empty(last.lan_ip.as_deref())?.parse::<Ipv4Addr>().ok()?;
+    let target_ip = non_empty(last.lan_ip.as_deref())?
+        .parse::<Ipv4Addr>()
+        .ok()?;
     devices.iter().find(|ep| ep.ip == target_ip)
 }
 

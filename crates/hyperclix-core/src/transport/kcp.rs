@@ -1,6 +1,7 @@
 //! Safe Rust wrapper around the vendored KCP C implementation.
 
 use crate::Result;
+use anyhow::Context as _;
 use std::{
     ffi::{c_char, c_int, c_long, c_void},
     ptr::NonNull,
@@ -35,8 +36,9 @@ struct OutputQueue(Vec<Vec<u8>>);
 
 pub(crate) struct Kcp {
     handle: NonNull<c_void>,
-    // Heap-pinned address passed as `user` to ikcp_create so moving `Kcp` stays sound.
-    output: Box<OutputQueue>,
+    // Raw heap allocation passed as `user` to `ikcp_create` so moving `Kcp` never
+    // retags or invalidates the pointer held by C. Reclaimed in `Drop` after `ikcp_release`.
+    output: NonNull<OutputQueue>,
 }
 
 // A Kcp instance belongs to one async actor. C never retains a thread-local pointer.
@@ -48,8 +50,13 @@ unsafe extern "C" fn emit(
     _: *mut c_void,
     user: *mut c_void,
 ) -> c_int {
+    if data.is_null() || user.is_null() || len <= 0 {
+        return 0;
+    }
+    // SAFETY: `Kcp` owns `user` for the lifetime of the C handle and only calls into
+    // libkcp synchronously through `&mut self`, so no alias to `OutputQueue` exists.
     unsafe {
-        let queue = &mut *(user as *mut OutputQueue);
+        let queue = &mut *user.cast::<OutputQueue>();
         queue
             .0
             .push(std::slice::from_raw_parts(data.cast::<u8>(), len as usize).to_vec());
@@ -59,14 +66,13 @@ unsafe extern "C" fn emit(
 
 impl Kcp {
     pub fn new() -> Result<Self> {
-        let mut output = Box::<OutputQueue>::default();
-        let handle = unsafe {
-            NonNull::new(ikcp_create(
-                0x12345678,
-                (&mut *output as *mut OutputQueue).cast(),
-            ))
-        }
-        .ok_or_else(|| anyhow::anyhow!("KCP allocation failed"))?;
+        let output = NonNull::from(Box::leak(Box::<OutputQueue>::default()));
+        let Some(handle) = NonNull::new(unsafe { ikcp_create(0x12345678, output.as_ptr().cast()) })
+        else {
+            // SAFETY: `output` was allocated via `Box::leak` above and C never took ownership.
+            unsafe { drop(Box::from_raw(output.as_ptr())) };
+            anyhow::bail!("KCP allocation failed");
+        };
         unsafe {
             ikcp_setoutput(handle.as_ptr(), emit);
             ikcp_wndsize(handle.as_ptr(), 4096, 4096);
@@ -76,25 +82,15 @@ impl Kcp {
     }
 
     pub fn send(&mut self, data: &[u8]) -> Result<()> {
-        let result = unsafe {
-            ikcp_send(
-                self.handle.as_ptr(),
-                data.as_ptr().cast(),
-                data.len() as c_int,
-            )
-        };
+        let len = c_int::try_from(data.len()).context("KCP payload exceeds c_int::MAX")?;
+        let result = unsafe { ikcp_send(self.handle.as_ptr(), data.as_ptr().cast(), len) };
         anyhow::ensure!(result >= 0, "KCP send failed: {result}");
         Ok(())
     }
 
     pub fn input(&mut self, packet: &[u8]) -> Result<()> {
-        let result = unsafe {
-            ikcp_input(
-                self.handle.as_ptr(),
-                packet.as_ptr().cast(),
-                packet.len() as c_long,
-            )
-        };
+        let len = c_long::try_from(packet.len()).context("KCP datagram exceeds c_long::MAX")?;
+        let result = unsafe { ikcp_input(self.handle.as_ptr(), packet.as_ptr().cast(), len) };
         anyhow::ensure!(result >= 0, "KCP rejected datagram: {result}");
         Ok(())
     }
@@ -109,7 +105,8 @@ impl Kcp {
         unsafe { ikcp_waitsnd(self.handle.as_ptr()) }.max(0) as usize
     }
     pub fn output(&mut self) -> Vec<Vec<u8>> {
-        std::mem::take(&mut self.output.0)
+        // SAFETY: `&mut self` guarantees no C callback is concurrently executing.
+        unsafe { std::mem::take(&mut (*self.output.as_ptr()).0) }
     }
     pub fn receive(&mut self) -> Result<Option<Vec<u8>>> {
         let length = unsafe { ikcp_peeksize(self.handle.as_ptr()) };
@@ -126,6 +123,35 @@ impl Kcp {
 
 impl Drop for Kcp {
     fn drop(&mut self) {
-        unsafe { ikcp_release(self.handle.as_ptr()) }
+        // SAFETY: release the C handle first so `emit` can never observe a freed `output`.
+        unsafe {
+            ikcp_release(self.handle.as_ptr());
+            drop(Box::from_raw(self.output.as_ptr()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Kcp;
+
+    #[test]
+    fn kcp_roundtrips_payload_across_move() {
+        let tx = Kcp::new().unwrap();
+        let mut rx = Kcp::new().unwrap();
+        let mut moved_tx = tx;
+        moved_tx.send(b"hello-kcp").unwrap();
+        moved_tx.update(10);
+        moved_tx.flush();
+        let packets = moved_tx.output();
+        assert!(!packets.is_empty());
+        for pkt in packets {
+            rx.input(&pkt).unwrap();
+        }
+        rx.update(20);
+        assert_eq!(
+            rx.receive().unwrap().as_deref(),
+            Some(b"hello-kcp".as_slice())
+        );
     }
 }

@@ -75,10 +75,27 @@ pub(crate) fn save_config(cfg: &AppConfig) -> Result<()> {
 }
 
 fn load_config_from(path: &Path) -> AppConfig {
-    let Ok(raw) = fs::read_to_string(path) else {
-        return AppConfig::default();
+    let raw = match fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return AppConfig::default(),
+        Err(err) => {
+            tracing::warn!(
+                "[ui] failed to read config {}: {err}; using defaults",
+                path.display()
+            );
+            return AppConfig::default();
+        }
     };
-    serde_json::from_str(&raw).unwrap_or_default()
+    match serde_json::from_str(&raw) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                "[ui] failed to parse config {}: {err}; using defaults",
+                path.display()
+            );
+            AppConfig::default()
+        }
+    }
 }
 
 fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
@@ -88,18 +105,23 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
     }
     let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     let json = serde_json::to_string_pretty(cfg)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(&tmp)
-        .with_context(|| format!("failed to write temporary config file {}", tmp.display()))?;
-    file.write_all(json.as_bytes())?;
-    file.sync_all()?;
-    fs::rename(&tmp, path)
-        .with_context(|| format!("failed to save config file {}", path.display()))?;
-    Ok(())
+    let write_res: Result<()> = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("failed to write temporary config file {}", tmp.display()))?;
+        file.write_all(json.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)
+            .with_context(|| format!("failed to save config file {}", path.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 #[cfg(test)]
