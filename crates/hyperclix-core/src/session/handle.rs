@@ -123,6 +123,7 @@ impl Session {
                 events,
                 peer_short: Mutex::new(String::new()),
                 peer_lan: Mutex::new(None),
+                peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
                 region: Mutex::new(region),
                 cast: Arc::new(CastPool::default()),
@@ -328,6 +329,8 @@ impl Session {
     /// - If the phone reports a LAN IP in the same IPv4 subnet as any local non-loopback
     ///   interface (preferring `preferred_local_ip` if it matches), closes BLE and connects
     ///   over LAN KCP.
+    /// - On Linux, a port without an IP allows a short gateway probe over LAN
+    ///   while keeping the authenticated BLE session available for fallback.
     /// - Otherwise, for `DeviceProfile::Pc` with an `UpgradeClient`, immediately upgrades
     ///   the already-authenticated BLE session to Wi-Fi Direct (P2P).
     pub async fn connect_ble_smart(
@@ -386,21 +389,21 @@ impl Session {
                 }
             }
         } else {
-            tracing::info!(
-                target: "session",
-                "[session] smart BLE: phone did not report LAN info; falling back to P2P",
-            );
             None
         };
 
+        // Without an upgrader, PC LAN connections keep the caller's Wi-Fi settings.
+        let lan_options = if is_pc && upgrader.is_none() {
+            options
+        } else {
+            ble_session.inner.options.clone()
+        };
         if let Some((local_ip, info)) = matched_lan {
             let endpoint = DeviceEndpoint {
                 local_ip,
                 ip: info.ip,
                 port: info.port,
-                name: ble_session.inner.endpoint.name.clone(),
-                device_type: ble_session.inner.endpoint.device_type,
-                instance: String::new(),
+                ..ble_session.inner.endpoint.clone()
             };
             if let Err(error) = ble_session.close().await {
                 tracing::debug!(
@@ -408,25 +411,6 @@ impl Session {
                 );
             }
             ensure!(!*cancelled.borrow(), "connection cancelled");
-            let lan_options = if is_pc {
-                ConnectOptions {
-                    wifi_capabilities: upgrader
-                        .as_ref()
-                        .map(UpgradeClient::capabilities)
-                        .or(options.wifi_capabilities),
-                    p2p_device_address: upgrader
-                        .as_ref()
-                        .map(|u| u.address().to_owned())
-                        .or(options.p2p_device_address.clone()),
-                    ..options
-                }
-            } else {
-                ConnectOptions {
-                    wifi_capabilities: None,
-                    p2p_device_address: None,
-                    ..options
-                }
-            };
             tracing::info!(
                 target: "session",
                 "[session] smart BLE -> LAN matched subnet: local={local_ip} peer={}:{} ssid={:?}",
@@ -442,6 +426,21 @@ impl Session {
         {
             let _ = ble_session.close().await;
             anyhow::bail!("BLE connection disconnected while waiting for network info: {reason}");
+        }
+
+        #[cfg(target_os = "linux")]
+        if lan_info.is_none()
+            && let Some(endpoint) = ble_session.hotspot_endpoint(preferred_local_ip)
+        {
+            let lan = Self::probe_hotspot(account, &endpoint, lan_options, &mut cancelled).await;
+            if let Some(lan) = lan {
+                let _ = ble_session.close().await;
+                return Ok(lan);
+            }
+            if *cancelled.borrow() {
+                let _ = ble_session.close().await;
+                anyhow::bail!("connection cancelled");
+            }
         }
 
         if !is_pc {
@@ -472,6 +471,66 @@ impl Session {
             return Err(error);
         }
         Ok(ble_session)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn hotspot_endpoint(&self, preferred_local_ip: Option<Ipv4Addr>) -> Option<DeviceEndpoint> {
+        if self.state().kind() != Some(super::LinkKind::Ble) {
+            return None;
+        }
+        let port = (*self.inner.peer_lan_port.lock().unwrap())?;
+        let ip = default_gateway_ipv4()?;
+        let local_ip = crate::discovery::find_local_ip_in_subnet(ip, preferred_local_ip).ok()??;
+        Some(DeviceEndpoint {
+            local_ip,
+            ip,
+            port,
+            ..self.inner.endpoint.clone()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn probe_hotspot(
+        account: &Account,
+        endpoint: &DeviceEndpoint,
+        options: ConnectOptions,
+        cancelled: &mut tokio::sync::watch::Receiver<bool>,
+    ) -> Option<Self> {
+        let DeviceEndpoint {
+            local_ip, ip, port, ..
+        } = endpoint;
+        tracing::info!(
+            target: "session",
+            "[session] smart BLE -> probing hotspot gateway LAN: local={local_ip} peer={ip}:{port}",
+        );
+        // Cancel the LAN actor explicitly without shortening subsequent channel timeouts.
+        let (stop, rx) = tokio::sync::watch::channel(false);
+        let probe = Self::connect_cancellable(account, endpoint, options, rx);
+        tokio::pin!(probe);
+        tokio::select! {
+            biased;
+            reason = tokio::time::timeout(Duration::from_secs(3), wait_cancelled(cancelled)) => {
+                stop.send_replace(true);
+                let _ = probe.await;
+                if reason.is_err() {
+                    tracing::info!(target: "session",
+                        "[session] smart BLE -> hotspot gateway {ip}:{port} timed out; falling back to P2P");
+                }
+                None
+            }
+            result = &mut probe => match result {
+                Ok(lan) => {
+                    tracing::info!(target: "session",
+                        "[session] smart BLE -> hotspot gateway LAN connected: local={local_ip} peer={ip}:{port}");
+                    Some(lan)
+                }
+                Err(error) => {
+                    tracing::info!(target: "session",
+                        "[session] smart BLE -> hotspot gateway {ip}:{port} failed ({error:#}); falling back to P2P");
+                    None
+                }
+            },
+        }
     }
 
     pub fn account(&self) -> &Account {
@@ -806,4 +865,17 @@ impl Session {
         };
         result.and(released)
     }
+}
+
+#[cfg(target_os = "linux")]
+fn default_gateway_ipv4() -> Option<Ipv4Addr> {
+    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
+    routes.lines().skip(1).find_map(|line| {
+        let mut fields = line.split_whitespace();
+        if fields.nth(1)? != "00000000" {
+            return None;
+        }
+        let raw = u32::from_str_radix(fields.next()?, 16).ok()?;
+        (raw != 0).then(|| Ipv4Addr::from(raw.to_ne_bytes()))
+    })
 }

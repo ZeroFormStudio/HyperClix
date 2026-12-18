@@ -409,6 +409,9 @@ impl PhysicalActor {
         let lan_ip = device.lan_ip_addr();
         let lan_port = device.lan_port_u16();
         let wifi_ssid = device.wifi_ssid_str();
+        if let Some(port) = lan_port {
+            *self.session.inner.peer_lan_port.lock().unwrap() = Some(port);
+        }
         if let (Some(ip), Some(port)) = (lan_ip, lan_port) {
             *self.session.inner.peer_lan.lock().unwrap() = Some(crate::session::PeerLanInfo {
                 ip,
