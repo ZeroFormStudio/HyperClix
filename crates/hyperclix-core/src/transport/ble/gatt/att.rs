@@ -57,7 +57,8 @@ const fn uuid128_le(hi: u64, lo: u64) -> [u8; 16] {
 const LYRA_SERVICE_BASE_LE: [u8; 16] = uuid128_le(0x0000_fcc0_0000_1000, 0x8000_0080_5f9b_34fb);
 const LYRA_SERVICE_ALT_LE: [u8; 16] = uuid128_le(0x0000_fcc0_36a2_11ea, 0x8467_484d_7e99_a198);
 pub(super) const LYRA_WRITE_LE: [u8; 16] = uuid128_le(0x0000_0001_09da_4bed, 0x9652_f507_366f_cfc5);
-pub(super) const LYRA_NOTIFY_LE: [u8; 16] = uuid128_le(0x0000_0002_09da_4bed, 0x9652_f507_366f_cfc5);
+pub(super) const LYRA_NOTIFY_LE: [u8; 16] =
+    uuid128_le(0x0000_0002_09da_4bed, 0x9652_f507_366f_cfc5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum GattUuid {
@@ -127,7 +128,9 @@ pub(super) fn parse_primary_services_rsp(
     }
     let next = last_end + 1;
     if next <= start {
-        bail!("ATT Primary Service handles did not advance (start=0x{start:04x}, end=0x{last_end:04x})");
+        bail!(
+            "ATT Primary Service handles did not advance (start=0x{start:04x}, end=0x{last_end:04x})"
+        );
     }
     Ok((batch, Some(next)))
 }
@@ -167,7 +170,9 @@ pub(super) fn parse_characteristics_rsp(
     }
     let next = last_decl + 1;
     if next <= start {
-        bail!("ATT Characteristic handles did not advance (start=0x{start:04x}, last=0x{last_decl:04x})");
+        bail!(
+            "ATT Characteristic handles did not advance (start=0x{start:04x}, last=0x{last_decl:04x})"
+        );
     }
     Ok((batch, Some(next)))
 }
@@ -204,7 +209,9 @@ pub(super) fn parse_find_info_rsp(
     }
     let next = last_handle + 1;
     if next <= start {
-        bail!("ATT Find Info handles did not advance (start=0x{start:04x}, last=0x{last_handle:04x})");
+        bail!(
+            "ATT Find Info handles did not advance (start=0x{start:04x}, last=0x{last_handle:04x})"
+        );
     }
     Ok((None, Some(next)))
 }

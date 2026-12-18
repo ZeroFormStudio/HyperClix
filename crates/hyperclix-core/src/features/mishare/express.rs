@@ -133,7 +133,11 @@ async fn send_files(
                 context.check_cancel()?;
                 let limit = (length - offset).min(buffer.len() as i64) as usize;
                 let read = source.read(&mut buffer[..limit]).await?;
-                ensure!(read != 0, "file size changed during transfer: {}", info.name);
+                ensure!(
+                    read != 0,
+                    "file size changed during transfer: {}",
+                    info.name
+                );
                 data.send(mode, id, offset, &buffer[..read], context)
                     .await?;
                 offset += read as i64;
@@ -330,7 +334,10 @@ impl Control {
             if let Reply::StreamEnd { id, result } = self.next(context, deadline).await?
                 && id == stream
             {
-                ensure!(result == 1, "phone reported file stream {id} failure ({result})");
+                ensure!(
+                    result == 1,
+                    "phone reported file stream {id} failure ({result})"
+                );
                 return Ok(());
             }
         }

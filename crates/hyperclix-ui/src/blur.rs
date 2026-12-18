@@ -158,7 +158,9 @@ fn probe_blur_capability(display_ptr: *mut wl_display) -> Result<(), String> {
     let _ = connection.flush();
 
     if !state.blur_capable {
-        return Err("compositor does not advertise ext-background-effect-v1 blur capability".into());
+        return Err(
+            "compositor does not advertise ext-background-effect-v1 blur capability".into(),
+        );
     }
     Ok(())
 }
@@ -200,10 +202,9 @@ impl BlurContext {
             );
         }
 
-        let surface_id = unsafe {
-            ObjectId::from_ptr(<WlSurface as Proxy>::interface(), handles.surface_ptr)
-        }
-        .map_err(|err| format!("invalid Wayland surface: {err}"))?;
+        let surface_id =
+            unsafe { ObjectId::from_ptr(<WlSurface as Proxy>::interface(), handles.surface_ptr) }
+                .map_err(|err| format!("invalid Wayland surface: {err}"))?;
         let surface = WlSurface::from_id(&connection, surface_id)
             .map_err(|err| format!("invalid Wayland surface proxy: {err}"))?;
 
@@ -253,7 +254,10 @@ thread_local! {
 fn clear_surface(surface_ptr: usize) {
     let existing = BLUR.with(|slot| {
         let mut slot = slot.borrow_mut();
-        if slot.as_ref().is_some_and(|ctx| ctx.surface_ptr == surface_ptr) {
+        if slot
+            .as_ref()
+            .is_some_and(|ctx| ctx.surface_ptr == surface_ptr)
+        {
             slot.take()
         } else {
             None

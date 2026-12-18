@@ -135,7 +135,9 @@ async fn show_item_via_file_manager(bus: &Connection, file: &Path) -> anyhow::Re
     )
     .await?;
     let uris = [uri.as_str()];
-    proxy.call::<_, _, ()>("ShowItems", &(&uris[..], "")).await?;
+    proxy
+        .call::<_, _, ()>("ShowItems", &(&uris[..], ""))
+        .await?;
     Ok(())
 }
 

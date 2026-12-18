@@ -297,10 +297,7 @@ fn is_terminal_transfer(ev: &TransferEvent) -> bool {
     )
 }
 
-async fn cancel_transfer_and_abort(
-    transfer: &TransferTask,
-    fwd: &tokio::task::JoinHandle<bool>,
-) {
+async fn cancel_transfer_and_abort(transfer: &TransferTask, fwd: &tokio::task::JoinHandle<bool>) {
     transfer.cancel();
     let _ = transfer.wait().await;
     fwd.abort();

@@ -221,7 +221,11 @@ async fn file_info(path: &Path, context: &TaskContext) -> Result<FileInfo> {
     let metadata = tokio::fs::metadata(path)
         .await
         .with_context(|| format!("failed to stat file {}", path.display()))?;
-    ensure!(metadata.is_file(), "expected a regular file: {}", path.display());
+    ensure!(
+        metadata.is_file(),
+        "expected a regular file: {}",
+        path.display()
+    );
     let mut source = tokio::fs::File::open(path).await?;
     let mut hash = Sha256::new();
     let mut buffer = vec![0; 1024 * 1024];

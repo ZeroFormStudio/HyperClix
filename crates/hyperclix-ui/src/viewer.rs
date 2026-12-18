@@ -123,8 +123,7 @@ pub(crate) fn compute_aspect_fitted_size(
     let aspect = f64::from(video_w) / f64::from(video_h);
     let cur_canvas_h = (cur_h - VIEWER_TOOLBAR_HEIGHT).max(VIEWER_MIN_SIDE);
     let max_w = (monitor.logical_width * RESIZE_MAX_WIDTH_RATIO).max(VIEWER_MIN_SIDE);
-    let max_canvas_h = ((monitor.logical_height * RESIZE_MAX_HEIGHT_RATIO)
-        - VIEWER_TOOLBAR_HEIGHT)
+    let max_canvas_h = ((monitor.logical_height * RESIZE_MAX_HEIGHT_RATIO) - VIEWER_TOOLBAR_HEIGHT)
         .max(VIEWER_MIN_SIDE);
     let min_w = VIEWER_MIN_SIDE.max(VIEWER_MIN_SIDE * aspect);
     let min_canvas_h = VIEWER_MIN_SIDE.max(VIEWER_MIN_SIDE / aspect);

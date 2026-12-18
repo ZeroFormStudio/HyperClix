@@ -217,12 +217,18 @@ impl PhysicalActor {
             peer,
             timeout,
         } = params;
-        let connection = self.connections.get(&full).context("upgrade Logical not found")?;
+        let connection = self
+            .connections
+            .get(&full)
+            .context("upgrade Logical not found")?;
         ensure!(
             connection.upgrade.is_client() && connection.phase == 3,
             "upgrade Logical has not received service response"
         );
-        ensure!(self.secondary.is_none(), "secondary Physical already exists");
+        ensure!(
+            self.secondary.is_none(),
+            "secondary Physical already exists"
+        );
         let kind = if medium == crate::session::MEDIUM_P2P {
             crate::session::LinkKind::Direct
         } else {
@@ -355,7 +361,11 @@ impl PhysicalActor {
         self.queue_on(physical, &packet)?;
         self.phase(&format!(
             "Networking: {} service {app}:{name} state_version={}",
-            if data.is_some() { "published" } else { "withdrew" },
+            if data.is_some() {
+                "published"
+            } else {
+                "withdrew"
+            },
             self.service_version
         ));
         Ok(())

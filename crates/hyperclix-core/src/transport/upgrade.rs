@@ -322,11 +322,17 @@ impl UpgradeClient {
             if is_root {
                 format!("spawn P2P concurrent join helper {}", helper.display())
             } else {
-                format!("spawn P2P concurrent join helper via pkexec {}", helper.display())
+                format!(
+                    "spawn P2P concurrent join helper via pkexec {}",
+                    helper.display()
+                )
             }
         })?;
         let mut stdin = child.stdin.take().context("failed to open helper stdin")?;
-        let stdout = child.stdout.take().context("failed to open helper stdout")?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("failed to open helper stdout")?;
         let mut stderr = child.stderr.take();
 
         let req = HelperRequest {
@@ -361,12 +367,14 @@ impl UpgradeClient {
             let status = child.wait().await.ok();
             let detail = err_text.trim();
             if detail.is_empty() {
-                bail!("P2P concurrent join helper exited ({status:?}, authorization may have been cancelled)");
+                bail!(
+                    "P2P concurrent join helper exited ({status:?}, authorization may have been cancelled)"
+                );
             }
             bail!("P2P concurrent join helper failed: {detail}");
         }
-        let resp: HelperResponse =
-            serde_json::from_str(&line).context("failed to parse P2P concurrent join helper response")?;
+        let resp: HelperResponse = serde_json::from_str(&line)
+            .context("failed to parse P2P concurrent join helper response")?;
         if !resp.ok {
             let _ = child.wait().await;
             bail!(
@@ -375,7 +383,9 @@ impl UpgradeClient {
                     .unwrap_or_else(|| "P2P concurrent join failed (unknown error)".into())
             );
         }
-        let interface = resp.interface.context("helper did not return virtual interface name")?;
+        let interface = resp
+            .interface
+            .context("helper did not return virtual interface name")?;
         let local_ip = resp.local_ip.context("helper did not return P2P IPv4")?;
         tracing::info!(
             "[direct] link=direct concurrent P2P GC ready: vif={interface} local_ip={local_ip} endpoint={}",

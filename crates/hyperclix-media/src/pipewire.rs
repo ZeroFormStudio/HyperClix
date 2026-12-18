@@ -108,7 +108,9 @@ impl VirtualCamera {
             }
             Err(_) => {
                 let _ = thread.join();
-                Err(anyhow!("PipeWire virtual camera thread exited unexpectedly"))
+                Err(anyhow!(
+                    "PipeWire virtual camera thread exited unexpectedly"
+                ))
             }
         }
     }
@@ -158,7 +160,8 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
     } = init;
 
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create PipeWire main loop")?;
-    let context = pw::context::ContextRc::new(&mainloop, None).context("create PipeWire context")?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).context("create PipeWire context")?;
     let core = context
         .connect_rc(None)
         .context("connect to PipeWire daemon")?;
@@ -265,9 +268,14 @@ fn fill_next_buffer(
         let len = frame_size.min(dst.len());
         let slot = latest.lock().unwrap();
         match slot.format {
-            Some(src_fmt) if !slot.data.is_empty() => {
-                write_yuv_frame(&mut dst[..len], &slot.data, src_fmt, target_format, width, height)
-            }
+            Some(src_fmt) if !slot.data.is_empty() => write_yuv_frame(
+                &mut dst[..len],
+                &slot.data,
+                src_fmt,
+                target_format,
+                width,
+                height,
+            ),
             _ => {
                 fill_black_yuv420(&mut dst[..len], width, height);
                 len
@@ -394,8 +402,7 @@ fn build_enum_format_pod(width: u32, height: u32, preferred: VideoPixelFormat) -
 
 fn build_buffers_pod(width: u32, height: u32) -> Vec<u8> {
     let size = yuv420_frame_size(width, height) as i32;
-    let data_types =
-        (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd);
+    let data_types = (1 << spa::sys::SPA_DATA_MemPtr) | (1 << spa::sys::SPA_DATA_MemFd);
     let object = Object {
         type_: SpaTypes::ObjectParamBuffers.as_raw(),
         id: ParamType::Buffers.as_raw(),
@@ -445,7 +452,10 @@ mod tests {
             2,
         );
         assert_eq!(written, 12);
-        assert_eq!(i420, vec![10, 11, 12, 13, 14, 15, 16, 17, 100, 101, 200, 201]);
+        assert_eq!(
+            i420,
+            vec![10, 11, 12, 13, 14, 15, 16, 17, 100, 101, 200, 201]
+        );
 
         let mut back = vec![0u8; 12];
         let written = write_yuv_frame(

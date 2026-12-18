@@ -85,7 +85,9 @@ async fn request_text(
     let reply = receive_message(incoming, KIND_TEXT_RESPONSE)
         .await
         .with_context(|| {
-            format!("UniversalClipboard full text request sequence={sequence} item={item} mime={code}")
+            format!(
+                "UniversalClipboard full text request sequence={sequence} item={item} mime={code}"
+            )
         })?
         .text_response
         .unwrap_or_default();
@@ -264,7 +266,9 @@ async fn fetch_files(
         .collect();
     let mut out = Vec::new();
     for (item, mime_type) in files {
-        let (name, size) = info.get(&item).context("phone clipboard missing file metadata for item")?;
+        let (name, size) = info
+            .get(&item)
+            .context("phone clipboard missing file metadata for item")?;
         let basename = Path::new(name)
             .file_name()
             .context("phone clipboard filename is empty")?;

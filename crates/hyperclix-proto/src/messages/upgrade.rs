@@ -64,7 +64,10 @@ impl UpgradeOffer {
         } else {
             (None, config.lan_kcp.unwrap_or_default())
         };
-        let kcp_ip: Ipv4Addr = kcp.ip().parse().context("phone returned invalid KCP IPv4")?;
+        let kcp_ip: Ipv4Addr = kcp
+            .ip()
+            .parse()
+            .context("phone returned invalid KCP IPv4")?;
         let kcp_port: u16 = kcp.port().try_into().context("invalid KCP port")?;
         ensure!(
             !kcp_ip.is_unspecified() && kcp_port != 0,
@@ -92,10 +95,17 @@ impl UpgradeOffer {
             );
             let client_ip = match wifi.client_ip.unwrap_or_default() {
                 value if value.is_empty() => None,
-                value => Some(value.parse().context("phone returned invalid static client IPv4")?),
+                value => Some(
+                    value
+                        .parse()
+                        .context("phone returned invalid static client IPv4")?,
+                ),
             };
             let server_mac = wifi.server_mac.unwrap_or_default();
-            ensure!(!server_mac.is_empty(), "phone auth config missing P2P server MAC");
+            ensure!(
+                !server_mac.is_empty(),
+                "phone auth config missing P2P server MAC"
+            );
             (
                 ssid,
                 password,

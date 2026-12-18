@@ -33,8 +33,8 @@ pub(crate) async fn ensure_daemon() -> Result<DaemonClient> {
         return Ok(client);
     }
 
-    let bin = process::spawn_sibling("hyperclixd", &[])
-        .context("failed to spawn hyperclixd daemon")?;
+    let bin =
+        process::spawn_sibling("hyperclixd", &[]).context("failed to spawn hyperclixd daemon")?;
     tracing::info!("[ui] hyperclixd not online; spawned {}", bin.display());
 
     for _ in 0..30 {
@@ -157,10 +157,7 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
         }
         signals::LOGIN_FINISHED => {
             if let Ok((ok, message)) = signal.body().deserialize::<(bool, String)>() {
-                let _ = app.emit(
-                    events::LOGIN_FINISHED,
-                    LoginFinishedPayload { ok, message },
-                );
+                let _ = app.emit(events::LOGIN_FINISHED, LoginFinishedPayload { ok, message });
             }
         }
         signals::SCREEN_AUDIO_CHANGED => {

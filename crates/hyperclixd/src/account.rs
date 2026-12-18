@@ -63,10 +63,9 @@ pub(crate) fn record_summary(
 pub(crate) fn resolve_account_id(store: &AccountStore, selector: &str) -> fdo::Result<String> {
     let trimmed = selector.trim();
     if trimmed.is_empty() {
-        return store
-            .active_id()
-            .map_err(dbus_err)?
-            .ok_or_else(|| fdo::Error::Failed("no saved account; please sign in via QR first".into()));
+        return store.active_id().map_err(dbus_err)?.ok_or_else(|| {
+            fdo::Error::Failed("no saved account; please sign in via QR first".into())
+        });
     }
     if store.get(trimmed).map_err(dbus_err)?.is_some() {
         return Ok(trimmed.to_owned());
@@ -77,7 +76,9 @@ pub(crate) fn resolve_account_id(store: &AccountStore, selector: &str) -> fdo::R
             return Ok(record.id);
         }
     }
-    Err(fdo::Error::Failed(format!("account record not found: {trimmed}")))
+    Err(fdo::Error::Failed(format!(
+        "account record not found: {trimmed}"
+    )))
 }
 
 pub(crate) fn resolve_device_name(raw: &str) -> String {

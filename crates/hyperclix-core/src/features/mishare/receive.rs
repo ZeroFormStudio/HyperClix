@@ -188,7 +188,10 @@ async fn receive_express_task(
     context: &TaskContext,
 ) -> Result<TransferSummary> {
     let count = offer_files.len();
-    ensure!(count != 0, "phone did not send a regular file transfer task");
+    ensure!(
+        count != 0,
+        "phone did not send a regular file transfer task"
+    );
     let total = offer_files
         .iter()
         .try_fold(0u64, |total, file| total.checked_add(file.size))
@@ -197,7 +200,10 @@ async fn receive_express_task(
         .iter()
         .map(|info| (info.id.as_str(), info))
         .collect();
-    ensure!(remaining.len() == count, "phone file manifest contains duplicate file IDs");
+    ensure!(
+        remaining.len() == count,
+        "phone file manifest contains duplicate file IDs"
+    );
     fs::create_dir_all(destination).await?;
     let directory = if flat {
         destination.to_path_buf()
@@ -328,7 +334,10 @@ impl FileReceiver {
             .offset
             .checked_add(count)
             .context("MiExpress file offset overflow")?;
-        ensure!(end <= self.size, "MiExpress file chunk exceeds declared size");
+        ensure!(
+            end <= self.size,
+            "MiExpress file chunk exceeds declared size"
+        );
         self.record_range(chunk.offset, end)?;
         self.file.seek(SeekFrom::Start(chunk.offset)).await?;
         self.file.write_all(&chunk.data).await?;
@@ -444,7 +453,9 @@ async fn wait_channel_closed(events: &mut broadcast::Receiver<ChannelEvent>) -> 
         match events.recv().await {
             Ok(ChannelEvent::Closed(reason)) => return reason,
             Ok(ChannelEvent::Data(_)) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-            Err(broadcast::error::RecvError::Closed) => return "channel event stream closed".into(),
+            Err(broadcast::error::RecvError::Closed) => {
+                return "channel event stream closed".into();
+            }
         }
     }
 }

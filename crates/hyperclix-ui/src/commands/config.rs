@@ -11,7 +11,8 @@ use crate::{
 use hyperclix_ipc::{LogEntryDto, events};
 use tauri::{AppHandle, Emitter, State};
 
-const RELEASES_API_URL: &str = "https://api.github.com/repos/ZeroFormStudio/HyperClix/releases/latest";
+const RELEASES_API_URL: &str =
+    "https://api.github.com/repos/ZeroFormStudio/HyperClix/releases/latest";
 const RELEASES_PAGE_URL: &str = "https://github.com/ZeroFormStudio/HyperClix/releases";
 
 fn parse_semver(version: &str) -> Option<(u64, u64, u64)> {

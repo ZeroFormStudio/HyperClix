@@ -30,7 +30,9 @@ impl PhysicalActor {
         timeout: Duration,
         reply: Option<oneshot::Sender<Result<Channel>>>,
     ) -> Result<u32> {
-        let local = self.allocate_local().context("concurrent logical channel limit reached")?;
+        let local = self
+            .allocate_local()
+            .context("concurrent logical channel limit reached")?;
         let full = random_id();
         let auth = Auth::client(self.session.account(), self.peer_type)?;
         let timeout_ms = timeout.as_millis() as u64;
@@ -110,8 +112,14 @@ impl PhysicalActor {
         request: ServiceRequest,
         upgrade_query: Option<Vec<u8>>,
     ) -> Result<bool> {
-        ensure!(c.auth.complete(), "rejected service request before authentication completed");
-        ensure!(request.service() == c.service, "logical service name changed");
+        ensure!(
+            c.auth.complete(),
+            "rejected service request before authentication completed"
+        );
+        ensure!(
+            request.service() == c.service,
+            "logical service name changed"
+        );
         if c.service_responded {
             // The phone retransmits the same ServiceRequest when its ACK was
             // delayed. Re-send the cached acceptance (including any pending
@@ -237,7 +245,9 @@ impl PhysicalActor {
                     },
                     true,
                 )?;
-                self.phase("inbound service requested P2P link upgrade, but P2P capability is disabled");
+                self.phase(
+                    "inbound service requested P2P link upgrade, but P2P capability is disabled",
+                );
             }
         } else {
             self.send_inner(
@@ -438,7 +448,9 @@ impl PhysicalActor {
             own.region = Some(region.clone());
             self.replace_own_device(own);
             *self.session.inner.region.lock().unwrap() = region.clone();
-            self.phase(&format!("Networking: adopting protocol region {region} from authenticated phone"));
+            self.phase(&format!(
+                "Networking: adopting protocol region {region} from authenticated phone"
+            ));
         }
         Ok(learn_region)
     }

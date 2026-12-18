@@ -128,7 +128,9 @@ impl<'a> Event<'a> {
         );
         let kind = u16::from_be_bytes(payload[..2].try_into()?);
         let groups = fields(&payload[2..])?;
-        let (group_type, group) = *groups.get(&kind).context("MiExpress missing message group")?;
+        let (group_type, group) = *groups
+            .get(&kind)
+            .context("MiExpress missing message group")?;
         ensure!(group_type == STRUCT, "invalid MiExpress message group");
         let values = fields(group)?;
         let get = |tag| {
@@ -143,7 +145,8 @@ impl<'a> Event<'a> {
                 return Ok(i8::from_be_bytes([*byte]).into());
             }
             Ok(i32::from_be_bytes(
-                data.try_into().context("invalid MiExpress int field length")?,
+                data.try_into()
+                    .context("invalid MiExpress int field length")?,
             ))
         };
         let long = |tag| -> Result<i64> {
@@ -161,7 +164,9 @@ impl<'a> Event<'a> {
                     port != 0 && (1..=32).contains(&lanes),
                     "invalid MiExpress TCP handshake parameters"
                 );
-                let key = get(4)?.try_into().context("invalid MiExpress TCP key length")?;
+                let key = get(4)?
+                    .try_into()
+                    .context("invalid MiExpress TCP key length")?;
                 Self::Handshake { port, lanes, key }
             }
             BYTES => Self::Bytes {
@@ -199,7 +204,10 @@ pub struct FileChunk {
 }
 
 pub fn decode_tcp(key: &[u8; 16], body: &[u8]) -> Result<FileChunk> {
-    ensure!(body.len() >= 30, "incomplete MiExpress encrypted TCP packet");
+    ensure!(
+        body.len() >= 30,
+        "incomplete MiExpress encrypted TCP packet"
+    );
     let mut plaintext = decrypt_aead(
         Cipher::aes_128_gcm(),
         key,

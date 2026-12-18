@@ -247,7 +247,8 @@ impl HyperClixDaemon {
             }
         };
 
-        let watcher_task = self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), false);
+        let watcher_task =
+            self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), false);
         let stale = {
             let mut st = self.state.lock().await;
             let session_id = st.session_id;

@@ -250,7 +250,12 @@ impl VideoPipeline {
         })
     }
 
-    fn fallback_sw(&mut self, control: &Arc<Control>, stage: &str, err: impl std::fmt::Display) -> Result<()> {
+    fn fallback_sw(
+        &mut self,
+        control: &Arc<Control>,
+        stage: &str,
+        err: impl std::fmt::Display,
+    ) -> Result<()> {
         self.decoder = fallback_to_software_decoder(
             &self.parameters,
             control,

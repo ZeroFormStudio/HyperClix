@@ -25,7 +25,11 @@ fn main() {
     let mut out = String::from("pub const LOCALE_FILES: &[(&str, &str)] = &[\n");
     for (code, path) in &files {
         println!("cargo:rerun-if-changed={}", path.display());
-        let escaped = path.display().to_string().replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = path
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         out.push_str(&format!("    ({code:?}, include_str!(\"{escaped}\")),\n"));
     }
     out.push_str("];\n");

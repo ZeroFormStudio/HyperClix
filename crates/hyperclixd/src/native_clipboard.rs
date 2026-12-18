@@ -58,7 +58,9 @@ impl NativeMonitor {
         match x11_clipboard::probe_available() {
             Ok(desc) => Ok(desc),
             Err(x11_err) => match wl_err {
-                Some(wl) => anyhow::bail!("Wayland data-control ({wl}) and X11 ({x11_err:#}) are both unavailable"),
+                Some(wl) => anyhow::bail!(
+                    "Wayland data-control ({wl}) and X11 ({x11_err:#}) are both unavailable"
+                ),
                 None => Err(x11_err),
             },
         }
@@ -93,7 +95,9 @@ impl NativeMonitor {
                 })
             }
             Err(x11_err) => match wl_err {
-                Some(wl) => anyhow::bail!("Wayland ({wl:#}) and X11 ({x11_err:#}) are both unavailable"),
+                Some(wl) => {
+                    anyhow::bail!("Wayland ({wl:#}) and X11 ({x11_err:#}) are both unavailable")
+                }
                 None => Err(x11_err),
             },
         }
@@ -108,7 +112,8 @@ impl NativeMonitor {
             return Ok(Some(data));
         }
         if let Some(task) = self.task.take() {
-            task.await.context("system clipboard monitor exited unexpectedly")??;
+            task.await
+                .context("system clipboard monitor exited unexpectedly")??;
         }
         Ok(None)
     }
@@ -130,7 +135,8 @@ impl NativeMonitor {
         }
         self.events.close();
         if let Some(task) = self.task.take() {
-            task.await.context("failed to stop system clipboard monitor")??;
+            task.await
+                .context("failed to stop system clipboard monitor")??;
         }
         Ok(())
     }
@@ -161,7 +167,10 @@ async fn start_wayland() -> Result<NativeMonitor> {
             return Ok(());
         }
         let mut first = true;
-        while let Some(event) = watcher.next_event().context("failed to read Wayland clipboard event")? {
+        while let Some(event) = watcher
+            .next_event()
+            .context("failed to read Wayland clipboard event")?
+        {
             // Enabling sync must not publish the selection that predates it.
             if first {
                 first = false;
@@ -214,7 +223,9 @@ async fn start_wayland() -> Result<NativeMonitor> {
         }
         Ok(())
     });
-    let cancel = started.await.context("Wayland clipboard monitor startup interrupted")??;
+    let cancel = started
+        .await
+        .context("Wayland clipboard monitor startup interrupted")??;
     Ok(NativeMonitor {
         backend: MonitorBackend::Wayland(cancel),
         backend_name: "Wayland",

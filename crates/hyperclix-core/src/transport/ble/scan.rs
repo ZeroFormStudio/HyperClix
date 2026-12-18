@@ -448,7 +448,9 @@ fn merge_device_properties(target: &mut Properties, incoming: Properties) {
 fn decode_truncated_utf8(bytes: &[u8]) -> Option<String> {
     let valid = match std::str::from_utf8(bytes) {
         Ok(s) => s,
-        Err(err) if err.error_len().is_none() => std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?,
+        Err(err) if err.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..err.valid_up_to()]).ok()?
+        }
         Err(_) => return None,
     };
     let trimmed = valid.trim();
@@ -463,7 +465,11 @@ fn is_mac_like_name(name: &str) -> bool {
             .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-fn resolve_ble_device_name(adv_name: Option<&str>, bluez_name: Option<&str>, fallback: &str) -> String {
+fn resolve_ble_device_name(
+    adv_name: Option<&str>,
+    bluez_name: Option<&str>,
+    fallback: &str,
+) -> String {
     let adv = adv_name.map(str::trim).filter(|s| !s.is_empty());
     let bluez = bluez_name
         .map(str::trim)
@@ -731,7 +737,10 @@ mod tests {
     fn ble_name_truncation_preserves_valid_utf8_and_prefers_full_bluez_name() {
         // "Test.的Phone" cut mid-UTF-8 after first byte of '的' (0xE7 0x9A 0x84)
         let truncated_mid_cjk = b"Test.\xe7";
-        assert_eq!(decode_truncated_utf8(truncated_mid_cjk).as_deref(), Some("Test."));
+        assert_eq!(
+            decode_truncated_utf8(truncated_mid_cjk).as_deref(),
+            Some("Test.")
+        );
 
         // Only incomplete bytes returns None instead of U+FFFD replacement char
         assert_eq!(decode_truncated_utf8(b"\xe7\x9a"), None);

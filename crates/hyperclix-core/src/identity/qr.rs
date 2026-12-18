@@ -96,7 +96,11 @@ impl QrLogin {
             .await
             .map_err(http_error)?;
         save_private(&image_path, &image).await?;
-        let expires_in = Duration::from_secs(qr["timeout"].as_u64().context("QR code response missing timeout")?);
+        let expires_in = Duration::from_secs(
+            qr["timeout"]
+                .as_u64()
+                .context("QR code response missing timeout")?,
+        );
         Ok(Self {
             image_path,
             expires_in,

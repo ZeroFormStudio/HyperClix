@@ -222,7 +222,9 @@ impl Account {
         let device: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(directory.join("device.json")).await?)?;
         let device_id = required(&device, "device_id")?.to_string();
-        let device_type = device["device_type"].as_u64().context("missing device_type")? as u32;
+        let device_type = device["device_type"]
+            .as_u64()
+            .context("missing device_type")? as u32;
         ensure!(
             matches!(
                 device_type,
@@ -268,7 +270,10 @@ impl Account {
     ) -> Result<String> {
         validate_dates(cert)?;
         let account_public = self.cert2.public_key()?;
-        ensure!(cert.verify(&account_public)?, "invalid peer certificate account signature");
+        ensure!(
+            cert.verify(&account_public)?,
+            "invalid peer certificate account signature"
+        );
         let cn = cert
             .subject_name()
             .entries_by_nid(Nid::COMMONNAME)
@@ -298,7 +303,10 @@ impl Account {
         ensure!(short.len() >= 8, "certificate device hash is too short");
         let short = short[..8].to_owned();
         if let Some(expected) = expected_short {
-            ensure!(expected == short, "peer certificate does not match Physical identity");
+            ensure!(
+                expected == short,
+                "peer certificate does not match Physical identity"
+            );
         }
         Ok(short)
     }
@@ -381,7 +389,10 @@ impl Account {
             "device certificate does not match local private key"
         );
         let account_public = self.cert2.public_key()?;
-        ensure!(self.cert3.verify(&account_public)?, "invalid device certificate account signature");
+        ensure!(
+            self.cert3.verify(&account_public)?,
+            "invalid device certificate account signature"
+        );
         Ok(())
     }
 
@@ -433,7 +444,9 @@ impl Account {
         let device: serde_json::Value =
             serde_json::from_slice(&tokio::fs::read(&device_path).await?)?;
         let device_id = required(&device, "device_id")?;
-        let device_type = device["device_type"].as_u64().context("missing device_type")? as u32;
+        let device_type = device["device_type"]
+            .as_u64()
+            .context("missing device_type")? as u32;
         ensure!(
             matches!(
                 device_type,
@@ -729,7 +742,10 @@ impl AccountStore {
         let mut index = self.load_index()?;
         let before = index.accounts.len();
         index.accounts.retain(|r| r.id != id);
-        ensure!(index.accounts.len() < before, "account record not found: {id}");
+        ensure!(
+            index.accounts.len() < before,
+            "account record not found: {id}"
+        );
         if index.active_id.as_deref() == Some(id) {
             index.active_id = index.accounts.first().map(|r| r.id.clone());
         }
@@ -774,11 +790,26 @@ mod tests {
     fn service_region_mapping_and_legacy_deserialization() {
         assert_eq!(ServiceRegion::default(), ServiceRegion::Cn);
         assert_eq!(ServiceRegion::Cn.idm_origin(), "https://idm.api.io.mi.com");
-        assert_eq!(ServiceRegion::Sg.idm_origin(), "https://sg-idm.api.io.mi.com");
-        assert_eq!(ServiceRegion::De.idm_origin(), "https://de-idm.api.io.mi.com");
-        assert_eq!(ServiceRegion::Ru.idm_origin(), "https://ru-idm.api.io.mi.com");
-        assert_eq!(ServiceRegion::I2.idm_origin(), "https://i2-idm.api.io.mi.com");
-        assert_eq!(ServiceRegion::Us.idm_origin(), "https://us-idm.api.io.mi.com");
+        assert_eq!(
+            ServiceRegion::Sg.idm_origin(),
+            "https://sg-idm.api.io.mi.com"
+        );
+        assert_eq!(
+            ServiceRegion::De.idm_origin(),
+            "https://de-idm.api.io.mi.com"
+        );
+        assert_eq!(
+            ServiceRegion::Ru.idm_origin(),
+            "https://ru-idm.api.io.mi.com"
+        );
+        assert_eq!(
+            ServiceRegion::I2.idm_origin(),
+            "https://i2-idm.api.io.mi.com"
+        );
+        assert_eq!(
+            ServiceRegion::Us.idm_origin(),
+            "https://us-idm.api.io.mi.com"
+        );
         assert_eq!(ServiceRegion::parse_slug("in"), Some(ServiceRegion::I2));
         assert_eq!(ServiceRegion::parse_slug("eu"), Some(ServiceRegion::De));
         assert_eq!(ServiceRegion::parse_slug("invalid"), None);

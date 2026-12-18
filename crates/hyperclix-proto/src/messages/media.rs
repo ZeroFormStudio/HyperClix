@@ -93,7 +93,10 @@ pub fn server_info(sdk_id: u32) -> Vec<u8> {
 /// Encrypt one SDK media payload.
 pub fn encrypt(key: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
     let encrypted = crate::aes_encrypt(key, plain)?;
-    ensure!(encrypted.len() + 8 <= u16::MAX as usize, "SDK frame exceeds maximum size");
+    ensure!(
+        encrypted.len() + 8 <= u16::MAX as usize,
+        "SDK frame exceeds maximum size"
+    );
     let mut out = BytesMut::with_capacity(8 + encrypted.len());
     out.put_slice(&[0x82, 0x58]);
     out.put_u16((encrypted.len() + 8) as u16);

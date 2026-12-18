@@ -322,10 +322,7 @@ impl HyperClixDaemon {
         Ok(())
     }
 
-    pub(super) async fn handle_request_screen_keyframe(
-        &self,
-        stream_id: &str,
-    ) -> fdo::Result<()> {
+    pub(super) async fn handle_request_screen_keyframe(&self, stream_id: &str) -> fdo::Result<()> {
         let st = self.state.lock().await;
         let active = st
             .active

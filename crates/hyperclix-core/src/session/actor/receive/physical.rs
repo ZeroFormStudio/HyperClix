@@ -55,7 +55,10 @@ impl PhysicalActor {
         _sync: PhysicalSyncReply,
         physical_id: u8,
     ) -> Result<()> {
-        let upgrade = self.upgrade.as_ref().context("no pending P2P Logical to attach")?;
+        let upgrade = self
+            .upgrade
+            .as_ref()
+            .context("no pending P2P Logical to attach")?;
         ensure!(!upgrade.introduced, "duplicate P2P Physical sync response");
         let full = upgrade.full;
         let introduction = upgrade.introduction.clone();
@@ -141,7 +144,8 @@ impl PhysicalActor {
                 return Ok(());
             }
             if self.closing.is_none() && self.transport.is_active() {
-                self.retire_secondary("phone closed secondary Physical").await?;
+                self.retire_secondary("phone closed secondary Physical")
+                    .await?;
                 return Ok(());
             }
         }

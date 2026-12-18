@@ -189,7 +189,9 @@ impl Clipboard {
             service_enabled: Arc::new(AtomicBool::new(true)),
         };
         let task = tokio::spawn(run(context.clone(), stopped, state_tx, incoming));
-        session.report_phase("clipboard: universalClipboard enabled; text/HTML/images/files use dedicated service");
+        session.report_phase(
+            "clipboard: universalClipboard enabled; text/HTML/images/files use dedicated service",
+        );
         Ok(Self {
             inner: Arc::new(ClipboardInner {
                 context,
@@ -242,7 +244,10 @@ impl Clipboard {
             timestamp: epoch_ms(),
         };
         let advertisement = local.advertisement(sequence);
-        ensure!(!advertisement.mimes.is_empty(), "clipboard content is empty");
+        ensure!(
+            !advertisement.mimes.is_empty(),
+            "clipboard content is empty"
+        );
         ensure!(
             advertisement.mimes.len() <= 7,
             "UniversalClipboard supports at most 7 items per publish (text/HTML count as one item)"
@@ -355,9 +360,9 @@ async fn run(
         }
     };
     if let Err(error) = deactivate(&context).await {
-        context
-            .session
-            .report_phase(format!("failed to deactivate UniversalClipboard channel: {error:#}"));
+        context.session.report_phase(format!(
+            "failed to deactivate UniversalClipboard channel: {error:#}"
+        ));
     }
     context.stop.send_replace(true);
     let channels = std::mem::take(&mut *context.channels.lock().unwrap());
@@ -385,7 +390,9 @@ async fn with_channel(
     if *stopped.borrow() {
         return Ok(None);
     }
-    context.session.report_phase("clipboard: opening phone content service");
+    context
+        .session
+        .report_phase("clipboard: opening phone content service");
     let channel = tokio::select! {
         _ = stopped.changed() => return Ok(None),
         _ = updates.changed() => return Ok(None),

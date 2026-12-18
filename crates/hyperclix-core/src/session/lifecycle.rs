@@ -46,7 +46,11 @@ impl SessionState {
             Self::NetworkingReady => "Networking ready".into(),
             Self::Active { kind } => format!("{} link active", kind_label(*kind)),
             Self::Migrating { from, to } => {
-                format!("Migrating link: {} -> {}", kind_label(*from), kind_label(*to))
+                format!(
+                    "Migrating link: {} -> {}",
+                    kind_label(*from),
+                    kind_label(*to)
+                )
             }
             Self::Closing { reason } => format!("Closing: {reason}"),
             Self::Closed => "Closed".into(),

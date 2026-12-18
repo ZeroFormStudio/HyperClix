@@ -88,9 +88,10 @@ impl BleChannel {
                 }
             }
             if handles.is_none() {
-                for svc in services.iter().filter(|s| {
-                    !s.uuid.is_lyra_service() && matches!(s.uuid, GattUuid::Uuid128(_))
-                }) {
+                for svc in services
+                    .iter()
+                    .filter(|s| !s.uuid.is_lyra_service() && matches!(s.uuid, GattUuid::Uuid128(_)))
+                {
                     if let Some(found) = att.discover_lyra_in_service(svc).await? {
                         handles = Some(found);
                         break;

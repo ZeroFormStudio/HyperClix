@@ -35,13 +35,20 @@ pub(crate) async fn wpa_ctrl_command(
     let seq = WPA_CTRL_SEQ.fetch_add(1, Ordering::Relaxed);
     let client_path = client_dir.join(format!("ctrl-{seq}.sock"));
     let _ = fs::remove_file(&client_path);
-    let socket = UnixDatagram::bind(&client_path)
-        .with_context(|| format!("failed to bind wpa control client socket {}", client_path.display()))?;
+    let socket = UnixDatagram::bind(&client_path).with_context(|| {
+        format!(
+            "failed to bind wpa control client socket {}",
+            client_path.display()
+        )
+    })?;
     let cleanup = SocketCleanup(client_path);
     let _ = fs::set_permissions(&cleanup.0, fs::Permissions::from_mode(0o600));
-    socket
-        .connect(ctrl_socket)
-        .with_context(|| format!("failed to connect to wpa control socket {}", ctrl_socket.display()))?;
+    socket.connect(ctrl_socket).with_context(|| {
+        format!(
+            "failed to connect to wpa control socket {}",
+            ctrl_socket.display()
+        )
+    })?;
     let mut buf = [0u8; 4096];
     let n = tokio::time::timeout(Duration::from_secs(1), async {
         socket.send(cmd).await?;

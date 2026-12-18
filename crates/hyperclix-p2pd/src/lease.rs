@@ -2,8 +2,8 @@
 use crate::{
     dhcp::dhcpv4_acquire,
     net::{
-        find_tool, netlink_addr_replace, netlink_flush_addrs, netlink_set_link_state,
-        pick_vif_mac, pick_vif_name, read_ifindex, run_cmd, runtime_base_dir,
+        find_tool, netlink_addr_replace, netlink_flush_addrs, netlink_set_link_state, pick_vif_mac,
+        pick_vif_name, read_ifindex, run_cmd, runtime_base_dir,
     },
     wpa::{unmanage_in_network_manager, wait_wpa_completed, wpa_ctrl_command, write_wpa_conf},
 };
@@ -202,7 +202,12 @@ async fn establish_lease_inner(
         ],
     )
     .await
-    .with_context(|| format!("failed to create concurrent virtual interface {vif} on {}", req.station))?;
+    .with_context(|| {
+        format!(
+            "failed to create concurrent virtual interface {vif} on {}",
+            req.station
+        )
+    })?;
     guard.vif = Some(vif.clone());
 
     let ifindex = read_ifindex(&vif)?;
@@ -217,12 +222,14 @@ async fn establish_lease_inner(
     let base_dir = runtime_base_dir()?;
     let run_dir = base_dir.join(format!("lease-{}", req.lease_id));
     let _ = fs::remove_dir_all(&run_dir);
-    fs::create_dir_all(&run_dir).context("failed to create private wpa_supplicant runtime directory")?;
+    fs::create_dir_all(&run_dir)
+        .context("failed to create private wpa_supplicant runtime directory")?;
     fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700))?;
     guard.run_dir = Some(run_dir.clone());
 
     let ctrl_dir = run_dir.join("ctrl");
-    fs::create_dir_all(&ctrl_dir).context("failed to create wpa_supplicant control socket directory")?;
+    fs::create_dir_all(&ctrl_dir)
+        .context("failed to create wpa_supplicant control socket directory")?;
     let conf_path = run_dir.join("wpa.conf");
     write_wpa_conf(&conf_path, &ctrl_dir, req.ssid, req.password)?;
 
@@ -266,7 +273,10 @@ async fn establish_lease_inner(
         (ip, 24u8)
     } else {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        ensure!(!remaining.is_zero(), "WPA association completed after overall timeout");
+        ensure!(
+            !remaining.is_zero(),
+            "WPA association completed after overall timeout"
+        );
         let vif_clone = vif.clone();
         tokio::task::spawn_blocking(move || dhcpv4_acquire(&vif_clone, vif_mac, remaining))
             .await

@@ -130,7 +130,9 @@ impl HyperClixDaemon {
                             }
                             Err(err) => (
                                 false,
-                                format!("authorization saved, but certificate issuance failed: {err:#}"),
+                                format!(
+                                    "authorization saved, but certificate issuance failed: {err:#}"
+                                ),
                             ),
                         },
                         Err(err) => {
@@ -205,10 +207,7 @@ impl HyperClixDaemon {
             tokio::task::spawn_blocking(NativeMonitor::probe_available)
                 .await
                 .unwrap_or_else(|e| Err(anyhow::anyhow!("{e}")))
-                .map_or_else(
-                    |err| (false, format!("{err:#}")),
-                    |detail| (true, detail),
-                );
+                .map_or_else(|err| (false, format!("{err:#}")), |detail| (true, detail));
 
         let dto = EnvCheckDto {
             daemon_ok: true,

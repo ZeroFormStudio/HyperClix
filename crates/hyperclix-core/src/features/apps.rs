@@ -93,7 +93,10 @@ impl AppRuntime {
             let result = tokio::time::timeout(RESPONSE_TIMEOUT, async {
                 let mut decoder = FrameDecoder::default();
                 loop {
-                    let bytes = match incoming.recv().await.context("failed waiting for phone app list")?
+                    let bytes = match incoming
+                        .recv()
+                        .await
+                        .context("failed waiting for phone app list")?
                     {
                         ChannelEvent::Data(bytes) => bytes,
                         ChannelEvent::Closed(reason) => bail!("app list channel closed: {reason}"),
@@ -112,7 +115,12 @@ impl AppRuntime {
                 }
             })
             .await
-            .with_context(|| format!("timed out waiting for phone app list session={}", session.log_id()))
+            .with_context(|| {
+                format!(
+                    "timed out waiting for phone app list session={}",
+                    session.log_id()
+                )
+            })
             .and_then(|result| result);
             match result {
                 Ok(payload) => return Ok(payload),

@@ -449,12 +449,16 @@ impl Session {
 
         if !is_pc {
             let _ = ble_session.close().await;
-            anyhow::bail!("OTHER_PC only supports same-LAN connections; ensure phone and PC are on the same Wi-Fi");
+            anyhow::bail!(
+                "OTHER_PC only supports same-LAN connections; ensure phone and PC are on the same Wi-Fi"
+            );
         }
 
         let Some(upgrader) = upgrader else {
             let _ = ble_session.close().await;
-            anyhow::bail!("phone and PC are not on the same LAN, and no wireless adapter supporting Wi-Fi Direct was detected");
+            anyhow::bail!(
+                "phone and PC are not on the same LAN, and no wireless adapter supporting Wi-Fi Direct was detected"
+            );
         };
 
         tracing::info!(
@@ -732,7 +736,10 @@ impl Session {
     }
     /// Wait for one reverse SDK channel. Ready channels are retained until claimed.
     pub(crate) async fn accept_channel(&self, service: &str) -> Result<Channel> {
-        ensure!(INCOMING.contains(&service), "unregistered inbound service {service}");
+        ensure!(
+            INCOMING.contains(&service),
+            "unregistered inbound service {service}"
+        );
         let (reply, wait) = oneshot::channel();
         self.inner
             .commands

@@ -139,7 +139,9 @@ impl PhysicalActor {
             None
         } else if !sync_cache.is_empty() {
             let kind = LogicalBody::decode_kind(&sync_cache)?;
-            self.phase(&format!("inbound QuickConnect cache: full={full} kind={kind}"));
+            self.phase(&format!(
+                "inbound QuickConnect cache: full={full} kind={kind}"
+            ));
             Some(kind)
         } else {
             None
@@ -437,7 +439,8 @@ impl PhysicalActor {
             .take_private_data()
             .or_else(|| connection.quick_request.take())
         {
-            let body = LogicalBody::decode_inner(&request).context("parse authenticated embedded Logical")?;
+            let body = LogicalBody::decode_inner(&request)
+                .context("parse authenticated embedded Logical")?;
             self.phase(&format!(
                 "inbound auth carried Logical: full={full} kind={} bytes={}",
                 body.kind(),
@@ -609,7 +612,10 @@ impl PhysicalActor {
             // Some peers confirm a service channel with a logical Ack instead of a
             // separate ServiceResponse; start the SDK port exchange here as well so
             // channel setup completes cleanly.
-            self.phase(&format!("phone confirmed service {}, starting SDK", connection.service));
+            self.phase(&format!(
+                "phone confirmed service {}, starting SDK",
+                connection.service
+            ));
             self.start_sdk(connection)?;
         }
         Ok(true)

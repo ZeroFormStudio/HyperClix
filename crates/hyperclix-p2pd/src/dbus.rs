@@ -213,7 +213,8 @@ impl P2pService {
 pub(crate) async fn run(idle_timeout_secs: u64) -> Result<()> {
     ensure_net_capabilities()?;
 
-    let (nl_conn, nl_handle, _) = rtnetlink::new_connection().context("failed to open rtnetlink socket")?;
+    let (nl_conn, nl_handle, _) =
+        rtnetlink::new_connection().context("failed to open rtnetlink socket")?;
     tokio::spawn(nl_conn);
 
     let bus = Connection::system()

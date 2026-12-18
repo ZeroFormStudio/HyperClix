@@ -24,10 +24,10 @@ mod camera_ts;
 #[cfg(feature = "decode")]
 mod decode;
 #[cfg(feature = "decode")]
+mod pipewire;
+#[cfg(feature = "decode")]
 mod player;
 mod rtsp;
-#[cfg(feature = "decode")]
-mod pipewire;
 mod wfd;
 mod wfd_bridge;
 

@@ -72,7 +72,10 @@ impl ResourceServer {
         for path in paths {
             let file = File::open(&path).context("failed to open dropped file")?;
             let metadata = file.metadata()?;
-            ensure!(metadata.is_file(), "dropping into an app currently requires regular files");
+            ensure!(
+                metadata.is_file(),
+                "dropping into an app currently requires regular files"
+            );
             let name = path
                 .file_name()
                 .context("dropped file has no filename")?

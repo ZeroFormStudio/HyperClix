@@ -68,9 +68,9 @@ pub(super) async fn serve(
                     _ => {}
                 },
                 Err(error) => {
-                    context
-                        .session
-                        .report_phase(format!("clipboard: failed to decode phone message: {error:#}"));
+                    context.session.report_phase(format!(
+                        "clipboard: failed to decode phone message: {error:#}"
+                    ));
                 }
             }
         }
@@ -81,7 +81,8 @@ pub(super) async fn serve(
 }
 
 fn image_thumbnail(path: &Path) -> Result<String> {
-    let image = image::open(path).with_context(|| format!("failed to decode clipboard image {}", path.display()))?;
+    let image = image::open(path)
+        .with_context(|| format!("failed to decode clipboard image {}", path.display()))?;
     let thumbnail = image.thumbnail(160, 160);
     let mut bytes = std::io::Cursor::new(Vec::new());
     thumbnail
@@ -125,9 +126,9 @@ async fn serve_file_info(
 ) -> Result<()> {
     let sequence = request.sequence() as u8;
     let local = context.local.lock().unwrap().get(&sequence).cloned();
-    context
-        .session
-        .report_phase(format!("clipboard: phone requested file info sequence={sequence}"));
+    context.session.report_phase(format!(
+        "clipboard: phone requested file info sequence={sequence}"
+    ));
     let mut items = Vec::new();
     if let Some(local) = local.as_ref() {
         for item in 0..local.mimes().len() {

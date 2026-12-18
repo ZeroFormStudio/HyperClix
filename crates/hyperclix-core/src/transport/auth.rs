@@ -115,10 +115,20 @@ impl Auth {
         self.private_data.take()
     }
     pub fn encrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        aes_encrypt(self.key.as_ref().context("account authentication not completed")?, data)
+        aes_encrypt(
+            self.key
+                .as_ref()
+                .context("account authentication not completed")?,
+            data,
+        )
     }
     pub fn decrypt(&self, data: &[u8]) -> Result<Vec<u8>> {
-        aes_decrypt(self.key.as_ref().context("account authentication not completed")?, data)
+        aes_decrypt(
+            self.key
+                .as_ref()
+                .context("account authentication not completed")?,
+            data,
+        )
     }
     fn suite(&self, capability: u64, cipher: u64) -> EncryptionSuite {
         make_suite(self.nonce.clone(), capability, cipher, self.point.clone())
@@ -139,7 +149,10 @@ impl Auth {
             "phone returned an unsupported account cipher suite"
         );
         self.peer_nonce = suite.nonce.unwrap_or_default();
-        ensure!(self.peer_nonce.len() == 32, "invalid authentication nonce length");
+        ensure!(
+            self.peer_nonce.len() == 32,
+            "invalid authentication nonce length"
+        );
         self.peer_point = point.data.unwrap_or_default();
         let group = EcGroup::from_curve_name(Nid::X9_62_PRIME256V1)?;
         let mut context = BigNumContext::new()?;
@@ -272,13 +285,19 @@ impl Auth {
                     .encode(),
                 ))
             }
-            (_, _, _) => anyhow::bail!("unexpected message in account authentication state {}", self.state),
+            (_, _, _) => anyhow::bail!(
+                "unexpected message in account authentication state {}",
+                self.state
+            ),
         }
     }
     fn handle_certificate(&mut self, frame: AuthFrame) -> Result<Option<Vec<u8>>> {
         match (self.state, frame) {
             (0, AuthFrame::CertificateNotify { suite, marker }) => {
-                ensure!(marker == 4, "invalid cached certificate authentication type");
+                ensure!(
+                    marker == 4,
+                    "invalid cached certificate authentication type"
+                );
                 self.exchange(suite, CERTIFICATE_CAPABILITY, CERTIFICATE_CIPHER)?;
                 let signature = self.signature(&joined(&[&self.point, &self.peer_point]))?;
                 self.state = 1;
@@ -299,7 +318,9 @@ impl Auth {
             ) => {
                 let signature = aes_decrypt(&self.shared, &encrypted_signature)?;
                 verify(
-                    self.peer_key.as_ref().context("missing paired peer public key")?,
+                    self.peer_key
+                        .as_ref()
+                        .context("missing paired peer public key")?,
                     &signature,
                     &joined(&[&self.peer_point, &self.point]),
                 )?;
@@ -323,7 +344,10 @@ impl Auth {
                     .encode(),
                 ))
             }
-            (_, _) => anyhow::bail!("unexpected message in cached certificate authentication state {}", self.state),
+            (_, _) => anyhow::bail!(
+                "unexpected message in cached certificate authentication state {}",
+                self.state
+            ),
         }
     }
 }
@@ -338,7 +362,10 @@ fn derive(shared: &[u8], info: &[u8], salt: &str) -> Result<Vec<u8>> {
 fn verify(public: &PKey<Public>, signature: &[u8], data: &[u8]) -> Result<()> {
     let mut verifier = Verifier::new(MessageDigest::sha256(), public)?;
     verifier.update(data)?;
-    ensure!(verifier.verify(signature)?, "invalid account authentication signature");
+    ensure!(
+        verifier.verify(signature)?,
+        "invalid account authentication signature"
+    );
     Ok(())
 }
 

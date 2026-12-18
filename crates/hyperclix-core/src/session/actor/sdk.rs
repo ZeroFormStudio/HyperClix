@@ -247,13 +247,20 @@ impl MediaActor {
                     }
                     let mut out = Vec::new();
                     for index in 0..fragment.count {
-                        out.extend(self.fragments.remove(&index).context("missing SDK fragment sequence")?);
+                        out.extend(
+                            self.fragments
+                                .remove(&index)
+                                .context("missing SDK fragment sequence")?,
+                        );
                     }
                     out
                 };
                 let packet = MediaPacket::decode(&clear)?;
                 if packet.kind == 0 || packet.kind == 4 {
-                    ensure!(packet.id() == self.sdk_id, "SDK associated channel ID mismatch");
+                    ensure!(
+                        packet.id() == self.sdk_id,
+                        "SDK associated channel ID mismatch"
+                    );
                     if self.server {
                         self.kcp.send(&media::server_info(self.sdk_id))?;
                         self.flush_now().await?;

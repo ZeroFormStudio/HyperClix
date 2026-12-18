@@ -50,7 +50,10 @@ impl LinkPolicy {
         match requirement {
             LinkRequirement::Any => anyhow::anyhow!("missing {}", requirement.describe()),
             LinkRequirement::LanOrDirect => {
-                anyhow::anyhow!("missing {} ({MISHARE_P2P_CONFLICT})", requirement.describe())
+                anyhow::anyhow!(
+                    "missing {} ({MISHARE_P2P_CONFLICT})",
+                    requirement.describe()
+                )
             }
         }
     }

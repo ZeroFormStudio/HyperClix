@@ -58,7 +58,8 @@ impl WfdBridge {
         peer_writer
             .set_nonblocking(true)
             .context("failed to set media socketpair non-blocking")?;
-        let mut sink = TokioUnixStream::from_std(peer_writer).context("failed to register media socketpair")?;
+        let mut sink = TokioUnixStream::from_std(peer_writer)
+            .context("failed to register media socketpair")?;
         let rtsp = connect_tcp_bound(local_ip, peer, port, Duration::from_secs(5)).await?;
         let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair().await?;
         let control = Control::new();

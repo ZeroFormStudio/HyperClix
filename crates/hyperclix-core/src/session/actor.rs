@@ -412,9 +412,9 @@ impl PhysicalActor {
             )));
         }
         if let Some(upgrade) = self.upgrade.take() {
-            let _ = upgrade
-                .reply
-                .send(Err(anyhow::anyhow!("session closed, link upgrade terminated")));
+            let _ = upgrade.reply.send(Err(anyhow::anyhow!(
+                "session closed, link upgrade terminated"
+            )));
         }
         let closed = self.transport.close().await;
         let secondary_closed = if let Some(secondary) = self.secondary.take() {

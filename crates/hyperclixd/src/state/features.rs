@@ -205,9 +205,7 @@ impl HyperClixDaemon {
             let mut st = self.state.lock().await;
             let session_id = st.session_id;
             match st.active.as_mut() {
-                Some(active)
-                    if session_id == expected_session_id && active.clipboard.is_none() =>
-                {
+                Some(active) if session_id == expected_session_id && active.clipboard.is_none() => {
                     let bridge = ClipboardBridge::spawn(clip.clone(), native, self.clone(), cache);
                     active.clipboard = Some(clip);
                     active.clipboard_bridge = Some(bridge);

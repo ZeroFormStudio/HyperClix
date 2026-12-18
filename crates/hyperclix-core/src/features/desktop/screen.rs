@@ -110,10 +110,14 @@ impl Screen {
             bail!("app package name cannot be empty");
         }
         if options.width.is_some() != options.height.is_some() {
-            bail!("specify both width and height for a custom resolution, or leave both empty to follow phone resolution");
+            bail!(
+                "specify both width and height for a custom resolution, or leave both empty to follow phone resolution"
+            );
         }
         if options.width == Some(0) || options.height == Some(0) || options.density == Some(0) {
-            bail!("custom app dimensions and density must be greater than 0 (leave empty to use phone defaults)");
+            bail!(
+                "custom app dimensions and density must be greater than 0 (leave empty to use phone defaults)"
+            );
         }
         Self::open(session, Some(package.to_owned()), options, false).await
     }
@@ -171,19 +175,17 @@ impl Screen {
             }),
         };
         let stop = screen.inner.stop.clone();
-        tokio::spawn(run_screen_reader(
-            ScreenReaderCtx {
-                channel,
-                incoming,
-                stop,
-                attach,
-                requested_package,
-                audio_registry,
-                audio_focus,
-                config_tx,
-                events,
-            },
-        ));
+        tokio::spawn(run_screen_reader(ScreenReaderCtx {
+            channel,
+            incoming,
+            stop,
+            attach,
+            requested_package,
+            audio_registry,
+            audio_focus,
+            config_tx,
+            events,
+        }));
         if attach {
             tracing::info!(
                 "[screen=pending cast={}] attach: waiting for the phone to create the screen",
@@ -366,10 +368,9 @@ impl Screen {
                     if configuration.borrow().configuration == 3 {
                         return Ok(());
                     }
-                    configuration
-                        .changed()
-                        .await
-                        .context("configuration channel closed while waiting for phone to close screen")?;
+                    configuration.changed().await.context(
+                        "configuration channel closed while waiting for phone to close screen",
+                    )?;
                 }
             })
             .await
@@ -509,9 +510,9 @@ fn handle_non_screen_frame(
         }
         Ok(None) => {}
         Err(error) => {
-            let _ = ctx
-                .events
-                .send(ScreenEvent::Error(format!("audio/focus frame error: {error:#}")));
+            let _ = ctx.events.send(ScreenEvent::Error(format!(
+                "audio/focus frame error: {error:#}"
+            )));
             return;
         }
     }
@@ -527,9 +528,10 @@ fn handle_non_screen_frame(
             payload.len()
         );
     }
-    let _ = ctx
-        .events
-        .send(ScreenEvent::Message { message_type, payload });
+    let _ = ctx.events.send(ScreenEvent::Message {
+        message_type,
+        payload,
+    });
 }
 
 async fn handle_screen_update(ctx: &ScreenReaderCtx, assigned: &mut Option<u32>, payload: &[u8]) {
@@ -627,7 +629,11 @@ async fn handle_screen_update(ctx: &ScreenReaderCtx, assigned: &mut Option<u32>,
         "[screen={screen_id} cast={}] configuration={}{} session={} port={} size={}x{} real={}x{} support_max={} supports_volume={} has_volume={} volume={}",
         ctx.channel.id(),
         config.configuration,
-        if config.configuration == 3 { " ON_HIDE" } else { "" },
+        if config.configuration == 3 {
+            " ON_HIDE"
+        } else {
+            ""
+        },
         config.session_id,
         config.port,
         config.width,
@@ -642,9 +648,9 @@ async fn handle_screen_update(ctx: &ScreenReaderCtx, assigned: &mut Option<u32>,
     if config.configuration == 1 {
         let ack = screen_ack(config.session_id, screen_id);
         if let Err(error) = ctx.channel.send(&ack).await {
-            let _ = ctx
-                .events
-                .send(ScreenEvent::Error(format!("screen size ACK failed: {error:#}")));
+            let _ = ctx.events.send(ScreenEvent::Error(format!(
+                "screen size ACK failed: {error:#}"
+            )));
         }
     }
     ctx.config_tx.send_replace(config.clone());

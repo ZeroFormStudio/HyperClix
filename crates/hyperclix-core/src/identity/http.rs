@@ -110,7 +110,10 @@ pub(super) async fn json_response(response: reqwest::Response) -> Result<serde_j
 // OAuth callback and polling URLs contain short-lived secrets. Remove the URL
 // before converting to the user-visible error chain.
 pub(super) fn http_error(error: reqwest::Error) -> anyhow::Error {
-    anyhow::anyhow!("Xiaomi account HTTP request failed: {}", error.without_url())
+    anyhow::anyhow!(
+        "Xiaomi account HTTP request failed: {}",
+        error.without_url()
+    )
 }
 
 // A generic SSO cookie must not replace the service-specific STS token.

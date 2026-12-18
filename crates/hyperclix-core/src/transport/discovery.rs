@@ -382,7 +382,9 @@ pub async fn discover(local_ip: Ipv4Addr, duration: Duration) -> Result<Vec<Devi
     daemon
         .enable_interface(IfKind::Addr(IpAddr::V4(local_ip)))
         .with_context(|| format!("failed to enable mDNS interface local_ip={local_ip}"))?;
-    let receiver = daemon.browse(SERVICE).context("failed to start mDNS service browse")?;
+    let receiver = daemon
+        .browse(SERVICE)
+        .context("failed to start mDNS service browse")?;
 
     let deadline = tokio::time::sleep(duration);
     tokio::pin!(deadline);
@@ -967,12 +969,23 @@ mod tests {
         ];
 
         assert_eq!(
-            select_default_gateway_from(&routes, Some(Ipv4Addr::new(192, 168, 43, 100)), raw.clone(), &root),
-            Some((Ipv4Addr::new(192, 168, 43, 100), Ipv4Addr::new(192, 168, 43, 1)))
+            select_default_gateway_from(
+                &routes,
+                Some(Ipv4Addr::new(192, 168, 43, 100)),
+                raw.clone(),
+                &root
+            ),
+            Some((
+                Ipv4Addr::new(192, 168, 43, 100),
+                Ipv4Addr::new(192, 168, 43, 1)
+            ))
         );
         assert_eq!(
             select_default_gateway_from(&routes, None, raw, &root),
-            Some((Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(192, 168, 1, 1)))
+            Some((
+                Ipv4Addr::new(192, 168, 1, 10),
+                Ipv4Addr::new(192, 168, 1, 1)
+            ))
         );
 
         let _ = std::fs::remove_dir_all(&root);

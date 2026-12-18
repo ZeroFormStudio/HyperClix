@@ -66,7 +66,10 @@ impl AttSocket {
         let mut last_error = None;
         for attempt in 1..=3 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            ensure!(!remaining.is_zero(), "timed out connecting to phone BLE ATT");
+            ensure!(
+                !remaining.is_zero(),
+                "timed out connecting to phone BLE ATT"
+            );
             match connect_once(local_bdaddr, local_type, peer_bdaddr, peer_type, remaining).await {
                 Ok(fd) => {
                     tracing::info!(
@@ -103,7 +106,10 @@ impl AttSocket {
             }
         }
         let error = last_error.unwrap_or_else(|| {
-            io::Error::new(io::ErrorKind::TimedOut, "BLE L2CAP ATT connection timed out")
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "BLE L2CAP ATT connection timed out",
+            )
         });
         Err(anyhow::Error::new(error).context(format!(
             "unpaired L2CAP ATT connection to phone {} ({}) failed",
@@ -254,7 +260,9 @@ impl AttSocket {
                 }
                 Err((_, _, ATT_ERR_ATTRIBUTE_NOT_FOUND)) => break,
                 Err((_, handle, code)) => {
-                    bail!("failed to discover phone GATT primary services: handle=0x{handle:04x} att_err=0x{code:02x}");
+                    bail!(
+                        "failed to discover phone GATT primary services: handle=0x{handle:04x} att_err=0x{code:02x}"
+                    );
                 }
             }
         }
@@ -289,7 +297,9 @@ impl AttSocket {
                 }
                 Err((_, _, ATT_ERR_ATTRIBUTE_NOT_FOUND)) => break,
                 Err((_, handle, code)) => {
-                    bail!("failed to discover Lyra GATT characteristics: handle=0x{handle:04x} att_err=0x{code:02x}");
+                    bail!(
+                        "failed to discover Lyra GATT characteristics: handle=0x{handle:04x} att_err=0x{code:02x}"
+                    );
                 }
             }
         }
@@ -307,7 +317,8 @@ impl AttSocket {
                 notify = Some((val_handle, end));
             }
         }
-        let (Some((write_handle, write_props)), Some((notify_handle, notify_end))) = (write, notify)
+        let (Some((write_handle, write_props)), Some((notify_handle, notify_end))) =
+            (write, notify)
         else {
             return Ok(None);
         };

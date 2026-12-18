@@ -52,7 +52,10 @@ impl Link for BleLink {
         Some(*self.last_received.lock().unwrap())
     }
     fn queue(&self, message: &[u8]) -> Result<()> {
-        anyhow::ensure!(!self.closed.load(Ordering::Acquire), "physical link has been retired");
+        anyhow::ensure!(
+            !self.closed.load(Ordering::Acquire),
+            "physical link has been retired"
+        );
         self.pending.lock().unwrap().push_back(message.to_vec());
         Ok(())
     }
