@@ -9,11 +9,19 @@ interface AutomationStepProps {
 
 export function AutomationStep({ config, onConfigChange }: AutomationStepProps) {
   const { t } = useI18n();
-  const toggle = (key: 'auto_enable_relay' | 'auto_enable_clipboard' | 'auto_open_phone_mirror') =>
-    void onConfigChange({ ...config, [key]: !config[key] });
+  const toggle = (
+    key: 'auto_connect_on_boot' | 'auto_enable_relay' | 'auto_enable_clipboard' | 'auto_open_phone_mirror',
+  ) => void onConfigChange({ ...config, [key]: !config[key] });
 
   return (
     <div className="space-y-3 text-xs">
+      <SettingToggleRow
+        className="ln-card p-3.5"
+        title={t('settings.autoConnectOnBoot')}
+        description={t('settings.autoConnectOnBootHint')}
+        checked={config.auto_connect_on_boot}
+        onToggle={() => toggle('auto_connect_on_boot')}
+      />
       <SettingToggleRow
         className="ln-card p-3.5"
         title={t('settings.autoRelay')}

@@ -1,9 +1,8 @@
 //! Account & device-name helper utilities for `hyperclixd`.
 use hyperclix_core::{
-    Account, AccountRecord, AccountStore, DEFAULT_DEVICE_NAME, DeviceProfile, ServiceRegion,
-    proximity::UpgradeClient,
+    Account, AccountRecord, AccountStore, DeviceProfile, ServiceRegion, proximity::UpgradeClient,
 };
-use hyperclix_ipc::AccountSummary;
+use hyperclix_ipc::{AccountSummary, default_hostname};
 use std::sync::Arc;
 use zbus::fdo;
 
@@ -84,7 +83,7 @@ pub(crate) fn resolve_account_id(store: &AccountStore, selector: &str) -> fdo::R
 pub(crate) fn resolve_device_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        DEFAULT_DEVICE_NAME.to_owned()
+        default_hostname()
     } else {
         trimmed.to_owned()
     }

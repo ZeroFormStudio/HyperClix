@@ -599,9 +599,7 @@ export const useAppStore = create<AppStore>((set, get) => {
         {
           onError: async (err, cancelled) => {
             if (!cancelled) {
-              const latest = get().config ?? cur;
-              await get().saveConfig({ ...latest, last_device: null });
-              notify('error', translate('app.toast.reconnectFailedCleared', { error: String(err) }));
+              notify('error', translate('app.toast.reconnectFailed', { error: String(err) }));
             } else {
               notify('info', translate('app.toast.connectCancelled'));
             }

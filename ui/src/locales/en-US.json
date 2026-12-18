@@ -46,7 +46,7 @@
   "app.toast.connectCancelled": "Connection cancelled",
   "app.toast.openedTarget": "Opened {target}",
   "app.toast.openedFile": "Opened file {path}",
-  "app.toast.reconnectFailedCleared": "Reconnect failed; cleared saved device: {error}",
+  "app.toast.reconnectFailed": "Reconnect failed: {error}",
   "app.log.lanFallbackReconnect": "LAN direct did not respond; falling back to BLE auto-route reconnect…",
   "app.log.lanFallbackConnect": "LAN direct did not respond; falling back to BLE auto-route…",
   "app.err.lastDeviceNoAddr": "Saved device has no usable address",

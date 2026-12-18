@@ -46,7 +46,7 @@
   "app.toast.connectCancelled": "已取消连接",
   "app.toast.openedTarget": "已打开 {target}",
   "app.toast.openedFile": "已打开文件 {path}",
-  "app.toast.reconnectFailedCleared": "重连失败，已清除上次设备记录：{error}",
+  "app.toast.reconnectFailed": "重连失败：{error}",
   "app.log.lanFallbackReconnect": "局域网直连未响应，正在通过蓝牙自动选路重连…",
   "app.log.lanFallbackConnect": "局域网直连未响应，正在通过蓝牙自动选路连接…",
   "app.err.lastDeviceNoAddr": "上次设备记录缺少可用地址",

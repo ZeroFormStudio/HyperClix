@@ -131,11 +131,12 @@ impl HyperClixDaemon {
             .trim()
             .parse()
             .map_err(|e| fdo::Error::InvalidArgs(format!("invalid peer_ip: {e}")))?;
-        let requested_local = parse_optional_ipv4(local_ip, "local_ip")?;
+        let (local_ip, name, wifi_iface) =
+            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let requested_local = parse_optional_ipv4(&local_ip, "local_ip")?;
         let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
-        let name = self.resolve_effective_device_name(device_name).await;
         let (guard, mut cancelled) = self.begin_connect().await;
-        let upgrader = prepare_upgrader_cancellable(&account, wifi_iface, &mut cancelled).await?;
+        let upgrader = prepare_upgrader_cancellable(&account, &wifi_iface, &mut cancelled).await?;
         let options = connect_options(&name, upgrader.as_deref());
         let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
         let session = Session::connect_cancellable(&account, &endpoint, options, cancelled.clone())
@@ -153,13 +154,14 @@ impl HyperClixDaemon {
         wifi_iface: &str,
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
-        let local_ip = parse_optional_ipv4(local_ip, "local_ip")?.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let name = self.resolve_effective_device_name(device_name).await;
+        let (local_ip, name, wifi_iface) =
+            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let local_ip = parse_optional_ipv4(&local_ip, "local_ip")?.unwrap_or(Ipv4Addr::UNSPECIFIED);
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
             .await?;
-        let upgrader = prepare_upgrader_cancellable(&account, wifi_iface, &mut cancelled).await?;
+        let upgrader = prepare_upgrader_cancellable(&account, &wifi_iface, &mut cancelled).await?;
         let options = connect_options(&name, upgrader.as_deref());
         let session =
             Session::connect_ble_to_lan(&account, &device, local_ip, options, cancelled.clone())
@@ -181,7 +183,7 @@ impl HyperClixDaemon {
                 "OTHER_PC profile does not support Wi-Fi Direct; switch to a PC (4) account".into(),
             ));
         }
-        let name = self.resolve_effective_device_name(device_name).await;
+        let (_, name, wifi_iface) = self.resolve_connect_prefs("", device_name, wifi_iface).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
@@ -189,7 +191,7 @@ impl HyperClixDaemon {
         let upgrader = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancelled) => return Err(fdo::Error::Failed("connection cancelled".into())),
-            res = UpgradeClient::new(wifi_iface) => res.map_err(dbus_err)?,
+            res = UpgradeClient::new(&wifi_iface) => res.map_err(dbus_err)?,
         };
         let options = connect_options(&name, Some(&upgrader));
         let session =
@@ -220,13 +222,14 @@ impl HyperClixDaemon {
         wifi_iface: &str,
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
-        let preferred_local_ip = parse_optional_ipv4(local_ip, "local_ip")?;
-        let name = self.resolve_effective_device_name(device_name).await;
+        let (local_ip, name, wifi_iface) =
+            self.resolve_connect_prefs(local_ip, device_name, wifi_iface).await;
+        let preferred_local_ip = parse_optional_ipv4(&local_ip, "local_ip")?;
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
             .await?;
-        let effective_wifi_iface = resolve_effective_wifi_iface(&account, wifi_iface);
+        let effective_wifi_iface = resolve_effective_wifi_iface(&account, &wifi_iface);
         let upgrader =
             prepare_upgrader_cancellable(&account, &effective_wifi_iface, &mut cancelled).await?;
         let options = ConnectOptions {
@@ -260,11 +263,12 @@ impl HyperClixDaemon {
         if session.link_kind() != Some(LinkKind::Lan) {
             return Err(fdo::Error::Failed("not currently on a LAN link".into()));
         }
+        let (_, _, wifi_iface) = self.resolve_connect_prefs("", "", wifi_iface).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let upgrader = tokio::select! {
             biased;
             _ = wait_cancelled(&mut cancelled) => return Err(fdo::Error::Failed("connection cancelled".into())),
-            res = UpgradeClient::new(wifi_iface) => res.map_err(dbus_err)?,
+            res = UpgradeClient::new(&wifi_iface) => res.map_err(dbus_err)?,
         };
         upgrader
             .upgrade_to_cancellable(
@@ -313,13 +317,17 @@ impl HyperClixDaemon {
             .ok_or_else(|| fdo::Error::Failed("local account identity not loaded".into()))
     }
 
-    async fn resolve_effective_device_name(&self, requested: &str) -> String {
-        let trimmed = requested.trim();
-        if !trimmed.is_empty() {
-            return resolve_device_name(trimmed);
-        }
-        let configured = self.state.lock().await.settings.device_name.clone();
-        resolve_device_name(&configured)
+    async fn resolve_connect_prefs(
+        &self,
+        local_ip: &str,
+        device_name: &str,
+        wifi_iface: &str,
+    ) -> (String, String, String) {
+        let settings = self.state.lock().await.settings.clone();
+        let effective_local_ip = fallback_trimmed(local_ip, &settings.preferred_lan_ip);
+        let effective_name = resolve_device_name(&fallback_trimmed(device_name, &settings.device_name));
+        let effective_wifi = fallback_trimmed(wifi_iface, &settings.preferred_wifi_iface);
+        (effective_local_ip, effective_name, effective_wifi)
     }
 
     async fn finalize_connect(
@@ -356,6 +364,15 @@ impl HyperClixDaemon {
         }
         let summary = self.build_session_summary().await;
         serde_json::to_string(&summary).map_err(dbus_err)
+    }
+}
+
+fn fallback_trimmed(requested: &str, configured: &str) -> String {
+    let trimmed = requested.trim();
+    if trimmed.is_empty() {
+        configured.trim().to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 
