@@ -30,6 +30,7 @@ impl HyperClixDaemon {
     }
 
     pub(super) async fn handle_load_account(&self, selector: &str) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         let store = AccountStore::default_store();
         let id = resolve_account_id(&store, selector)?;
         let (_record, account) = store.load(&id).await.map_err(dbus_err)?;
@@ -39,6 +40,7 @@ impl HyperClixDaemon {
     }
 
     pub(super) async fn handle_register_account(&self, selector: &str) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         let store = AccountStore::default_store();
         let id = resolve_account_id(&store, selector)?;
         let (_record, account) = store.register_existing(&id).await.map_err(dbus_err)?;
@@ -48,6 +50,7 @@ impl HyperClixDaemon {
     }
 
     pub(super) async fn handle_remove_account(&self, id: &str) -> fdo::Result<()> {
+        self.stop_boot_reconnect().await;
         {
             let st = self.state.lock().await;
             if st.active.is_some() {

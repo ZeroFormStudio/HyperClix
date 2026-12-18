@@ -102,6 +102,7 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         self.handle_connect_lan(local_ip, peer_ip, port, device_name, wifi_iface)
             .await
     }
@@ -113,6 +114,7 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         self.handle_connect_ble_to_lan(ble_address, local_ip, device_name, wifi_iface)
             .await
     }
@@ -123,6 +125,7 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         self.handle_connect_ble_to_p2p(ble_address, device_name, wifi_iface)
             .await
     }
@@ -134,6 +137,7 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
+        self.stop_boot_reconnect().await;
         self.handle_connect_ble_smart(ble_address, local_ip, device_name, wifi_iface)
             .await
     }

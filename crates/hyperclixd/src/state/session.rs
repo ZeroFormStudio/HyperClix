@@ -176,7 +176,7 @@ impl HyperClixDaemon {
         if let TransferEvent::Complete(summary) = final_state {
             let (enabled, locale) = {
                 let st = self.state.lock().await;
-                (st.notify_on_receive, st.language.clone())
+                (st.settings.notify_on_receive, st.language.clone())
             };
             if enabled {
                 crate::notify::spawn_files_received(

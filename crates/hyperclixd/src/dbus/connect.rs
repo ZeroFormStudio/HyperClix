@@ -84,35 +84,41 @@ impl HyperClixDaemon {
         serde_json::to_string(&dtos).map_err(dbus_err)
     }
 
+    pub(crate) async fn discover_lan_endpoints(
+        local_ip: &str,
+        dur: Duration,
+    ) -> fdo::Result<Vec<DeviceEndpoint>> {
+        let trimmed = local_ip.trim();
+        if trimmed.is_empty() {
+            return discovery::discover_all(dur).await.map_err(dbus_err);
+        }
+        let ip: Ipv4Addr = trimmed
+            .parse()
+            .map_err(|e| fdo::Error::InvalidArgs(format!("invalid local_ip: {e}")))?;
+        let usable = discovery::interfaces()
+            .map(|list| list.iter().any(|iface| iface.address == ip))
+            .unwrap_or(true);
+        if usable {
+            discovery::discover(ip, dur).await.map_err(dbus_err)
+        } else {
+            tracing::warn!(
+                "[hyperclixd] discover_lan ignoring stale/unusable local_ip={ip}; scanning all usable LAN interfaces"
+            );
+            discovery::discover_all(dur).await.map_err(dbus_err)
+        }
+    }
+
     pub(super) async fn handle_discover_lan(
         &self,
         local_ip: &str,
         timeout_secs: u64,
     ) -> fdo::Result<String> {
         let dur = Duration::from_secs(timeout_secs.clamp(1, 15));
-        let trimmed = local_ip.trim();
-        let devices = if trimmed.is_empty() {
-            discovery::discover_all(dur).await.map_err(dbus_err)?
-        } else {
-            let ip: Ipv4Addr = trimmed
-                .parse()
-                .map_err(|e| fdo::Error::InvalidArgs(format!("invalid local_ip: {e}")))?;
-            let usable = discovery::interfaces()
-                .map(|list| list.iter().any(|iface| iface.address == ip))
-                .unwrap_or(true);
-            if usable {
-                discovery::discover(ip, dur).await.map_err(dbus_err)?
-            } else {
-                tracing::warn!(
-                    "[hyperclixd] discover_lan ignoring stale/unusable local_ip={ip}; scanning all usable LAN interfaces"
-                );
-                discovery::discover_all(dur).await.map_err(dbus_err)?
-            }
-        };
+        let devices = Self::discover_lan_endpoints(local_ip, dur).await?;
         serde_json::to_string(&devices).map_err(dbus_err)
     }
 
-    pub(super) async fn handle_connect_lan(
+    pub(crate) async fn handle_connect_lan(
         &self,
         local_ip: &str,
         peer_ip: &str,
@@ -127,7 +133,7 @@ impl HyperClixDaemon {
             .map_err(|e| fdo::Error::InvalidArgs(format!("invalid peer_ip: {e}")))?;
         let requested_local = parse_optional_ipv4(local_ip, "local_ip")?;
         let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
-        let name = resolve_device_name(device_name);
+        let name = self.resolve_effective_device_name(device_name).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let upgrader = prepare_upgrader_cancellable(&account, wifi_iface, &mut cancelled).await?;
         let options = connect_options(&name, upgrader.as_deref());
@@ -148,7 +154,7 @@ impl HyperClixDaemon {
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
         let local_ip = parse_optional_ipv4(local_ip, "local_ip")?.unwrap_or(Ipv4Addr::UNSPECIFIED);
-        let name = resolve_device_name(device_name);
+        let name = self.resolve_effective_device_name(device_name).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
@@ -175,7 +181,7 @@ impl HyperClixDaemon {
                 "OTHER_PC profile does not support Wi-Fi Direct; switch to a PC (4) account".into(),
             ));
         }
-        let name = resolve_device_name(device_name);
+        let name = self.resolve_effective_device_name(device_name).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
@@ -206,7 +212,7 @@ impl HyperClixDaemon {
             .await
     }
 
-    pub(super) async fn handle_connect_ble_smart(
+    pub(crate) async fn handle_connect_ble_smart(
         &self,
         ble_address: &str,
         local_ip: &str,
@@ -215,7 +221,7 @@ impl HyperClixDaemon {
     ) -> fdo::Result<String> {
         let account = self.require_account().await?;
         let preferred_local_ip = parse_optional_ipv4(local_ip, "local_ip")?;
-        let name = resolve_device_name(device_name);
+        let name = self.resolve_effective_device_name(device_name).await;
         let (guard, mut cancelled) = self.begin_connect().await;
         let device = self
             .resolve_ble_device(&account, ble_address, &mut cancelled)
@@ -307,6 +313,15 @@ impl HyperClixDaemon {
             .ok_or_else(|| fdo::Error::Failed("local account identity not loaded".into()))
     }
 
+    async fn resolve_effective_device_name(&self, requested: &str) -> String {
+        let trimmed = requested.trim();
+        if !trimmed.is_empty() {
+            return resolve_device_name(trimmed);
+        }
+        let configured = self.state.lock().await.settings.device_name.clone();
+        resolve_device_name(&configured)
+    }
+
     async fn finalize_connect(
         &self,
         session: Session,
@@ -322,11 +337,24 @@ impl HyperClixDaemon {
         if let Some(u) = inbound_upgrader {
             u.spawn_inbound_handler(session.clone(), Duration::from_secs(30));
         }
-        let summary = self
-            .attach_session(session, name, Some(cancelled), Some(guard.seq()))
+        self.attach_session(session, name, Some(cancelled), Some(guard.seq()))
             .await
             .map_err(dbus_err)?;
         guard.finish().await;
+        let (auto_relay, auto_clipboard) = {
+            let st = self.state.lock().await;
+            (
+                st.settings.auto_enable_relay,
+                st.settings.auto_enable_clipboard,
+            )
+        };
+        if auto_relay && let Err(err) = self.apply_relay_enabled(true).await {
+            tracing::warn!("[hyperclixd] auto-enable relay after connect failed: {err:#}");
+        }
+        if auto_clipboard && let Err(err) = self.apply_clipboard_enabled(true).await {
+            tracing::warn!("[hyperclixd] auto-enable clipboard after connect failed: {err:#}");
+        }
+        let summary = self.build_session_summary().await;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
 }

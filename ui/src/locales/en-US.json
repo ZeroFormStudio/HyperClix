@@ -184,6 +184,8 @@
   "settings.lanNic": "LAN Interface",
   "settings.noLanNic": "No LAN interface available",
   "settings.wifiNic": "Wi-Fi Direct Adapter",
+  "settings.autoConnectOnBoot": "Auto-reconnect to last device on startup",
+  "settings.autoConnectOnBootHint": "Automatically reconnect in the background when hyperclixd starts (works on boot without opening the UI)",
   "settings.autoRelay": "Auto-enable App Relay on connect",
   "settings.autoClipboard": "Auto-enable Clipboard Sync on connect",
   "settings.autoMirror": "Auto-open mirror window on phone request",

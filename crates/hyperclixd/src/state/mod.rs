@@ -157,8 +157,9 @@ pub(crate) struct DaemonState {
     pub connect_cancel: Option<watch::Sender<bool>>,
     pub connect_seq: u64,
     pub receive: watch::Sender<ReceiveSettings>,
-    pub notify_on_receive: bool,
+    pub settings: DaemonSettings,
     pub language: String,
+    pub boot_reconnect_stop: watch::Sender<bool>,
     pub shutdown_tx: watch::Sender<bool>,
     pub tray: Option<ksni::Handle<HyperClixTray>>,
     pub clipboard_history: VecDeque<ClipboardHistoryEntry>,
@@ -177,7 +178,8 @@ pub(crate) struct ReceiveSettings {
 pub(crate) fn load_daemon_settings_from(path: &std::path::Path) -> DaemonSettings {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|raw| serde_json::from_str::<DaemonSettings>(&raw).ok())
+        .map(|s| s.normalized())
         .unwrap_or_default()
 }
 
@@ -203,7 +205,9 @@ impl DaemonState {
             dir: received_dir,
             flat: cfg.received_flat,
         });
+        let (boot_reconnect_stop, _) = watch::channel(false);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let language = i18n::resolve_locale(&cfg.language);
         (
             Self {
                 account,
@@ -213,8 +217,9 @@ impl DaemonState {
                 connect_cancel: None,
                 connect_seq: 0,
                 receive,
-                notify_on_receive: cfg.notify_on_receive,
-                language: i18n::resolve_locale(&cfg.language),
+                settings: cfg,
+                language,
+                boot_reconnect_stop,
                 shutdown_tx,
                 tray: None,
                 clipboard_history: VecDeque::new(),
@@ -333,9 +338,20 @@ impl HyperClixDaemon {
         )
     }
 
+    /// Stop any background boot auto-reconnect loop without cancelling an
+    /// already-active session.
+    pub(crate) async fn stop_boot_reconnect(&self) {
+        self.state
+            .lock()
+            .await
+            .boot_reconnect_stop
+            .send_replace(true);
+    }
+
     /// Cancel any currently active connection or link-upgrade attempt.
     pub(crate) async fn cancel_connect_attempt(&self) {
         let mut st = self.state.lock().await;
+        st.boot_reconnect_stop.send_replace(true);
         if let Some(tx) = st.connect_cancel.take() {
             tx.send_replace(true);
         }
@@ -389,7 +405,9 @@ impl HyperClixDaemon {
     }
 
     pub(crate) async fn request_shutdown(&self) {
-        self.state.lock().await.shutdown_tx.send_replace(true);
+        let st = self.state.lock().await;
+        st.boot_reconnect_stop.send_replace(true);
+        st.shutdown_tx.send_replace(true);
     }
 
     pub(crate) async fn emit_ui_action(&self, action: &str) {
@@ -434,6 +452,7 @@ impl HyperClixDaemon {
         &self,
         settings: DaemonSettings,
     ) -> zbus::fdo::Result<()> {
+        let settings = settings.normalized();
         let dir = resolve_received_dir(&settings.received_dir)
             .map_err(|err| zbus::fdo::Error::InvalidArgs(format!("{err:#}")))?;
         tokio::fs::create_dir_all(&dir)
@@ -449,6 +468,7 @@ impl HyperClixDaemon {
         }
 
         let resolved_lang = i18n::resolve_locale(&settings.language);
+        let raw_lang = settings.language.clone();
         let tray = {
             let mut st = self.state.lock().await;
             let next = ReceiveSettings {
@@ -458,14 +478,16 @@ impl HyperClixDaemon {
             if *st.receive.borrow() != next {
                 st.receive.send_replace(next);
             }
-            st.notify_on_receive = settings.notify_on_receive;
+            if !settings.auto_connect_on_boot {
+                st.boot_reconnect_stop.send_replace(true);
+            }
+            st.settings = settings;
             let lang_changed = st.language != resolved_lang;
             st.language = resolved_lang;
             lang_changed.then(|| st.tray.clone()).flatten()
         };
         if let Some(tray) = tray {
-            let lang = settings.language;
-            tray.update(move |t| t.set_language(&lang)).await;
+            tray.update(move |t| t.set_language(&raw_lang)).await;
         }
         Ok(())
     }

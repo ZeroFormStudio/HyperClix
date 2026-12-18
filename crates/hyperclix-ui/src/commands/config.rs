@@ -190,8 +190,7 @@ pub(crate) async fn save_config(
     state: State<'_, UiState>,
     mut cfg: AppConfig,
 ) -> Result<AppConfig, String> {
-    cfg.daemon.received_dir = cfg.daemon.received_dir.trim().to_owned();
-    cfg.daemon.language = cfg.daemon.language.trim().to_owned();
+    cfg.daemon = cfg.daemon.normalized();
     let prev_settings = state.config.lock().await.daemon_settings();
     let next_settings = cfg.daemon_settings();
 

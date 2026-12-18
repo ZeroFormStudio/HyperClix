@@ -89,12 +89,42 @@ pub const P2P_POLKIT_ACTION: &str = "xyz.zeroform.hyperclix.p2p.join";
 /// `hyperclixd` and `hyperclix-ui` as a single source of truth.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct LastDeviceConfig {
+    pub name: String,
+    pub ble_address: Option<String>,
+    pub lan_ip: Option<String>,
+    pub lan_port: Option<u16>,
+    pub account_id: String,
+}
+
+pub fn default_hostname() -> String {
+    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    "Linux PC".into()
+}
+
+/// Daemon-facing settings shared between `hyperclix-ui` and `hyperclixd`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(default)]
 pub struct DaemonSettings {
     pub received_dir: String,
     pub received_flat: bool,
     pub notify_on_receive: bool,
     pub language: String,
+    pub device_name: String,
+    pub preferred_wifi_iface: String,
+    pub preferred_lan_ip: String,
+    pub auto_enable_clipboard: bool,
+    pub auto_enable_relay: bool,
+    /// Automatically reconnect to `last_device` when `hyperclixd` starts.
+    pub auto_connect_on_boot: bool,
+    /// Last successfully connected phone for quick / boot reconnect.
+    pub last_device: Option<LastDeviceConfig>,
 }
 
 impl Default for DaemonSettings {
@@ -104,6 +134,26 @@ impl Default for DaemonSettings {
             received_flat: true,
             notify_on_receive: true,
             language: "auto".into(),
+            device_name: default_hostname(),
+            preferred_wifi_iface: String::new(),
+            preferred_lan_ip: String::new(),
+            auto_enable_clipboard: true,
+            auto_enable_relay: true,
+            auto_connect_on_boot: false,
+            last_device: None,
+        }
+    }
+}
+
+impl DaemonSettings {
+    pub fn normalized(&self) -> Self {
+        Self {
+            received_dir: self.received_dir.trim().to_owned(),
+            language: self.language.trim().to_owned(),
+            device_name: self.device_name.trim().to_owned(),
+            preferred_wifi_iface: self.preferred_wifi_iface.trim().to_owned(),
+            preferred_lan_ip: self.preferred_lan_ip.trim().to_owned(),
+            ..self.clone()
         }
     }
 }

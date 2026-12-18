@@ -12,16 +12,6 @@ use std::{
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
-pub(crate) struct LastDeviceConfig {
-    pub name: String,
-    pub ble_address: Option<String>,
-    pub lan_ip: Option<String>,
-    pub lan_port: Option<u16>,
-    pub account_id: String,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 #[serde(default)]
 pub(crate) struct AppConfig {
     pub eula_accepted: bool,
@@ -33,11 +23,6 @@ pub(crate) struct AppConfig {
     pub background_blur: bool,
     #[serde(flatten)]
     pub daemon: DaemonSettings,
-    pub device_name: String,
-    pub preferred_wifi_iface: String,
-    pub preferred_lan_ip: String,
-    pub auto_enable_clipboard: bool,
-    pub auto_enable_relay: bool,
     pub auto_open_phone_mirror: bool,
     pub audio_enabled: bool,
     pub audio_device: String,
@@ -49,8 +34,6 @@ pub(crate) struct AppConfig {
     pub viewer_right_click_back: bool,
     /// Preferred non-zero viewer playback gain (`1000..=10000`) restored on unmute (new windows always start muted at 0).
     pub viewer_volume_bp: u32,
-    /// Last successfully connected phone for one-click reconnect (cleared automatically if reconnect fails).
-    pub last_device: Option<LastDeviceConfig>,
     /// Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
     #[cfg_attr(feature = "ts-export", ts(type = "Record<string, [number, number]>"))]
     pub app_window_sizes: BTreeMap<String, (u32, u32)>,
@@ -64,11 +47,6 @@ impl Default for AppConfig {
             theme: "system".into(),
             background_blur: false,
             daemon: DaemonSettings::default(),
-            device_name: default_hostname(),
-            preferred_wifi_iface: String::new(),
-            preferred_lan_ip: String::new(),
-            auto_enable_clipboard: true,
-            auto_enable_relay: true,
             auto_open_phone_mirror: true,
             audio_enabled: true,
             audio_device: "auto".into(),
@@ -77,7 +55,6 @@ impl Default for AppConfig {
             virtual_camera_name: hyperclix_media::DEFAULT_VIRTUAL_CAMERA_NAME.into(),
             viewer_right_click_back: false,
             viewer_volume_bp: 5000,
-            last_device: None,
             app_window_sizes: BTreeMap::new(),
         }
     }
@@ -85,22 +62,8 @@ impl Default for AppConfig {
 
 impl AppConfig {
     pub(crate) fn daemon_settings(&self) -> DaemonSettings {
-        DaemonSettings {
-            received_dir: self.daemon.received_dir.trim().to_owned(),
-            language: self.daemon.language.trim().to_owned(),
-            ..self.daemon
-        }
+        self.daemon.normalized()
     }
-}
-
-fn default_hostname() -> String {
-    if let Ok(name) = fs::read_to_string("/etc/hostname") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    "Linux PC".into()
 }
 
 pub(crate) fn load_config() -> AppConfig {
@@ -142,6 +105,7 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hyperclix_ipc::LastDeviceConfig;
 
     #[test]
     fn config_round_trip_persists_fields() {
@@ -151,17 +115,21 @@ mod tests {
             eula_accepted: true,
             onboarding_completed: true,
             theme: "dark".into(),
-            device_name: "Linux Workstation".into(),
+            daemon: DaemonSettings {
+                device_name: "Linux Workstation".into(),
+                auto_connect_on_boot: true,
+                last_device: Some(LastDeviceConfig {
+                    name: "Xiaomi 14".into(),
+                    ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+                    lan_ip: Some("192.168.1.20".into()),
+                    lan_port: Some(34886),
+                    account_id: "pc-123".into(),
+                }),
+                ..Default::default()
+            },
             hw_decode_enabled: false,
             viewer_right_click_back: true,
             viewer_volume_bp: 7000,
-            last_device: Some(LastDeviceConfig {
-                name: "Xiaomi 14".into(),
-                ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
-                lan_ip: Some("192.168.1.20".into()),
-                lan_port: Some(34886),
-                account_id: "pc-123".into(),
-            }),
             ..Default::default()
         };
         cfg.app_window_sizes
@@ -179,7 +147,11 @@ mod tests {
             "language": "  zh-CN  ",
             "received_dir": "  ~/Downloads/Phone  ",
             "received_flat": false,
-            "notify_on_receive": false
+            "notify_on_receive": false,
+            "device_name": "  My Desktop  ",
+            "auto_enable_clipboard": false,
+            "auto_enable_relay": true,
+            "auto_connect_on_boot": true
         }"#;
         let cfg: AppConfig = serde_json::from_str(legacy).unwrap();
         assert_eq!(cfg.theme, "dark");
@@ -187,6 +159,9 @@ mod tests {
         assert_eq!(cfg.daemon.received_dir, "  ~/Downloads/Phone  ");
         assert!(!cfg.daemon.received_flat);
         assert!(!cfg.daemon.notify_on_receive);
+        assert!(!cfg.daemon.auto_enable_clipboard);
+        assert!(cfg.daemon.auto_enable_relay);
+        assert!(cfg.daemon.auto_connect_on_boot);
         assert_eq!(
             cfg.daemon_settings(),
             DaemonSettings {
@@ -194,6 +169,13 @@ mod tests {
                 received_flat: false,
                 notify_on_receive: false,
                 language: "zh-CN".into(),
+                device_name: "My Desktop".into(),
+                preferred_wifi_iface: String::new(),
+                preferred_lan_ip: String::new(),
+                auto_enable_clipboard: false,
+                auto_enable_relay: true,
+                auto_connect_on_boot: true,
+                last_device: None,
             }
         );
 
@@ -205,5 +187,6 @@ mod tests {
         assert_eq!(serialized["language"], "  zh-CN  ");
         assert_eq!(serialized["received_flat"], false);
         assert_eq!(serialized["notify_on_receive"], false);
+        assert_eq!(serialized["auto_connect_on_boot"], true);
     }
 }

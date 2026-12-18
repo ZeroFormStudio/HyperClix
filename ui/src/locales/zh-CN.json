@@ -184,6 +184,8 @@
   "settings.lanNic": "局域网网卡",
   "settings.noLanNic": "无可用局域网接口",
   "settings.wifiNic": "Wi-Fi Direct 无线网卡",
+  "settings.autoConnectOnBoot": "启动时自动重连上次设备",
+  "settings.autoConnectOnBootHint": "后台服务（hyperclixd）启动后自动尝试重连上次连接过的手机，开机无需打开界面",
   "settings.autoRelay": "连接后自动开启应用接力",
   "settings.autoClipboard": "连接后自动开启双向剪贴板",
   "settings.autoMirror": "手机发起投屏时自动弹出窗口",

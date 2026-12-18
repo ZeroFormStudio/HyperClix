@@ -14,6 +14,7 @@ export function MediaSettingsSection({
   const { t } = useI18n();
   const toggle = (
     key:
+      | 'auto_connect_on_boot'
       | 'auto_enable_relay'
       | 'auto_enable_clipboard'
       | 'auto_open_phone_mirror'
@@ -26,6 +27,12 @@ export function MediaSettingsSection({
     <>
       {/* Automation */}
       <div className="ln-card divide-y divide-[var(--hc-border)]">
+        <SettingToggleRow
+          title={t('settings.autoConnectOnBoot')}
+          description={t('settings.autoConnectOnBootHint')}
+          checked={config.auto_connect_on_boot}
+          onToggle={() => toggle('auto_connect_on_boot')}
+        />
         <SettingToggleRow
           title={t('settings.autoRelay')}
           checked={config.auto_enable_relay}

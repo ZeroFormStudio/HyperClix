@@ -9,7 +9,7 @@ theme: 'system' | 'dark' | 'light',
 /**
  * Blur the translucent shell behind the sidebar and window chrome (Wayland).
  */
-background_blur: boolean, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, virtual_camera_enabled: boolean, virtual_camera_name: string, 
+background_blur: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, virtual_camera_enabled: boolean, virtual_camera_name: string, 
 /**
  * When `false` (default), right-click sends native mouse right button.
  * When `true`, right-click sends Android Back navigation.
@@ -20,10 +20,14 @@ viewer_right_click_back: boolean,
  */
 viewer_volume_bp: number, 
 /**
- * Last successfully connected phone for one-click reconnect (cleared automatically if reconnect fails).
- */
-last_device: LastDeviceConfig | null, 
-/**
  * Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
  */
-app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, };
+app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, 
+/**
+ * Automatically reconnect to `last_device` when `hyperclixd` starts.
+ */
+auto_connect_on_boot: boolean, 
+/**
+ * Last successfully connected phone for quick / boot reconnect.
+ */
+last_device: LastDeviceConfig | null, };

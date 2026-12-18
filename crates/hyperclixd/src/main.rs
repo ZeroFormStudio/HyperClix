@@ -6,6 +6,7 @@
 //! `socketpair` `OwnedFd` passed via Session D-Bus (`xyz.zeroform.HyperClix.Daemon`).
 
 mod account;
+mod boot_reconnect;
 mod clipboard_bridge;
 mod dbus;
 mod i18n;
@@ -138,6 +139,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         "[hyperclixd] online on Session D-Bus name={DAEMON_BUS_NAME} path={DAEMON_OBJECT_PATH}"
     );
+    boot_reconnect::spawn(daemon.clone());
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
