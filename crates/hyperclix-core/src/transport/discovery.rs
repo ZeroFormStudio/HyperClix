@@ -212,6 +212,121 @@ pub fn find_local_ip_in_subnet(
     ))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DefaultRoute {
+    iface: String,
+    gateway: Ipv4Addr,
+    metric: u32,
+}
+
+/// Parse Linux `/proc/net/route` default IPv4 gateway routes (`Destination == 0`,
+/// `Mask == 0`, flags containing `RTF_UP | RTF_GATEWAY`), sorted by ascending metric.
+fn parse_default_routes(table: &str) -> Vec<DefaultRoute> {
+    const RTF_UP_GATEWAY: u32 = 0x3;
+    let mut routes = Vec::new();
+    for line in table.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let (
+            Some(iface),
+            Some(dest),
+            Some(gw),
+            Some(flags),
+            Some(_),
+            Some(_),
+            Some(metric),
+            Some(mask),
+        ) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        )
+        else {
+            continue;
+        };
+        if dest != "00000000" || mask != "00000000" {
+            continue;
+        }
+        let Ok(flags) = u32::from_str_radix(flags, 16) else {
+            continue;
+        };
+        if (flags & RTF_UP_GATEWAY) != RTF_UP_GATEWAY {
+            continue;
+        }
+        let Ok(raw_gw) = u32::from_str_radix(gw, 16) else {
+            continue;
+        };
+        if raw_gw == 0 {
+            continue;
+        }
+        let gateway = Ipv4Addr::from(raw_gw.to_ne_bytes());
+        if !is_usable_lan_ipv4(gateway) {
+            continue;
+        }
+        let Ok(metric) = metric.parse::<u32>() else {
+            continue;
+        };
+        routes.push(DefaultRoute {
+            iface: iface.to_owned(),
+            gateway,
+            metric,
+        });
+    }
+    routes.sort_by_key(|route| route.metric);
+    routes
+}
+
+fn select_default_gateway_from(
+    routes: &[DefaultRoute],
+    preferred_local_ip: Option<Ipv4Addr>,
+    raw_ifaces: Vec<(String, Ipv4Addr, Ipv4Addr)>,
+    net_root: &Path,
+) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let usable = filter_lan_candidates(raw_ifaces, net_root);
+    let mut best_fallback: Option<(Ipv4Addr, Ipv4Addr)> = None;
+    for route in routes {
+        let iface_pairs: Vec<(Ipv4Addr, Ipv4Addr)> = usable
+            .iter()
+            .filter(|(name, _, _)| name == &route.iface)
+            .map(|&(_, ip, mask)| (ip, mask))
+            .collect();
+        let Some(local_ip) =
+            select_local_ip_for_peer(route.gateway, preferred_local_ip, &iface_pairs)
+        else {
+            continue;
+        };
+        if preferred_local_ip == Some(local_ip) {
+            return Some((local_ip, route.gateway));
+        }
+        if best_fallback.is_none() {
+            best_fallback = Some((local_ip, route.gateway));
+        }
+    }
+    best_fallback
+}
+
+/// Resolve `(local_ip, gateway_ip)` for an active usable LAN default gateway.
+/// Prefers the default route matching `preferred_local_ip` (the NIC selected in UI),
+/// otherwise selects the lowest-metric usable non-VPN default gateway.
+pub fn find_default_gateway_for_lan(
+    preferred_local_ip: Option<Ipv4Addr>,
+) -> Result<Option<(Ipv4Addr, Ipv4Addr)>> {
+    let Ok(table) = std::fs::read_to_string("/proc/net/route") else {
+        return Ok(None);
+    };
+    let routes = parse_default_routes(&table);
+    Ok(select_default_gateway_from(
+        &routes,
+        preferred_local_ip,
+        raw_ipv4_interfaces()?,
+        Path::new("/sys/class/net"),
+    ))
+}
+
 /// Enumerate physical Wi-Fi interfaces via Linux sysfs (`/sys/class/net/*/phy80211`),
 /// excluding virtual P2P / HyperClix interfaces (`hcp2p*`, `p2p-*`, `xcp*`, `xclab*`).
 pub fn wireless_interfaces() -> Vec<String> {
@@ -763,6 +878,101 @@ mod tests {
                 ("wlp1s0".into(), Ipv4Addr::new(10, 10, 0, 130)),
                 ("aeth0".into(), Ipv4Addr::new(192, 168, 50, 2)),
             ]
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_default_routes_filters_flags_mask_and_sorts_by_metric() {
+        let gw_hex = |ip: Ipv4Addr| format!("{:08X}", u32::from_ne_bytes(ip.octets()));
+        let table = format!(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             wlan0\t00000000\t{gw_wifi}\t0003\t0\t0\t600\t00000000\t0\t0\t0\n\
+             eth0\t00000000\t{gw_eth}\t0003\t0\t0\t100\t00000000\t0\t0\t0\n\
+             tun0\t00000000\t{gw_fake}\t0003\t0\t0\t50\t00000000\t0\t0\t0\n\
+             wlan0\t00000000\t{gw_wifi}\t0001\t0\t0\t10\t00000000\t0\t0\t0\n\
+             wlan0\t00000000\t{gw_wifi}\t0003\t0\t0\t10\t00FFFFFF\t0\t0\t0\n\
+             wlan0\t002BA8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n",
+            gw_wifi = gw_hex(Ipv4Addr::new(192, 168, 43, 1)),
+            gw_eth = gw_hex(Ipv4Addr::new(192, 168, 1, 1)),
+            gw_fake = gw_hex(Ipv4Addr::new(198, 18, 0, 1)),
+        );
+        let routes = parse_default_routes(&table);
+        assert_eq!(
+            routes,
+            vec![
+                DefaultRoute {
+                    iface: "eth0".into(),
+                    gateway: Ipv4Addr::new(192, 168, 1, 1),
+                    metric: 100,
+                },
+                DefaultRoute {
+                    iface: "wlan0".into(),
+                    gateway: Ipv4Addr::new(192, 168, 43, 1),
+                    metric: 600,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn select_default_gateway_prefers_selected_nic_and_skips_vpn() {
+        let root = std::env::temp_dir().join(format!(
+            "hyperclix-sysfs-gw-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mk_iface = |name: &str, kind: &str, state: &str, is_tun: bool, is_physical: bool| {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("type"), format!("{kind}\n")).unwrap();
+            std::fs::write(dir.join("operstate"), format!("{state}\n")).unwrap();
+            if is_tun {
+                std::fs::write(dir.join("tun_flags"), "0x1001\n").unwrap();
+            }
+            if is_physical {
+                std::fs::create_dir_all(dir.join("device")).unwrap();
+            }
+        };
+
+        mk_iface("tun0", "65534", "unknown", true, false);
+        mk_iface("enp3s0", "1", "up", false, true);
+        mk_iface("wlan0", "1", "up", false, true);
+
+        let routes = vec![
+            DefaultRoute {
+                iface: "tun0".into(),
+                gateway: Ipv4Addr::new(10, 8, 0, 1),
+                metric: 50,
+            },
+            DefaultRoute {
+                iface: "enp3s0".into(),
+                gateway: Ipv4Addr::new(192, 168, 1, 1),
+                metric: 100,
+            },
+            DefaultRoute {
+                iface: "wlan0".into(),
+                gateway: Ipv4Addr::new(192, 168, 43, 1),
+                metric: 600,
+            },
+        ];
+        let mask24 = Ipv4Addr::new(255, 255, 255, 0);
+        let raw = vec![
+            ("tun0".into(), Ipv4Addr::new(10, 8, 0, 2), mask24),
+            ("enp3s0".into(), Ipv4Addr::new(192, 168, 1, 10), mask24),
+            ("wlan0".into(), Ipv4Addr::new(192, 168, 43, 100), mask24),
+        ];
+
+        assert_eq!(
+            select_default_gateway_from(&routes, Some(Ipv4Addr::new(192, 168, 43, 100)), raw.clone(), &root),
+            Some((Ipv4Addr::new(192, 168, 43, 100), Ipv4Addr::new(192, 168, 43, 1)))
+        );
+        assert_eq!(
+            select_default_gateway_from(&routes, None, raw, &root),
+            Some((Ipv4Addr::new(192, 168, 1, 10), Ipv4Addr::new(192, 168, 1, 1)))
         );
 
         let _ = std::fs::remove_dir_all(&root);

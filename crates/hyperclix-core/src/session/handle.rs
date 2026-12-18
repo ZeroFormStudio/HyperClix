@@ -435,6 +435,10 @@ impl Session {
             let lan = Self::probe_hotspot(account, &endpoint, lan_options, &mut cancelled).await;
             if let Some(lan) = lan {
                 let _ = ble_session.close().await;
+                if *cancelled.borrow() {
+                    let _ = lan.close().await;
+                    anyhow::bail!("connection cancelled");
+                }
                 return Ok(lan);
             }
             if *cancelled.borrow() {
@@ -479,8 +483,8 @@ impl Session {
             return None;
         }
         let port = (*self.inner.peer_lan_port.lock().unwrap())?;
-        let ip = default_gateway_ipv4()?;
-        let local_ip = crate::discovery::find_local_ip_in_subnet(ip, preferred_local_ip).ok()??;
+        let (local_ip, ip) =
+            crate::discovery::find_default_gateway_for_lan(preferred_local_ip).ok()??;
         Some(DeviceEndpoint {
             local_ip,
             ip,
@@ -509,7 +513,7 @@ impl Session {
         tokio::pin!(probe);
         tokio::select! {
             biased;
-            reason = tokio::time::timeout(Duration::from_secs(3), wait_cancelled(cancelled)) => {
+            reason = tokio::time::timeout(Duration::from_secs(2), wait_cancelled(cancelled)) => {
                 stop.send_replace(true);
                 let _ = probe.await;
                 if reason.is_err() {
@@ -865,17 +869,4 @@ impl Session {
         };
         result.and(released)
     }
-}
-
-#[cfg(target_os = "linux")]
-fn default_gateway_ipv4() -> Option<Ipv4Addr> {
-    let routes = std::fs::read_to_string("/proc/net/route").ok()?;
-    routes.lines().skip(1).find_map(|line| {
-        let mut fields = line.split_whitespace();
-        if fields.nth(1)? != "00000000" {
-            return None;
-        }
-        let raw = u32::from_str_radix(fields.next()?, 16).ok()?;
-        (raw != 0).then(|| Ipv4Addr::from(raw.to_ne_bytes()))
-    })
 }
