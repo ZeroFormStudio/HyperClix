@@ -61,8 +61,16 @@ jobs:
           '
 
   rust:
-    name: Rust Clippy, Tests & Boundaries
-    runs-on: ubuntu-latest
+    name: Rust Clippy, Tests & Boundaries (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux build dependencies
@@ -89,6 +97,8 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.arch }}
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Clippy (hyperclix-media without decode feature)
