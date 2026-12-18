@@ -25,7 +25,7 @@ use crate::{
     protocol::messages::mirror::{
         FrameDecoder, RelayAppIntent, RelayApplication, RelayBrowser, RelayOffice, SimpleEventMsg,
         TYPE_RELAY_APP, TYPE_RELAY_APP_INTENT, TYPE_RELAY_BROWSER, TYPE_RELAY_OFFICE,
-        TYPE_SIMPLE_EVENT, open_mirror_from_send_app, simple_event,
+        TYPE_SIMPLE_EVENT, decode_relay_application, open_mirror_from_send_app, simple_event,
     },
     session::{Channel, ChannelEvent, Session},
 };
@@ -371,8 +371,8 @@ async fn handle_simple_event(runtime: &RelayRuntime, channel: &Channel, payload:
 }
 
 fn handle_relay_app(runtime: &RelayRuntime, payload: &[u8]) {
-    let application = match RelayApplication::decode(payload) {
-        Ok(app) => app,
+    let (application, legacy_track_time) = match decode_relay_application(payload) {
+        Ok(decoded) => decoded,
         Err(error) => {
             tracing::warn!(
                 "[relay] RelayApplication parse failed bytes={} error={error:#}",
@@ -384,6 +384,11 @@ fn handle_relay_app(runtime: &RelayRuntime, payload: &[u8]) {
             return;
         }
     };
+    if let Some(raw) = legacy_track_time {
+        tracing::debug!(
+            "[relay] RelayApplication field 8 used legacy varint={raw}; ignoring track_time"
+        );
+    }
     tracing::debug!(
         "[relay] recv RelayApplication bytes={} package={} name={} kind={} is_relay={} hide_icon={} no_icon={} sub_screen={} handoff={} pin={} unregister={} icon_bytes={} start={} send={}",
         payload.len(),

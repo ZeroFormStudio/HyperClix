@@ -308,3 +308,106 @@ pub fn decode_recent_apps(payload: &[u8]) -> Result<Vec<RecentApp>> {
     }
     Ok(apps)
 }
+
+const RELAY_TRACK_TIME_TAG: u32 = 8;
+
+/// Decode a `RelayApplication`, tolerating HyperOS 3 Global (`com.xiaomi.mirror`
+/// 17.01.x) sending field 8 (`track_time`) as a `Varint` instead of a
+/// `LengthDelimited` `RelayTrackTime` submessage.
+///
+/// Returns the decoded message together with the stripped raw varint when the
+/// legacy fallback path is used.
+pub fn decode_relay_application(payload: &[u8]) -> Result<(RelayApplication, Option<u64>)> {
+    match RelayApplication::decode(payload) {
+        Ok(app) => Ok((app, None)),
+        Err(original_err) => {
+            let Some((filtered, legacy_varint)) = strip_legacy_track_time_varint(payload)? else {
+                return Err(original_err.into());
+            };
+            let app = RelayApplication::decode(filtered.as_slice())?;
+            Ok((app, Some(legacy_varint)))
+        }
+    }
+}
+
+fn strip_legacy_track_time_varint(payload: &[u8]) -> Result<Option<(Vec<u8>, u64)>> {
+    use prost::encoding::{DecodeContext, WireType, decode_key, decode_varint, skip_field};
+
+    let mut cursor = payload;
+    let mut filtered = Vec::with_capacity(payload.len());
+    let mut legacy_varint = None;
+    let ctx = DecodeContext::default();
+
+    while !cursor.is_empty() {
+        let field_start = cursor;
+        let (tag, wire_type) = decode_key(&mut cursor)?;
+        if tag == RELAY_TRACK_TIME_TAG && wire_type == WireType::Varint {
+            legacy_varint = Some(decode_varint(&mut cursor)?);
+            continue;
+        }
+        skip_field(wire_type, tag, &mut cursor, ctx.clone())?;
+        let consumed = field_start.len() - cursor.len();
+        filtered.extend_from_slice(&field_start[..consumed]);
+    }
+
+    Ok(legacy_varint.map(|value| (filtered, value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prost::encoding::{WireType, encode_key, encode_varint};
+
+    #[test]
+    fn decode_relay_application_accepts_standard_track_time() {
+        let input = RelayApplication {
+            app_name: Some("Gallery".into()),
+            process_name: Some("com.miui.gallery".into()),
+            kind: Some(1),
+            is_relay: Some(true),
+            track_time: Some(pb::RelayTrackTime {
+                start_time: Some(100),
+                send_time: Some(200),
+            }),
+            support_sub_screen: Some(true),
+            ..Default::default()
+        };
+        let encoded = input.encode_to_vec();
+        let (decoded, legacy) = decode_relay_application(&encoded).unwrap();
+        assert_eq!(legacy, None);
+        assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn decode_relay_application_strips_legacy_varint_field_8() {
+        let base = RelayApplication {
+            app_name: Some("Gallery".into()),
+            app_icon: Some(vec![0x89, 0x50, 0x4e, 0x47]),
+            process_name: Some("com.miui.gallery".into()),
+            kind: Some(2),
+            is_relay: Some(true),
+            track_time: None,
+            support_sub_screen: Some(true),
+            support_handoff: Some(true),
+            support_pin: Some(true),
+            ..Default::default()
+        };
+        let mut raw = base.encode_to_vec();
+        encode_key(RELAY_TRACK_TIME_TAG, WireType::Varint, &mut raw);
+        encode_varint(1_734_250_000_000, &mut raw);
+
+        assert!(RelayApplication::decode(raw.as_slice()).is_err());
+        let (decoded, legacy) = decode_relay_application(&raw).unwrap();
+        assert_eq!(legacy, Some(1_734_250_000_000));
+        assert_eq!(decoded, base);
+    }
+
+    #[test]
+    fn decode_relay_application_rejects_unrelated_wire_errors() {
+        let mut raw = Vec::new();
+        // Field 1 (`app_name`) expects LengthDelimited, not Varint.
+        encode_key(1, WireType::Varint, &mut raw);
+        encode_varint(42, &mut raw);
+        assert!(decode_relay_application(&raw).is_err());
+    }
+}
