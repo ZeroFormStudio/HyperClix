@@ -168,7 +168,12 @@ In-tree PKGBUILD templates (`packaging/aur/hyperclix/` and `packaging/aur/hyperc
 
 ### Flatpak
 
-Standalone Flatpak packaging and multi-arch (`x86_64` / `aarch64`) builds are maintained in [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak) (Flathub submission in progress).
+Prebuilt `x86_64` and `aarch64` `.flatpak` bundles are published on [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases) (packaging manifest maintained in [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak)):
+
+```sh
+flatpak install --user hyperclix-*-linux-*.flatpak
+flatpak run xyz.zeroform.HyperClix
+```
 
 ---
 

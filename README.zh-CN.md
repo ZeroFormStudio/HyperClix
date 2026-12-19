@@ -166,7 +166,12 @@ yay -S hyperclix-bin
 
 ### Flatpak
 
-独立 Flatpak 打包配置与双架构（`x86_64` / `aarch64`）构建维护在 [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak)（Flathub 上架审核推进中）。
+预编译的 `x86_64` 与 `aarch64` `.flatpak` 安装包随版本发布在 [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases)（独立打包配置维护在 [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak)）：
+
+```sh
+flatpak install --user hyperclix-*-linux-*.flatpak
+flatpak run xyz.zeroform.HyperClix
+```
 
 ---
 
