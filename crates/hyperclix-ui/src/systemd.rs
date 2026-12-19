@@ -21,6 +21,14 @@ async fn manager_proxy() -> Result<Proxy<'static>, zbus::Error> {
 }
 
 pub(crate) async fn get_autostart_status() -> AutostartStatus {
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed() {
+        return AutostartStatus {
+            installed: true,
+            enabled: flatpak_autostart_marker().is_file(),
+        };
+    }
+
     let Ok(proxy) = manager_proxy().await else {
         return AutostartStatus {
             installed: false,
@@ -43,7 +51,31 @@ pub(crate) async fn get_autostart_status() -> AutostartStatus {
     }
 }
 
+pub(crate) async fn is_systemd_service_installed() -> bool {
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed() {
+        return false;
+    }
+    get_autostart_status().await.installed
+}
+
 pub(crate) async fn set_autostart_enabled(enabled: bool) -> Result<AutostartStatus, String> {
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed() {
+        let granted = hyperclix_ipc::flatpak::request_background(
+            enabled,
+            &["hyperclixd"],
+            "Keep HyperClix background service running for phone connectivity",
+        )
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+        persist_flatpak_autostart_marker(granted);
+        return Ok(AutostartStatus {
+            installed: true,
+            enabled: granted,
+        });
+    }
+
     let proxy = manager_proxy()
         .await
         .map_err(|e| format!("failed to connect to systemd user D-Bus: {e}"))?;
@@ -78,4 +110,22 @@ pub(crate) async fn restart_user_daemon() -> Result<(), String> {
         .await
         .map_err(|e| format!("failed to restart {DAEMON_UNIT}: {e}"))?;
     Ok(())
+}
+
+#[cfg(feature = "flatpak")]
+fn flatpak_autostart_marker() -> std::path::PathBuf {
+    hyperclix_ipc::paths::state_dir().join("flatpak-autostart")
+}
+
+#[cfg(feature = "flatpak")]
+fn persist_flatpak_autostart_marker(enabled: bool) {
+    let marker = flatpak_autostart_marker();
+    if enabled {
+        if let Some(parent) = marker.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&marker, b"1\n");
+    } else {
+        let _ = std::fs::remove_file(&marker);
+    }
 }

@@ -118,7 +118,7 @@ pub(crate) async fn app_version_info(state: State<'_, UiState>) -> Result<AppVer
 pub(crate) async fn restart_user_daemon(
     state: State<'_, UiState>,
 ) -> Result<AppVersionInfo, String> {
-    if systemd::get_autostart_status().await.installed {
+    if systemd::is_systemd_service_installed().await {
         systemd::restart_user_daemon().await?;
     } else if let Some(client) = state.daemon.lock().await.clone() {
         let _ = client.shutdown().await;
@@ -299,6 +299,15 @@ pub(crate) async fn open_dir(path: String) -> Result<(), String> {
         return Err("directory path is empty".into());
     }
     let _ = tokio::fs::create_dir_all(trimmed).await;
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed()
+        && let Ok(bus) = zbus::Connection::session().await
+        && hyperclix_ipc::flatpak::open_uri_fd(&bus, std::path::Path::new(trimmed), false)
+            .await
+            .is_ok()
+    {
+        return Ok(());
+    }
     tauri_plugin_opener::open_path(trimmed, None::<&str>).map_err(err_str)
 }
 

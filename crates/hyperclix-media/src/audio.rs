@@ -235,22 +235,72 @@ fn apply_gain_ramp(samples: &mut [i16], current_scale: &mut f64, target_scale: f
     *current_scale = target_scale;
 }
 
-/// Use the active desktop server without depending on the system's ALSA
-/// `default` alias. Explicit ALSA device names are passed through unchanged.
-fn resolve_audio_device(requested: &str) -> String {
+/// Ordered ALSA playback candidates for `"auto"`, avoiding hard failures when
+/// a runtime exposes `pipewire-0` without an ALSA PipeWire PCM plugin (common in
+/// Flatpak runtimes and minimal distros). Explicit device names pass through as-is.
+fn resolve_audio_candidates(requested: &str) -> Vec<String> {
     let requested = requested.trim();
     if !requested.is_empty() && requested != "auto" {
-        return requested.to_owned();
+        return vec![requested.to_owned()];
     }
-    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
-        if runtime.join("pipewire-0").exists() {
-            return "pipewire".into();
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let has_pipewire = runtime
+        .as_ref()
+        .is_some_and(|dir| dir.join("pipewire-0").exists());
+    let has_pulse = runtime
+        .as_ref()
+        .is_some_and(|dir| dir.join("pulse/native").exists());
+
+    #[cfg(feature = "flatpak")]
+    let prefer_pulse = std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty())
+        || std::path::Path::new("/.flatpak-info").exists();
+    #[cfg(not(feature = "flatpak"))]
+    let prefer_pulse = false;
+
+    let mut candidates = Vec::with_capacity(3);
+    if prefer_pulse {
+        if has_pulse {
+            candidates.push("pulse".into());
         }
-        if runtime.join("pulse/native").exists() {
-            return "pulse".into();
+        candidates.push("default".into());
+        if has_pipewire {
+            candidates.push("pipewire".into());
+        }
+    } else {
+        if has_pipewire {
+            candidates.push("pipewire".into());
+        }
+        if has_pulse {
+            candidates.push("pulse".into());
+        }
+        candidates.push("default".into());
+    }
+    candidates
+}
+
+fn open_audio_pcm(requested: &str, control: &Arc<Control>) -> Result<(alsa::pcm::PCM, String)> {
+    use alsa::{Direction, pcm::PCM};
+
+    let candidates = resolve_audio_candidates(requested);
+    let mut last_err = None;
+    for candidate in &candidates {
+        match PCM::new(candidate, Direction::Playback, false) {
+            Ok(pcm) => return Ok((pcm, candidate.clone())),
+            Err(err) => {
+                if candidates.len() > 1 {
+                    tracing::debug!(
+                        "[media={:p}] ALSA playback candidate `{candidate}` failed ({err}); trying next fallback",
+                        Arc::as_ptr(control)
+                    );
+                }
+                last_err = Some((candidate.as_str(), err));
+            }
         }
     }
-    "default".into()
+    match last_err {
+        Some((name, err)) => Err(err).with_context(|| format!("open audio device {name}")),
+        None => anyhow::bail!("no audio playback device candidates available"),
+    }
 }
 
 pub(super) fn audio_playback(
@@ -259,12 +309,10 @@ pub(super) fn audio_playback(
     control: &Arc<Control>,
 ) -> Result<()> {
     use alsa::{
-        Direction, ValueOr,
-        pcm::{Access, Format, HwParams, PCM},
+        ValueOr,
+        pcm::{Access, Format, HwParams},
     };
-    let device = resolve_audio_device(device);
-    let pcm = PCM::new(&device, Direction::Playback, false)
-        .with_context(|| format!("open audio device {device}"))?;
+    let (pcm, device) = open_audio_pcm(device, control)?;
     let (output_rate, buffer_frames, period_frames) = {
         let hw = HwParams::any(&pcm)?;
         hw.set_channels(2)?;
@@ -389,6 +437,13 @@ pub(super) fn audio_playback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn audio_candidates_preserve_explicit_and_fallback_to_default() {
+        assert_eq!(resolve_audio_candidates("hw:0,0"), vec!["hw:0,0"]);
+        let auto = resolve_audio_candidates("auto");
+        assert!(auto.iter().any(|dev| dev == "default"));
+    }
 
     #[test]
     fn gain_taper_maps_endpoints_and_midpoint() {

@@ -2165,6 +2165,7 @@ version = "0.2.1"
 dependencies = [
  "anyhow",
  "directories",
+ "futures-util",
  "serde",
  "serde_json",
  "shellexpand",

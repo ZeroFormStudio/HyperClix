@@ -49,6 +49,8 @@ install -Dm644 "$PKG_DIR/90-hyperclix-unmanaged.conf"          "$DESTDIR/usr/lib
 install -Dm644 "$PKG_DIR/hyperclixd.service"                   "$DESTDIR/usr/lib/systemd/user/hyperclixd.service"
 install -Dm644 "$PKG_DIR/xyz.zeroform.HyperClix.Daemon.service" "$DESTDIR/usr/share/dbus-1/services/xyz.zeroform.HyperClix.Daemon.service"
 install -Dm644 "$PKG_DIR/xyz.zeroform.HyperClix.desktop"       "$DESTDIR/usr/share/applications/xyz.zeroform.HyperClix.desktop"
+install -Dm644 "$PKG_DIR/xyz.zeroform.HyperClix.metainfo.xml"  "$DESTDIR/usr/share/metainfo/xyz.zeroform.HyperClix.metainfo.xml"
+install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/icon.svg"  "$DESTDIR/usr/share/icons/hicolor/scalable/apps/xyz.zeroform.HyperClix.svg"
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/icon.png"    "$DESTDIR/usr/share/icons/hicolor/256x256/apps/xyz.zeroform.HyperClix.png"
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/128x128.png" "$DESTDIR/usr/share/icons/hicolor/128x128/apps/xyz.zeroform.HyperClix.png"
 install -Dm644 "$ROOT_DIR/crates/hyperclix-ui/icons/32x32.png"   "$DESTDIR/usr/share/icons/hicolor/32x32/apps/xyz.zeroform.HyperClix.png"

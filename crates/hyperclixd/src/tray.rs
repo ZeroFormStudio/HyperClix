@@ -24,7 +24,19 @@ impl HyperClixTray {
             locale,
             runtime: tokio::runtime::Handle::current(),
         };
-        match tray.assume_sni_available(true).spawn().await {
+        #[cfg(feature = "flatpak")]
+        let spawn_result = if hyperclix_ipc::flatpak::is_sandboxed() {
+            tray.disable_dbus_name(true)
+                .assume_sni_available(true)
+                .spawn()
+                .await
+        } else {
+            tray.assume_sni_available(true).spawn().await
+        };
+        #[cfg(not(feature = "flatpak"))]
+        let spawn_result = tray.assume_sni_available(true).spawn().await;
+
+        match spawn_result {
             Ok(handle) => {
                 tracing::info!("[hyperclixd] StatusNotifierItem tray online");
                 Some(handle)
@@ -186,6 +198,18 @@ impl Tray for HyperClixTray {
                     this.runtime.spawn(async move {
                         let dir = daemon.state.lock().await.receive.borrow().dir.clone();
                         let _ = tokio::fs::create_dir_all(&dir).await;
+                        #[cfg(feature = "flatpak")]
+                        if hyperclix_ipc::flatpak::is_sandboxed() {
+                            if let Err(err) =
+                                hyperclix_ipc::flatpak::open_uri_fd(&daemon.bus, &dir, false).await
+                            {
+                                tracing::warn!(
+                                    "[hyperclixd] failed to open directory {} via portal: {err:#}",
+                                    dir.display()
+                                );
+                            }
+                            return;
+                        }
                         if let Err(err) = open::that_detached(&dir) {
                             tracing::warn!(
                                 "[hyperclixd] failed to open directory {}: {err}",

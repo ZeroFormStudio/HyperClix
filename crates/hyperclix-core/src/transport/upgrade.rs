@@ -295,6 +295,13 @@ impl UpgradeClient {
             }
             DaemonJoinOutcome::Error(error) => return Err(error),
             DaemonJoinOutcome::Unavailable(reason) => {
+                #[cfg(feature = "flatpak")]
+                if hyperclix_ipc::flatpak::is_sandboxed() {
+                    bail!(
+                        "Wi-Fi Direct requires the optional host hyperclix-p2pd service ({}): {reason}",
+                        crate::ipc::P2P_BUS_NAME
+                    );
+                }
                 tracing::info!(
                     "[direct] System D-Bus {} unavailable ({reason}); falling back to hyperclix-p2pd --stdio",
                     crate::ipc::P2P_BUS_NAME

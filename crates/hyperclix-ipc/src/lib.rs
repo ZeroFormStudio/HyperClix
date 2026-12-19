@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
 mod client;
+#[cfg(feature = "flatpak")]
+pub mod flatpak;
 pub mod logging;
 pub mod mac;
 pub mod paths;
@@ -98,10 +100,12 @@ pub struct LastDeviceConfig {
 }
 
 pub fn default_hostname() -> String {
-    if let Ok(name) = std::fs::read_to_string("/etc/hostname") {
-        let trimmed = name.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
+    for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+        if let Ok(name) = std::fs::read_to_string(path) {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
         }
     }
     "Linux PC".into()

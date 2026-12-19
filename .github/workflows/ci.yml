@@ -101,10 +101,14 @@ jobs:
           key: ${{ matrix.arch }}
       - name: Clippy (workspace)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Clippy (flatpak feature)
+        run: cargo clippy -p hyperclix-ipc -p hyperclix-core -p hyperclix-media -p hyperclixd -p hyperclix-ui --features flatpak --all-targets -- -D warnings
       - name: Clippy (hyperclix-media without decode feature)
         run: cargo clippy -p hyperclix-media --no-default-features -- -D warnings
       - name: Workspace tests
         run: cargo test --workspace
+      - name: Flatpak feature tests
+        run: cargo test -p hyperclix-ipc --features flatpak
       - name: Enforce daemon dependency boundaries
         run: |
           if cargo tree -p hyperclixd -p hyperclix-p2pd | rg -i 'ffmpeg|alsa|pipewire|gtk|webkit|tauri|xcb'; then

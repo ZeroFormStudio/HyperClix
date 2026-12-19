@@ -10,6 +10,7 @@ description = "HyperClix WFD RTSP/RTP bridge and optional libav/ALSA/PipeWire pl
 [features]
 default = ["decode"]
 decode = ["dep:ffmpeg-next", "dep:alsa", "dep:libc", "dep:pipewire"]
+flatpak = []
 
 [dependencies]
 anyhow.workspace = true

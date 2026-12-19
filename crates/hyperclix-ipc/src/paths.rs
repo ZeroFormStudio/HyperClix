@@ -46,6 +46,10 @@ pub fn accounts_dir() -> PathBuf {
 }
 
 pub fn received_dir() -> PathBuf {
+    #[cfg(feature = "flatpak")]
+    if let Some(dir) = crate::flatpak::default_received_dir() {
+        return dir;
+    }
     data_dir().join("received")
 }
 
@@ -58,6 +62,10 @@ pub fn logs_dir() -> PathBuf {
 }
 
 pub fn ui_lock_path() -> PathBuf {
+    #[cfg(feature = "flatpak")]
+    if let Some(path) = crate::flatpak::runtime_lock_path() {
+        return path;
+    }
     BaseDirs::new()
         .and_then(|b| b.runtime_dir().map(|d| d.join("hyperclix-ui.lock")))
         .unwrap_or_else(|| state_dir().join("ui.lock"))

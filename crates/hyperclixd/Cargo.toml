@@ -7,6 +7,9 @@ license.workspace = true
 publish.workspace = true
 description = "Unprivileged systemd --user session daemon for HyperClix (xyz.zeroform.HyperClix.Daemon)"
 
+[features]
+flatpak = ["hyperclix-core/flatpak", "hyperclix-ipc/flatpak"]
+
 [dependencies]
 hyperclix-core.workspace = true
 hyperclix-ipc.workspace = true

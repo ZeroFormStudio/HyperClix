@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>xyz.zeroform.HyperClix</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+
+  <name>HyperClix</name>
+  <summary>Unofficial Linux client compatible with Xiaomi HyperConnect</summary>
+  <summary xml:lang="zh_CN">第三方 Linux 跨设备互联客户端（兼容小米澎湃互联协议）</summary>
+
+  <developer id="xyz.zeroform">
+    <name>ZeroFormStudio</name>
+  </developer>
+
+  <description>
+    <p>
+      HyperClix is an open-source Linux cross-device interconnect client compatible
+      with Xiaomi HyperConnect, bringing phone continuity workflows to Wayland and X11 desktops.
+    </p>
+    <ul>
+      <li>Screen mirroring and standalone Android app windows with hardware-accelerated decoding (VA-API) and audio playback</li>
+      <li>Fast bidirectional MiShare file transfer with desktop notifications</li>
+      <li>LAN and Bluetooth Low Energy (BLE) device discovery and seamless reconnection</li>
+      <li>Shared clipboard synchronization and phone application relay</li>
+      <li>PipeWire virtual webcam streaming from the phone camera to Linux apps</li>
+    </ul>
+    <p>
+      When installed via Flatpak, LAN and BLE-to-LAN workflows work out of the box.
+      Wi-Fi Direct (P2P) requires an optional host hyperclix-p2pd system service.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">xyz.zeroform.HyperClix.desktop</launchable>
+
+  <url type="homepage">https://github.com/ZeroFormStudio/HyperClix</url>
+  <url type="bugtracker">https://github.com/ZeroFormStudio/HyperClix/issues</url>
+  <url type="vcs-browser">https://github.com/ZeroFormStudio/HyperClix</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <caption>Device overview and quick interconnectivity card</caption>
+      <image>https://raw.githubusercontent.com/ZeroFormStudio/HyperClix/v0.2.1/docs/screenshots/interconnectivity-card.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>Screen mirroring and standalone Android application windows</caption>
+      <image>https://raw.githubusercontent.com/ZeroFormStudio/HyperClix/v0.2.1/docs/screenshots/screen-and-apps.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>Bidirectional MiShare file transfer</caption>
+      <image>https://raw.githubusercontent.com/ZeroFormStudio/HyperClix/v0.2.1/docs/screenshots/file-transfer.jpg</image>
+    </screenshot>
+    <screenshot>
+      <caption>Phone camera streaming as a Linux PipeWire virtual webcam</caption>
+      <image>https://raw.githubusercontent.com/ZeroFormStudio/HyperClix/v0.2.1/docs/screenshots/phone-camera.jpg</image>
+    </screenshot>
+  </screenshots>
+
+  <branding>
+    <color type="primary" scheme_preference="light">#e8eef8</color>
+    <color type="primary" scheme_preference="dark">#1b2230</color>
+  </branding>
+
+  <categories>
+    <category>Network</category>
+    <category>Utility</category>
+  </categories>
+
+  <keywords>
+    <keyword>HyperConnect</keyword>
+    <keyword>MiShare</keyword>
+    <keyword>Screen Mirroring</keyword>
+    <keyword>Continuity</keyword>
+    <keyword>Xiaomi</keyword>
+  </keywords>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <requires>
+    <display_length compare="ge">760</display_length>
+  </requires>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.2.1" date="2026-12-18">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.2.1</url>
+    </release>
+  </releases>
+</component>
