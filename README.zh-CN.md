@@ -164,6 +164,19 @@ yay -S hyperclix-bin
 
 仓库内同时提供 `PKGBUILD` 模板（正式版 `packaging/aur/hyperclix/` 与开发版 `packaging/aur/hyperclix-git/`）。
 
+### Flatpak
+
+独立 Flatpak 打包配置与双架构（`x86_64` / `aarch64`）构建维护在 [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak)（Flathub 上架审核推进中）。
+
+---
+
+## 交流与联系
+
+- **中文用户交流群（QQ）**：`1125603255`
+- **功能讨论与国际社区（GitHub Discussions）**：[ZeroFormStudio/HyperClix Discussions](https://github.com/ZeroFormStudio/HyperClix/discussions)
+- **问题反馈（GitHub Issues）**：[ZeroFormStudio/HyperClix Issues](https://github.com/ZeroFormStudio/HyperClix/issues)
+- **联系邮箱**：[contact@zeroform.xyz](mailto:contact@zeroform.xyz)（项目沟通与权利人通知）
+
 ---
 
 ## 数据与日志路径
@@ -209,7 +222,7 @@ HYPERCLIX_LOG=debug ./run.sh
    - 在适用法律允许的最大范围内，项目作者及贡献者不对因使用或无法使用本软件而产生的任何直接、间接、偶然、特殊或后果性损害（包括但不限于数据丢失、系统异常、网络中断或账号问题）承担任何责任。
 
 5. **权利人通知（Takedown / Rights-Holder Contact）**
-   - 如任何商标、著作权或相关权利人认为本仓库中的任何内容侵犯了您的合法权益，请通过 GitHub Issue 或仓库维护者公开联系方式与我们联系，我们将在核实后及时处理并移除相关内容。
+   - 如任何商标、著作权或相关权利人认为本仓库中的任何内容侵犯了您的合法权益，请通过 GitHub Issue 或邮件 [contact@zeroform.xyz](mailto:contact@zeroform.xyz) 与我们联系，我们将在核实后及时处理并移除相关内容。
 
 ---
 

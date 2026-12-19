@@ -166,6 +166,19 @@ yay -S hyperclix-bin
 
 In-tree PKGBUILD templates (`packaging/aur/hyperclix/` and `packaging/aur/hyperclix-git/`) are also provided in this repository.
 
+### Flatpak
+
+Standalone Flatpak packaging and multi-arch (`x86_64` / `aarch64`) builds are maintained in [ZeroFormStudio/HyperClix-flatpak](https://github.com/ZeroFormStudio/HyperClix-flatpak) (Flathub submission in progress).
+
+---
+
+## Community & Contact
+
+- **Discussions & Q&A (Global)**: [GitHub Discussions](https://github.com/ZeroFormStudio/HyperClix/discussions) — feature ideas, setup help, and Global/EEA ROM feedback
+- **Bug Reports**: [GitHub Issues](https://github.com/ZeroFormStudio/HyperClix/issues)
+- **China User Group (QQ)**: `1125603255`
+- **Email**: [contact@zeroform.xyz](mailto:contact@zeroform.xyz) (maintainer & rights-holder contact)
+
 ---
 
 ## Data & Log Paths
@@ -211,7 +224,7 @@ HYPERCLIX_LOG=debug ./run.sh
    - To the maximum extent permitted by applicable law, the authors and contributors shall not be liable for any direct, indirect, incidental, special, or consequential damages (including data loss, system issues, network disruption, or account restrictions) arising from the use or inability to use this software.
 
 5. **Takedown / Rights-Holder Contact**
-   - If any trademark, copyright, or rights holder believes content in this repository infringes their rights, please contact us via GitHub Issues or the maintainer's public contact details and we will review and address it promptly.
+   - If any trademark, copyright, or rights holder believes content in this repository infringes their rights, please contact us via GitHub Issues or [contact@zeroform.xyz](mailto:contact@zeroform.xyz) and we will review and address it promptly.
 
 ---
 
