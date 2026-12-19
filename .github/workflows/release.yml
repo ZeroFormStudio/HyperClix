@@ -226,7 +226,7 @@ jobs:
           repository: ZeroFormStudio/HyperClix-flatpak
           path: flatpak
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: Generate offline Cargo and pnpm sources for this release
         env:
