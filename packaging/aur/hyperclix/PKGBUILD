@@ -1,7 +1,7 @@
 # Maintainer: ZeroFormStudio <https://github.com/ZeroFormStudio/HyperClix>
 
 pkgname=hyperclix
-pkgver=0.2.1
+pkgver=0.2.2
 pkgrel=1
 pkgdesc='Unofficial Linux cross-device interconnect client compatible with Xiaomi HyperConnect'
 arch=('x86_64' 'aarch64')

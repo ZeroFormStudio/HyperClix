@@ -85,6 +85,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.2.2" date="2026-12-19">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.2.2</url>
+      <description>
+        <ul>
+          <li>Added isolated Flatpak sandbox and XDG Desktop Portal support (autostart, notifications, OpenURI, audio fallback)</li>
+          <li>Moved session settings to hyperclixd with automatic boot reconnect</li>
+          <li>Hardened KCP transport FFI, reconnect gating, and runtime hygiene</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.1" date="2026-12-18">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.2.1</url>
     </release>
