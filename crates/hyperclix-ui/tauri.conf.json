@@ -13,6 +13,7 @@
     "windows": [
       {
         "label": "main",
+        "create": false,
         "title": "HyperClix",
         "width": 940,
         "height": 620,

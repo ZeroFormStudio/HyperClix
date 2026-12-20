@@ -67,8 +67,13 @@ fn main() {
                 forwarder_started: AtomicBool::new(false),
                 video,
                 config: Mutex::new(initial_config),
-                pending_ui_action: Mutex::new(startup_action),
             });
+
+            // Only open the main window on normal launch or explicit `show` action;
+            // tray shortcuts like `open_desktop` open their target window directly.
+            if startup_action.is_none() {
+                daemon::show_main_window(&handle);
+            }
 
             // Connect/spawn hyperclixd once via UiState (serialized with frontend commands).
             tauri::async_runtime::spawn(async move {
@@ -76,10 +81,19 @@ fn main() {
                 match state.require_daemon().await {
                     Ok(client) => {
                         let _ = client.apply_settings(&startup_cfg.daemon_settings()).await;
+                        if let Some(action) = startup_action {
+                            daemon::dispatch_ui_action(&handle, &action).await;
+                            if handle.webview_windows().is_empty() {
+                                handle.exit(0);
+                            }
+                        }
                     }
                     Err(err) => {
                         tracing::error!("[ui] failed to connect hyperclixd: {err}");
                         let _ = handle.emit(events::ERROR, err);
+                        if handle.webview_windows().is_empty() {
+                            handle.exit(1);
+                        }
                     }
                 }
             });
@@ -88,7 +102,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::is_debug_mode,
-            commands::take_pending_ui_action,
+            commands::viewer_position_supported,
             commands::get_config,
             commands::save_config,
             commands::reset_app_window_sizes,

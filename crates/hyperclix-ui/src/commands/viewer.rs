@@ -4,13 +4,14 @@ use super::{UiState, err_str, normalize_app_size};
 use crate::{config, keymap, video_server::ViewerBootstrap, viewer};
 use hyperclix_ipc::{ScreenInputDto, ScreenStreamMeta, events, stream_hints};
 use hyperclix_media::{MediaPlayer, PlaybackOptions};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 async fn launch_screen_viewer(
     app: &AppHandle,
     state: &UiState,
     meta: ScreenStreamMeta,
     stream: std::os::unix::net::UnixStream,
+    window_key: &str,
     fallback_title: &str,
 ) -> Result<ViewerBootstrap, String> {
     let cfg = state.config.lock().await.clone();
@@ -32,21 +33,32 @@ async fn launch_screen_viewer(
     let (w, h) =
         viewer::preferred_screen_dims(meta.width, meta.height, meta.real_width, meta.real_height);
     let bootstrap = state.video.register_screen(meta, player).await;
-    viewer::launch_viewer_window(app, state.video.clone(), bootstrap, &title, w, h).await
+    viewer::launch_viewer_window(
+        app,
+        state.video.clone(),
+        bootstrap,
+        window_key,
+        &title,
+        w,
+        h,
+    )
+    .await
 }
 
-#[tauri::command]
-pub(crate) async fn open_desktop_viewer(
-    app: AppHandle,
-    state: State<'_, UiState>,
-) -> Result<ViewerBootstrap, String> {
+pub(crate) async fn open_desktop_for_app(app: &AppHandle) -> Result<ViewerBootstrap, String> {
+    let state = app.state::<UiState>();
     let (meta, stream) = state
         .require_daemon()
         .await?
         .open_desktop()
         .await
         .map_err(err_str)?;
-    launch_screen_viewer(&app, &state, meta, stream, "Phone Desktop").await
+    launch_screen_viewer(app, &state, meta, stream, "desktop", "Phone Desktop").await
+}
+
+#[tauri::command]
+pub(crate) async fn open_desktop_viewer(app: AppHandle) -> Result<ViewerBootstrap, String> {
+    open_desktop_for_app(&app).await
 }
 
 #[tauri::command]
@@ -60,7 +72,7 @@ pub(crate) async fn attach_screen_viewer(
         .attach_screen()
         .await
         .map_err(err_str)?;
-    launch_screen_viewer(&app, &state, meta, stream, "Phone App").await
+    launch_screen_viewer(&app, &state, meta, stream, "desktop", "Phone App").await
 }
 
 #[tauri::command]
@@ -83,7 +95,8 @@ pub(crate) async fn open_app_viewer(
         .open_app(&package, w, h, None)
         .await
         .map_err(err_str)?;
-    launch_screen_viewer(&app, &state, meta, stream, &package).await
+    let window_key = format!("app:{package}");
+    launch_screen_viewer(&app, &state, meta, stream, &window_key, &package).await
 }
 
 #[tauri::command]
@@ -120,7 +133,16 @@ pub(crate) async fn open_camera_viewer(
     );
     let (w, h) = (meta.width, meta.height);
     let bootstrap = state.video.register_camera(meta, player).await;
-    viewer::launch_viewer_window(&app, state.video.clone(), bootstrap, "Phone Camera", w, h).await
+    viewer::launch_viewer_window(
+        &app,
+        state.video.clone(),
+        bootstrap,
+        "camera",
+        "Phone Camera",
+        w,
+        h,
+    )
+    .await
 }
 
 #[tauri::command]

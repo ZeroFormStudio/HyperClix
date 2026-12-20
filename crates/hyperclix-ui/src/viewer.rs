@@ -1,8 +1,17 @@
-//! Viewer window sizing, Wayland floating-parent integration, and aspect-ratio fitting.
-use crate::video_server::{VideoServer, ViewerBootstrap};
-use std::{path::PathBuf, sync::Arc};
+//! Viewer window sizing, position persistence, Wayland floating-parent integration, and aspect-ratio fitting.
+use crate::{
+    commands::UiState,
+    config,
+    video_server::{VideoServer, ViewerBootstrap},
+};
+use hyperclix_ipc::events;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex},
+};
 use tauri::{
-    AppHandle, LogicalSize, Manager, Size, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 pub(crate) const VIEWER_MIN_SIDE: f64 = 140.0;
@@ -11,6 +20,16 @@ const INITIAL_MAX_WIDTH_RATIO: f64 = 0.72;
 const INITIAL_MAX_HEIGHT_RATIO: f64 = 0.78;
 const RESIZE_MAX_WIDTH_RATIO: f64 = 0.90;
 const RESIZE_MAX_HEIGHT_RATIO: f64 = 0.88;
+const MIN_VISIBLE_TITLEBAR_W: f64 = 80.0;
+const MIN_VISIBLE_TITLEBAR_H: f64 = 24.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MonitorRect {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct MonitorMetrics {
@@ -162,19 +181,25 @@ pub(crate) async fn launch_viewer_window(
     app: &AppHandle,
     video: Arc<VideoServer>,
     bootstrap: ViewerBootstrap,
+    window_key: &str,
     title: &str,
     video_w: u32,
     video_h: u32,
 ) -> Result<ViewerBootstrap, String> {
     let monitor = active_monitor_metrics(app, None);
     let (width, height) = compute_initial_window_size(video_w, video_h, monitor);
+    let restored_pos = resolve_saved_viewer_position(app, window_key, width, height).await;
     if let Err(err) = spawn_viewer_window(
         app,
         video.clone(),
-        &bootstrap.stream_id,
-        title,
-        width,
-        height,
+        ViewerWindowSpec {
+            stream_id: &bootstrap.stream_id,
+            window_key,
+            title,
+            width,
+            height,
+            restored_pos,
+        },
     ) {
         video.close_stream(&bootstrap.stream_id).await;
         return Err(err);
@@ -182,14 +207,138 @@ pub(crate) async fn launch_viewer_window(
     Ok(bootstrap)
 }
 
+async fn resolve_saved_viewer_position(
+    app: &AppHandle,
+    window_key: &str,
+    width: f64,
+    height: f64,
+) -> Option<(f64, f64)> {
+    if !position_persistence_supported() {
+        return None;
+    }
+    let saved = {
+        let state = app.try_state::<UiState>()?;
+        let cfg = state.config.lock().await;
+        if !cfg.remember_viewer_position {
+            return None;
+        }
+        cfg.viewer_window_positions.get(window_key).copied()?
+    };
+    let monitors = available_monitor_rects(app);
+    resolve_restored_position(saved, width, height, &monitors)
+}
+
+fn available_monitor_rects(app: &AppHandle) -> Vec<MonitorRect> {
+    app.available_monitors()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|m| {
+            let sf = m.scale_factor().max(0.5);
+            let pos = m.position();
+            let size = m.size();
+            MonitorRect {
+                x: f64::from(pos.x) / sf,
+                y: f64::from(pos.y) / sf,
+                width: f64::from(size.width) / sf,
+                height: f64::from(size.height) / sf,
+            }
+        })
+        .collect()
+}
+
+fn resolve_restored_position(
+    saved: (i32, i32),
+    win_w: f64,
+    win_h: f64,
+    monitors: &[MonitorRect],
+) -> Option<(f64, f64)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let (x, y) = (f64::from(saved.0), f64::from(saved.1));
+    let min_w = MIN_VISIBLE_TITLEBAR_W.min(win_w);
+    let min_h = MIN_VISIBLE_TITLEBAR_H.min(VIEWER_TOOLBAR_HEIGHT);
+
+    // Keep exact saved coordinates whenever the draggable titlebar remains reachable on any monitor.
+    let visible = monitors.iter().any(|m| {
+        let overlap_w = (x + win_w).min(m.x + m.width) - x.max(m.x);
+        let overlap_h = (y + VIEWER_TOOLBAR_HEIGHT).min(m.y + m.height) - y.max(m.y);
+        overlap_w >= min_w && overlap_h >= min_h
+    });
+    if visible {
+        return Some((x, y));
+    }
+
+    // Previously used monitor was disconnected or moved: clamp cleanly into the nearest monitor.
+    let cx = x + win_w * 0.5;
+    let cy = y + win_h * 0.5;
+    let nearest = monitors.iter().min_by(|a, b| {
+        let da = (cx - (a.x + a.width * 0.5)).hypot(cy - (a.y + a.height * 0.5));
+        let db = (cx - (b.x + b.width * 0.5)).hypot(cy - (b.y + b.height * 0.5));
+        da.total_cmp(&db)
+    })?;
+    let clamped_x = x.clamp(nearest.x, (nearest.x + nearest.width - win_w).max(nearest.x));
+    let clamped_y = y.clamp(
+        nearest.y,
+        (nearest.y + nearest.height - win_h).max(nearest.y),
+    );
+    Some((clamped_x.round(), clamped_y.round()))
+}
+
+fn read_logical_position(win: &WebviewWindow) -> Option<(i32, i32)> {
+    if win.is_fullscreen().unwrap_or(false) || win.is_maximized().unwrap_or(false) {
+        return None;
+    }
+    let scale = win.scale_factor().unwrap_or(1.0).max(0.5);
+    let phys = win.outer_position().ok()?;
+    Some((
+        (f64::from(phys.x) / scale).round() as i32,
+        (f64::from(phys.y) / scale).round() as i32,
+    ))
+}
+
+async fn persist_viewer_position(app: AppHandle, window_key: String, pos: (i32, i32)) {
+    let Some(state) = app.try_state::<UiState>() else {
+        return;
+    };
+    let updated = {
+        let mut cfg = state.config.lock().await;
+        if !cfg.remember_viewer_position || cfg.viewer_window_positions.get(&window_key) == Some(&pos)
+        {
+            return;
+        }
+        cfg.viewer_window_positions.insert(window_key, pos);
+        if let Err(err) = config::save_config(&cfg) {
+            tracing::debug!("[ui] failed to persist viewer position: {err:#}");
+            return;
+        }
+        cfg.clone()
+    };
+    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+}
+
+struct ViewerWindowSpec<'a> {
+    stream_id: &'a str,
+    window_key: &'a str,
+    title: &'a str,
+    width: f64,
+    height: f64,
+    restored_pos: Option<(f64, f64)>,
+}
+
 fn spawn_viewer_window(
     app: &AppHandle,
     video: Arc<VideoServer>,
-    stream_id: &str,
-    title: &str,
-    width: f64,
-    height: f64,
+    spec: ViewerWindowSpec<'_>,
 ) -> Result<(), String> {
+    let ViewerWindowSpec {
+        stream_id,
+        window_key,
+        title,
+        width,
+        height,
+        restored_pos,
+    } = spec;
     let label = format!("viewer-{stream_id}");
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.show();
@@ -204,16 +353,22 @@ fn spawn_viewer_window(
         .inner_size(width, height)
         .min_inner_size(VIEWER_MIN_SIDE, VIEWER_MIN_SIDE + VIEWER_TOOLBAR_HEIGHT)
         .decorations(false)
-        .resizable(true)
-        .center();
+        .resizable(true);
+
+    builder = match restored_pos {
+        Some((x, y)) => builder.position(x, y),
+        None => builder.center(),
+    };
 
     // On Wayland tiling compositors (Sway, Hyprland, Niri, River), `xdg_toplevel.set_parent`
-    // via `transient_for` keeps viewer windows floating at their exact video aspect ratio.
-    // On X11, skip `WM_TRANSIENT_FOR` so viewer windows stay independent (not forced always-on-top
-    // over `main` and not hidden when `main` minimizes to tray).
+    // via `transient_for` keeps viewer windows floating at their exact video aspect ratio
+    // when the main window is actively visible. Skip when `main` is absent/hidden/minimized
+    // so tray-launched viewers never pull the main window into view.
     #[cfg(target_os = "linux")]
     if is_wayland_session()
         && let Some(main_win) = app.get_webview_window("main")
+        && main_win.is_visible().unwrap_or(false)
+        && !main_win.is_minimized().unwrap_or(false)
     {
         builder = builder
             .transient_for(&main_win)
@@ -221,17 +376,73 @@ fn spawn_viewer_window(
     }
 
     let win = builder.build().map_err(|e| format!("{e:#}"))?;
+    if let Some((x, y)) = restored_pos {
+        let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
+    }
+
+    let track_pos = position_persistence_supported();
+    let last_pos: Arc<StdMutex<Option<(i32, i32)>>> = Arc::new(StdMutex::new(
+        restored_pos.map(|(x, y)| (x.round() as i32, y.round() as i32)),
+    ));
+    let app_handle = app.clone();
+    let win_for_events = win.clone();
     let cleanup_id = stream_id.to_owned();
-    win.on_window_event(move |event| {
-        if matches!(event, tauri::WindowEvent::Destroyed) {
+    let pos_key = window_key.to_owned();
+    win.on_window_event(move |event| match event {
+        WindowEvent::Moved(phys) if track_pos => {
+            if !win_for_events.is_fullscreen().unwrap_or(false)
+                && !win_for_events.is_maximized().unwrap_or(false)
+            {
+                let scale = win_for_events.scale_factor().unwrap_or(1.0).max(0.5);
+                let logical = (
+                    (f64::from(phys.x) / scale).round() as i32,
+                    (f64::from(phys.y) / scale).round() as i32,
+                );
+                if let Ok(mut guard) = last_pos.lock() {
+                    *guard = Some(logical);
+                }
+            }
+        }
+        WindowEvent::CloseRequested { .. } if track_pos => {
+            if let Some(pos) = read_logical_position(&win_for_events)
+                && let Ok(mut guard) = last_pos.lock()
+            {
+                *guard = Some(pos);
+            }
+        }
+        WindowEvent::Destroyed => {
+            if track_pos
+                && let Ok(guard) = last_pos.lock()
+                && let Some(pos) = *guard
+            {
+                let app_clone = app_handle.clone();
+                let key_clone = pos_key.clone();
+                tauri::async_runtime::spawn(async move {
+                    persist_viewer_position(app_clone, key_clone, pos).await;
+                });
+            }
             let v = video.clone();
             let id = cleanup_id.clone();
             tauri::async_runtime::spawn(async move {
                 v.close_stream(&id).await;
             });
         }
+        _ => {}
     });
     Ok(())
+}
+
+/// Whether the active windowing backend lets applications read and restore window positions.
+/// Native Wayland intentionally blocks client-side global window positioning.
+pub(crate) fn position_persistence_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        !is_wayland_session()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -383,5 +594,35 @@ mod tests {
         let rotated_canvas_h = rotated.1 - VIEWER_TOOLBAR_HEIGHT;
         assert!(rotated.0 > rotated_canvas_h);
         assert!(((rotated.0 / rotated_canvas_h) - (2668.0 / 1200.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn restored_position_keeps_visible_coords_and_clamps_disconnected_monitor() {
+        let primary = MonitorRect {
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+        };
+        let secondary = MonitorRect {
+            x: 1920.0,
+            y: 0.0,
+            width: 1440.0,
+            height: 900.0,
+        };
+        assert_eq!(
+            resolve_restored_position((240, 120), 400.0, 800.0, &[primary, secondary]),
+            Some((240.0, 120.0))
+        );
+        assert_eq!(
+            resolve_restored_position((2100, 80), 400.0, 800.0, &[primary, secondary]),
+            Some((2100.0, 80.0))
+        );
+        // Secondary monitor unplugged: clamp back onto primary monitor so the viewer stays reachable.
+        assert_eq!(
+            resolve_restored_position((2100, 80), 400.0, 800.0, &[primary]),
+            Some((1520.0, 80.0))
+        );
+        assert_eq!(resolve_restored_position((240, 120), 400.0, 800.0, &[]), None);
     }
 }

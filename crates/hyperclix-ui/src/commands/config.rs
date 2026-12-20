@@ -41,10 +41,8 @@ pub(crate) fn is_debug_mode() -> bool {
 }
 
 #[tauri::command]
-pub(crate) async fn take_pending_ui_action(
-    state: State<'_, UiState>,
-) -> Result<Option<String>, String> {
-    Ok(state.pending_ui_action.lock().await.take())
+pub(crate) fn viewer_position_supported() -> bool {
+    crate::viewer::position_persistence_supported()
 }
 
 #[tauri::command]
@@ -216,12 +214,19 @@ pub(crate) async fn save_config(
 
     {
         let mut guard = state.config.lock().await;
-        // Preserve app window dimensions recorded by viewer windows unless reset explicitly.
+        // Preserve app window dimensions and viewer positions recorded by viewer windows.
         if cfg.app_window_sizes.is_empty() && !guard.app_window_sizes.is_empty() {
             cfg.app_window_sizes = guard.app_window_sizes.clone();
         } else {
             for (k, v) in &guard.app_window_sizes {
                 cfg.app_window_sizes.entry(k.clone()).or_insert(*v);
+            }
+        }
+        if cfg.viewer_window_positions.is_empty() && !guard.viewer_window_positions.is_empty() {
+            cfg.viewer_window_positions = guard.viewer_window_positions.clone();
+        } else {
+            for (k, v) in &guard.viewer_window_positions {
+                cfg.viewer_window_positions.entry(k.clone()).or_insert(*v);
             }
         }
         cfg.eula_accepted = cfg.eula_accepted || guard.eula_accepted;

@@ -32,11 +32,16 @@ pub(crate) struct AppConfig {
     /// When `false` (default), right-click sends native mouse right button.
     /// When `true`, right-click sends Android Back navigation.
     pub viewer_right_click_back: bool,
+    /// Automatically remember and restore viewer window screen positions (X11 / XWayland).
+    pub remember_viewer_position: bool,
     /// Preferred non-zero viewer playback gain (`1000..=10000`) restored on unmute (new windows always start muted at 0).
     pub viewer_volume_bp: u32,
     /// Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
     #[cfg_attr(feature = "ts-export", ts(type = "Record<string, [number, number]>"))]
     pub app_window_sizes: BTreeMap<String, (u32, u32)>,
+    /// Last viewer window logical positions keyed by viewer (`"desktop"`, `"camera"`, `"app:<pkg>"`).
+    #[cfg_attr(feature = "ts-export", ts(type = "Record<string, [number, number]>"))]
+    pub viewer_window_positions: BTreeMap<String, (i32, i32)>,
 }
 
 impl Default for AppConfig {
@@ -54,8 +59,10 @@ impl Default for AppConfig {
             virtual_camera_enabled: false,
             virtual_camera_name: hyperclix_media::DEFAULT_VIRTUAL_CAMERA_NAME.into(),
             viewer_right_click_back: false,
+            remember_viewer_position: true,
             viewer_volume_bp: 5000,
             app_window_sizes: BTreeMap::new(),
+            viewer_window_positions: BTreeMap::new(),
         }
     }
 }
@@ -173,11 +180,14 @@ mod tests {
             },
             hw_decode_enabled: false,
             viewer_right_click_back: true,
+            remember_viewer_position: false,
             viewer_volume_bp: 7000,
             ..Default::default()
         };
         cfg.app_window_sizes
             .insert("com.tencent.mm".into(), (540, 960));
+        cfg.viewer_window_positions
+            .insert("desktop".into(), (180, 120));
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
         assert_eq!(loaded, cfg);

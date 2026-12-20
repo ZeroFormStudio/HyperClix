@@ -57,13 +57,6 @@ export function useDaemonEvents() {
       listen<AppConfig>('config://updated', (e) => {
         useAppStore.getState().setConfig(e.payload);
       }),
-      listen<string>('daemon://ui-action', (e) => {
-        if (e.payload === 'open_desktop') {
-          void useAppStore.getState().openDesktop();
-        } else if (e.payload === 'send_files') {
-          useAppStore.getState().setActiveTab('files');
-        }
-      }),
     ];
 
     return () => {

@@ -3,7 +3,7 @@ import { api, type LogEntryDto } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { applyTheme } from '../lib/theme';
 import { resolveLanInterface, useAppStore } from '../store/appStore';
-import { runAction, useLiveStore } from '../store/liveStore';
+import { useLiveStore } from '../store/liveStore';
 
 export function useAppBootstrap() {
   const { setLanguagePref } = useI18n();
@@ -119,14 +119,6 @@ export function useAppBootstrap() {
         await app.refreshLiveState();
         if (!cfg.onboarding_completed && list.length === 0) {
           app.setShowWizard(true);
-        }
-        const pendingAction = await api.takePendingUiAction().catch(() => null);
-        if (!cancelled && pendingAction) {
-          if (pendingAction === 'open_desktop') {
-            void runAction(() => api.openDesktopViewer());
-          } else if (pendingAction === 'send_files') {
-            app.setActiveTab('files');
-          }
         }
       } catch (err) {
         if (!cancelled) live.notify('error', String(err));

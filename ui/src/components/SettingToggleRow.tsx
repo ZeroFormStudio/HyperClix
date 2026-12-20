@@ -23,6 +23,7 @@ export function Switch({ checked, onToggle, disabled, ariaLabel }: SwitchProps) 
 interface SettingToggleRowProps {
   title: string;
   description?: string;
+  warning?: string;
   checked: boolean;
   onToggle: () => void;
   disabled?: boolean;
@@ -33,6 +34,7 @@ interface SettingToggleRowProps {
 export function SettingToggleRow({
   title,
   description,
+  warning,
   checked,
   onToggle,
   disabled,
@@ -41,12 +43,19 @@ export function SettingToggleRow({
 }: SettingToggleRowProps) {
   return (
     <div className={`${className} flex items-center justify-between gap-4`}>
-      {description ? (
+      {description || warning ? (
         <div className="min-w-0">
           <div className={titleClassName}>{title}</div>
-          <div className="text-[11px] mt-0.5" style={{ color: 'var(--hc-text-subtle)' }}>
-            {description}
-          </div>
+          {description && (
+            <div className="text-[11px] mt-0.5" style={{ color: 'var(--hc-text-subtle)' }}>
+              {description}
+            </div>
+          )}
+          {warning && (
+            <div className="text-[11px] mt-0.5" style={{ color: 'var(--hc-warning)' }}>
+              {warning}
+            </div>
+          )}
         </div>
       ) : (
         <span className={titleClassName}>{title}</span>

@@ -43,7 +43,7 @@ export function formatLinkBadge(kind: LinkKind | null | undefined): string {
 
 export const api = {
   isDebugMode: () => invoke<boolean>('is_debug_mode'),
-  takePendingUiAction: () => invoke<string | null>('take_pending_ui_action'),
+  viewerPositionSupported: () => invoke<boolean>('viewer_position_supported'),
   getConfig: () => invoke<AppConfig>('get_config'),
   saveConfig: (cfg: AppConfig) => invoke<AppConfig>('save_config', { cfg }),
   setBackgroundBlur: (enabled: boolean) =>

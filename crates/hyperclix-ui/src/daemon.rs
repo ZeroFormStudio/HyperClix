@@ -181,32 +181,51 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
         }
         signals::UI_ACTION_REQUESTED => {
             if let Ok(action) = signal.body().deserialize::<String>() {
-                handle_ui_action(app, action).await;
+                dispatch_ui_action(app, &action).await;
             }
         }
         _ => {}
     }
 }
 
-async fn handle_ui_action(app: &AppHandle, action: String) {
+/// Show and focus the main application window, creating it on demand if closed or deferred.
+pub(crate) fn show_main_window(app: &AppHandle) -> bool {
     if let Some(main_win) = app.get_webview_window("main") {
         let _ = main_win.unminimize();
         let _ = main_win.show();
         let _ = main_win.set_focus();
-        let _ = app.emit(events::UI_ACTION, action);
-        return;
+        return true;
     }
-    if let Some(win_cfg) = app.config().app.windows.first() {
-        if action != actions::SHOW
-            && let Some(state) = app.try_state::<crate::commands::UiState>()
-        {
-            *state.pending_ui_action.lock().await = Some(action);
-        }
-        if let Ok(win) =
-            tauri::WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build())
-        {
+    let Some(win_cfg) = app.config().app.windows.first() else {
+        return false;
+    };
+    match tauri::WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build()) {
+        Ok(win) => {
             let _ = win.show();
             let _ = win.set_focus();
+            true
+        }
+        Err(err) => {
+            tracing::error!("[ui] failed to build main window: {err:#}");
+            false
+        }
+    }
+}
+
+/// Route a UI action without opening or raising the main window unless explicitly requested.
+pub(crate) async fn dispatch_ui_action(app: &AppHandle, action: &str) {
+    match action {
+        actions::SHOW => {
+            show_main_window(app);
+        }
+        actions::OPEN_DESKTOP => {
+            if let Err(err) = crate::commands::open_desktop_for_app(app).await {
+                tracing::warn!("[ui] tray open_desktop failed: {err}");
+                let _ = app.emit(events::ERROR, err);
+            }
+        }
+        other => {
+            tracing::debug!("[ui] ignoring unhandled background UI action: {other}");
         }
     }
 }

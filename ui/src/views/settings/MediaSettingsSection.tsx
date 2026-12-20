@@ -1,4 +1,5 @@
-import type { AppConfig } from '../../lib/api';
+import { useEffect, useState } from 'react';
+import { api, type AppConfig } from '../../lib/api';
 import { SettingToggleRow } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
 
@@ -12,6 +13,23 @@ export function MediaSettingsSection({
   onSaveConfig,
 }: MediaSettingsSectionProps) {
   const { t } = useI18n();
+  const [positionSupported, setPositionSupported] = useState<boolean | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .viewerPositionSupported()
+      .then((ok) => {
+        if (!cancelled) setPositionSupported(ok);
+      })
+      .catch(() => {
+        if (!cancelled) setPositionSupported(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const toggle = (
     key:
       | 'auto_connect_on_boot'
@@ -19,6 +37,7 @@ export function MediaSettingsSection({
       | 'auto_enable_clipboard'
       | 'auto_enable_calling'
       | 'auto_open_phone_mirror'
+      | 'remember_viewer_position'
       | 'viewer_right_click_back'
       | 'hw_decode_enabled'
       | 'audio_enabled',
@@ -54,6 +73,17 @@ export function MediaSettingsSection({
           title={t('settings.autoMirror')}
           checked={config.auto_open_phone_mirror}
           onToggle={() => toggle('auto_open_phone_mirror')}
+        />
+        <SettingToggleRow
+          title={t('settings.rememberViewerPosition')}
+          description={t('settings.rememberViewerPositionHint')}
+          warning={
+            positionSupported === false
+              ? t('settings.rememberViewerPositionWaylandHint')
+              : undefined
+          }
+          checked={config.remember_viewer_position}
+          onToggle={() => toggle('remember_viewer_position')}
         />
         <SettingToggleRow
           title={t('settings.rightClickBack')}

@@ -27,7 +27,6 @@ pub(crate) struct UiState {
     pub forwarder_started: AtomicBool,
     pub video: Arc<VideoServer>,
     pub config: Mutex<AppConfig>,
-    pub pending_ui_action: Mutex<Option<String>>,
 }
 
 impl UiState {
