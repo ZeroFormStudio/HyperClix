@@ -153,7 +153,7 @@ jobs:
           Description: Open-source Linux cross-device interconnect client
            HyperClix provides LAN/BLE/Wi-Fi Direct connectivity, screen mirroring,
            standalone app windows, MiShare file transfer, clipboard sync, app relay,
-           and virtual webcam streaming for Linux desktops.
+           cross-device calling, and virtual webcam streaming for Linux desktops.
           EOF
 
           cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'

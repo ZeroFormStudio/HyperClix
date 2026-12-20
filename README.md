@@ -27,6 +27,7 @@ An independent, open-source Linux cross-device interconnect client compatible wi
 | **Screen Mirror & Standalone App Windows** | H.264/HEVC VA-API hardware decoding (one-click switch to software decode in Settings) + zero-copy WebGL2 YUV rendering, keyboard/mouse & CJK IME input, file drag-and-drop, independent local viewer volume (muted by default), and resizable standalone app windows that preserve phone-native DPI |
 | **Cross-Device Clipboard** | Background bidirectional sync (text, HTML, images, files) inside `hyperclixd`, automatically supporting Wayland (`ext-data-control-v1` / `zwlr-data-control-v1`) and X11 / Ubuntu GNOME XWayland (`XFixes`) |
 | **App Relay** | Tracks the phone's active relay state for one-click handoff to standalone app windows, browser URLs, and documents |
+| **Cross-Device Calling** | Answer, decline, hold/resume, mute, transfer back to phone, or place cellular calls from Linux over LAN, with interactive desktop incoming-call notifications (`org.freedesktop.Notifications`) and full-duplex 16 kHz PipeWire audio (`DistAudio` WFD RTSP/RTP + AES-128-ECB) |
 | **Phone Camera & Virtual Webcam** | Wireless preview of front/rear phone cameras with optional native PipeWire virtual webcam output |
 | **Background Daemon & System Tray** | `hyperclixd` (Session D-Bus + `OwnedFd` raw stream handoff + `StatusNotifierItem` tray) + `hyperclix-p2pd` (non-root capability sandbox + Polkit + `rtnetlink` + `dhcproto`); closing the main UI frees WebKit/GPU memory while keeping background connectivity alive |
 | **Modern Desktop Client** | Thin Tauri 2 + React 19 + Tailwind v4 UI with first-run setup wizard, community-extensible i18n (`ui/src/locales/*.json`), light/dark themes, expandable per-app window size editor, unified real-time `daemon` + `ui` Logs viewer with live capture-level switching, version mismatch & update checks, and standalone WebGL2 viewer windows |
@@ -76,12 +77,12 @@ An independent, open-source Linux cross-device interconnect client compatible wi
 
 HyperClix uses a layered Rust workspace with strict privilege separation so all primary application logic runs as a regular unprivileged user:
 
-- **`crates/hyperclix-proto`**: Wire-level `.proto` (`prost`) schemas and low-level framing (Lyra / Auth / Mirror / Camera / Clipboard / MiShare) with zero networking or media dependencies.
-- **`crates/hyperclix-media`**: WFD RTSP/RTP bridge and optional `libav` (VA-API hardware decode first, zero-`sws_scale` NV12/YUV420P planar output) / ALSA / PipeWire playback pipeline (`decode` feature).
+- **`crates/hyperclix-proto`**: Wire-level `.proto` (`prost`) schemas and low-level framing (Lyra / Auth / Mirror / Camera / Calling / Clipboard / MiShare) with zero networking or media dependencies.
+- **`crates/hyperclix-media`**: Interface-bound (`SO_BINDTODEVICE`) LAN/P2P socket helpers, WFD RTSP/RTP bridge, full-duplex PipeWire call audio (`call-audio` feature), and optional `libav` (VA-API hardware decode first, zero-`sws_scale` NV12/YUV420P planar output) / ALSA / PipeWire playback pipeline (`decode` feature).
 - **`crates/hyperclix-ipc`**: `xyz.zeroform.HyperClix` D-Bus contract, DTOs, and lightweight `DaemonClient`.
-- **`crates/hyperclix-core`**: Multi-account identity & certificates, transports (LAN KCP / pairing-free BLE L2CAP ATT / Wi-Fi Direct), session state machine, and all interconnect features (no FFmpeg or ALSA dependency).
+- **`crates/hyperclix-core`**: Multi-account identity & certificates, transports (LAN KCP / pairing-free BLE L2CAP ATT / Wi-Fi Direct), session state machine, and all interconnect features including cross-device calling (no FFmpeg or ALSA dependency).
 - **`crates/hyperclixd`** (`systemd --user` daemon):
-  - Owns Session D-Bus name `xyz.zeroform.HyperClix.Daemon` (`/xyz/zeroform/HyperClix/Daemon`), managing accounts, sessions, Wayland/X11 clipboard bridge, system tray (`ksni` `StatusNotifierItem`), MiShare, relay, unified log streaming, and media sessions (no FFmpeg / ALSA / GTK / WebKit dependencies).
+  - Owns Session D-Bus name `xyz.zeroform.HyperClix.Daemon` (`/xyz/zeroform/HyperClix/Daemon`), managing accounts, sessions, Wayland/X11 clipboard bridge, cross-device calling with interactive incoming-call notifications, system tray (`ksni` `StatusNotifierItem`), MiShare, relay, unified log streaming, and media sessions (no FFmpeg / ALSA / GTK / WebKit dependencies).
   - Streams raw compressed MPEG-TS / H.264 / HEVC over Unix `socketpair` + D-Bus SCM_RIGHTS `OwnedFd` to the frontend, automatically reclaiming streams if a viewer window closes or crashes; stays running in the background after the main window is closed.
 - **`crates/hyperclix-p2pd`** (System D-Bus non-root capability sandbox, on-demand activation, auto-exit when idle, zero `core` / OpenSSL / FFmpeg dependencies):
   - Runs as dedicated unprivileged system user `hyperclix-p2p` with only `CAP_NET_ADMIN` + `CAP_NET_RAW`, hardened via `ProtectSystem=strict`, `ProtectHome=yes`, and `NoNewPrivileges=yes`.
@@ -113,7 +114,7 @@ Supports **Wayland and X11 Linux desktops** (KDE Plasma, GNOME / Ubuntu, Sway, H
 - **Bluetooth discovery**: BlueZ (`bluetoothd`)
 - **Concurrent Wi-Fi Direct**: `iw`, `wpa_supplicant`, `wpa_cli` (`pkexec` needed when running uninstalled from source)
 - **Hardware video decoding (recommended)**: VA-API driver (AMD/Intel iGPU or Mesa VA-API; falls back to CPU decode automatically)
-- **Virtual webcam (optional)**: PipeWire (`Video/Source` camera node, no kernel module required)
+- **Virtual webcam & call audio (optional)**: PipeWire (native `Video/Source` camera node without kernel modules, plus full-duplex voice call speaker/microphone audio)
 
 ---
 

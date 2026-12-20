@@ -27,6 +27,7 @@
 | **妙享桌面 & 独立应用窗口** | H.264/HEVC VA-API 硬件解码（支持设置页一键切换软解）+ WebGL2 零拷贝 YUV 渲染、键鼠与中文 IME 输入、文件拖入、本机独立投屏音量（默认静音）、独立 App 窗口自由拖拽调整画布尺寸（保持手机原生 DPI） |
 | **跨设备剪贴板** | `hyperclixd` 后台双向同步（文本、HTML、图片、文件），自动适配 Wayland (`ext-data-control-v1` / `zwlr-data-control-v1`) 与 X11 / Ubuntu GNOME XWayland (`XFixes`) |
 | **应用接力（App Relay）** | 监听手机当前接力状态，支持一键接力打开独立 App 窗口、浏览器 URL 与文档 |
+| **跨设备通话** | 通过局域网在 Linux 接听、拒接、保持/恢复、麦克风静音、切回手机及直接拨打手机蜂窝电话；支持带「接听 / 拒接」按钮的桌面来电通知（`org.freedesktop.Notifications`）与基于 PipeWire 的全双工 16 kHz 语音通话（`DistAudio` WFD RTSP/RTP + AES-128-ECB） |
 | **手机相机 & 虚拟摄像头** | 无线预览手机前后摄，支持原生 PipeWire 虚拟摄像头输出 |
 | **后台守护与系统托盘** | `hyperclixd`（Session D-Bus + `OwnedFd` 原始码流 + `StatusNotifierItem` 托盘）+ `hyperclix-p2pd`（非 root 能力沙盒 + Polkit + `rtnetlink` + `dhcproto`），关闭主界面后释放 WebKit/GPU 内存并保持后台互联 |
 | **现代桌面客户端** | Tauri 2 + React 19 + Tailwind v4 薄客户端，提供首次启动引导向导、多语言界面（`ui/src/locales/*.json`，支持社区翻译扩展）、深浅双色主题、可展开编辑的独立应用窗口尺寸记忆、统一实时 `daemon` + `ui` 日志查看与动态调级、版本校验与手动检查更新、配置持久化及独立 WebGL2 投屏/相机窗口 |
@@ -76,12 +77,12 @@
 
 项目采用分层 Rust Workspace 与最小权限分离设计，主业务进程以普通用户权限运行：
 
-- **`crates/hyperclix-proto`**：冻结的 `.proto`（`prost`）线协议与底层分帧定义（Lyra / Auth / Mirror / Camera / Clipboard / MiShare），零网络与媒体依赖。
-- **`crates/hyperclix-media`**：WFD RTSP/RTP 桥接与可选的 `libav`（VA-API 硬件解码优先、零 `sws_scale` NV12/YUV420P 平面输出）/ ALSA / PipeWire 播放管线（`decode` feature）。
+- **`crates/hyperclix-proto`**：冻结的 `.proto`（`prost`）线协议与底层分帧定义（Lyra / Auth / Mirror / Camera / Calling / Clipboard / MiShare），零网络与媒体依赖。
+- **`crates/hyperclix-media`**：`SO_BINDTODEVICE` 网卡绑定套接字工具、WFD RTSP/RTP 桥接、PipeWire 全双工通话音频（`call-audio` feature），以及可选的 `libav`（VA-API 硬件解码优先、零 `sws_scale` NV12/YUV420P 平面输出）/ ALSA / PipeWire 播放管线（`decode` feature）。
 - **`crates/hyperclix-ipc`**：`xyz.zeroform.HyperClix` D-Bus 契约、DTO 与 `DaemonClient`（极轻依赖，供前端与工具共用）。
-- **`crates/hyperclix-core`**：多账号身份与证书、网络传输（LAN KCP / 无配对 BLE L2CAP ATT / Wi-Fi Direct）、会话状态机与全部互联业务（不链接 FFmpeg / ALSA）。
+- **`crates/hyperclix-core`**：多账号身份与证书、网络传输（LAN KCP / 无配对 BLE L2CAP ATT / Wi-Fi Direct）、会话状态机与全部互联业务（含跨设备通话，不链接 FFmpeg / ALSA）。
 - **`crates/hyperclixd`**（`systemd --user` 用户态守护进程）：
-  - 声明 Session D-Bus 名称 `xyz.zeroform.HyperClix.Daemon`（`/xyz/zeroform/HyperClix/Daemon`），统一管理账号、会话、Wayland/X11 剪贴板桥接、系统托盘（`ksni` `StatusNotifierItem`）、互传、接力、统一日志推送与音视频会话（不链接 FFmpeg / ALSA / GTK / WebKit）。
+  - 声明 Session D-Bus 名称 `xyz.zeroform.HyperClix.Daemon`（`/xyz/zeroform/HyperClix/Daemon`），统一管理账号、会话、Wayland/X11 剪贴板桥接、跨设备通话与交互式来电桌面通知、系统托盘（`ksni` `StatusNotifierItem`）、互传、接力、统一日志推送与音视频会话（不链接 FFmpeg / ALSA / GTK / WebKit）。
   - 通过 Unix `socketpair` + D-Bus SCM_RIGHTS `OwnedFd` 向前端直传原始 MPEG-TS / H.264 / HEVC 压缩码流，前端关窗或崩溃自动回收通道；关闭主 UI 后守护进程与托盘继续驻留后台。
 - **`crates/hyperclix-p2pd`**（System D-Bus 非 root 能力沙盒，按需激活、用完即退，零 `core` / OpenSSL / FFmpeg 依赖）：
   - 以专用无特权系统用户 `hyperclix-p2p` 运行，仅保留 `CAP_NET_ADMIN` + `CAP_NET_RAW`，并启用 `ProtectSystem=strict`、`ProtectHome=yes`、`NoNewPrivileges=yes`。
@@ -113,7 +114,7 @@
 - **蓝牙发现**：BlueZ（`bluetoothd`）
 - **并发 Wi-Fi Direct**：`iw`、`wpa_supplicant`、`wpa_cli`（开发模式未安装系统服务时需 `pkexec`）
 - **硬件视频解码（推荐）**：VA-API 驱动（AMD/Intel 核显或 Mesa VA-API，不可用时自动回退软件解码）
-- **虚拟摄像头（可选）**：PipeWire（原生 `Video/Source` 虚拟摄像头节点，无需加载内核模块）
+- **虚拟摄像头与通话音频（可选）**：PipeWire（原生 `Video/Source` 虚拟摄像头节点，无需加载内核模块；同时提供跨设备通话全双工扬声器/麦克风音频）
 
 ---
 
