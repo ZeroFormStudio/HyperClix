@@ -189,6 +189,10 @@ pub(crate) async fn launch_viewer_window(
     let monitor = active_monitor_metrics(app, None);
     let (width, height) = compute_initial_window_size(video_w, video_h, monitor);
     let restored_pos = resolve_saved_viewer_position(app, window_key, width, height).await;
+    let floating = match app.try_state::<UiState>() {
+        Some(state) => state.config.lock().await.floating_viewer_window,
+        None => true,
+    };
     if let Err(err) = spawn_viewer_window(
         app,
         video.clone(),
@@ -199,6 +203,7 @@ pub(crate) async fn launch_viewer_window(
             width,
             height,
             restored_pos,
+            floating,
         },
     ) {
         video.close_stream(&bootstrap.stream_id).await;
@@ -324,6 +329,7 @@ struct ViewerWindowSpec<'a> {
     width: f64,
     height: f64,
     restored_pos: Option<(f64, f64)>,
+    floating: bool,
 }
 
 fn spawn_viewer_window(
@@ -338,6 +344,7 @@ fn spawn_viewer_window(
         width,
         height,
         restored_pos,
+        floating,
     } = spec;
     let label = format!("viewer-{stream_id}");
     if let Some(existing) = app.get_webview_window(&label) {
@@ -365,7 +372,8 @@ fn spawn_viewer_window(
     // when the main window is actively visible. Skip when `main` is absent/hidden/minimized
     // so tray-launched viewers never pull the main window into view.
     #[cfg(target_os = "linux")]
-    if is_wayland_session()
+    if floating
+        && is_wayland_session()
         && let Some(main_win) = app.get_webview_window("main")
         && main_win.is_visible().unwrap_or(false)
         && !main_win.is_minimized().unwrap_or(false)
@@ -374,6 +382,8 @@ fn spawn_viewer_window(
             .transient_for(&main_win)
             .map_err(|e| format!("{e:#}"))?;
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = floating;
 
     let win = builder.build().map_err(|e| format!("{e:#}"))?;
     if let Some((x, y)) = restored_pos {

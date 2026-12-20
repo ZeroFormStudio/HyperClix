@@ -192,6 +192,8 @@
   "settings.rememberViewerPosition": "Remember last viewer window position",
   "settings.rememberViewerPositionHint": "Automatically reopen mirror, app, and camera windows at their previous screen position",
   "settings.rememberViewerPositionWaylandHint": "Native Wayland does not allow apps to read or place window coordinates; applies on X11 / XWayland sessions",
+  "settings.floatingViewerWindow": "Float viewer windows by default",
+  "settings.floatingViewerWindowHint": "Request floating placement on Wayland tiling compositors",
   "settings.rightClickBack": "Map right-click to Android Back in viewer",
   "settings.hwDecode": "Hardware Video Decoding (VA-API)",
   "settings.hwDecodeHint": "Disable to use CPU software decoding (applies on next viewer open)",

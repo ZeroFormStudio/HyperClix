@@ -20,6 +20,10 @@ viewer_right_click_back: boolean,
  */
 remember_viewer_position: boolean, 
 /**
+ * Declare viewer windows as floating via Wayland `transient_for` by default.
+ */
+floating_viewer_window: boolean, 
+/**
  * Preferred non-zero viewer playback gain (`1000..=10000`) restored on unmute (new windows always start muted at 0).
  */
 viewer_volume_bp: number, 

@@ -38,6 +38,7 @@ export function MediaSettingsSection({
       | 'auto_enable_calling'
       | 'auto_open_phone_mirror'
       | 'remember_viewer_position'
+      | 'floating_viewer_window'
       | 'viewer_right_click_back'
       | 'hw_decode_enabled'
       | 'audio_enabled',
@@ -84,6 +85,12 @@ export function MediaSettingsSection({
           }
           checked={config.remember_viewer_position}
           onToggle={() => toggle('remember_viewer_position')}
+        />
+        <SettingToggleRow
+          title={t('settings.floatingViewerWindow')}
+          description={t('settings.floatingViewerWindowHint')}
+          checked={config.floating_viewer_window}
+          onToggle={() => toggle('floating_viewer_window')}
         />
         <SettingToggleRow
           title={t('settings.rightClickBack')}

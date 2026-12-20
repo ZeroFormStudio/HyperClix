@@ -192,6 +192,8 @@
   "settings.rememberViewerPosition": "记住投屏窗口上次打开位置",
   "settings.rememberViewerPositionHint": "重新打开投屏、独立应用或相机窗口时自动恢复上次关闭时的屏幕位置",
   "settings.rememberViewerPositionWaylandHint": "原生 Wayland 协议禁止应用读取或指定窗口坐标，此设置仅在 X11 / XWayland 会话下生效",
+  "settings.floatingViewerWindow": "投屏窗口默认声明为浮动",
+  "settings.floatingViewerWindowHint": "开启后在 Wayland 平铺桌面中默认以浮动窗口打开",
   "settings.rightClickBack": "投屏右键映射为安卓返回键",
   "settings.hwDecode": "视频投屏硬件加速 (VA-API)",
   "settings.hwDecodeHint": "关闭后改用 CPU 软件解码，下次打开投屏或相机时生效",

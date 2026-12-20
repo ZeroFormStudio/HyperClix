@@ -34,6 +34,8 @@ pub(crate) struct AppConfig {
     pub viewer_right_click_back: bool,
     /// Automatically remember and restore viewer window screen positions (X11 / XWayland).
     pub remember_viewer_position: bool,
+    /// Declare viewer windows as floating via Wayland `transient_for` by default.
+    pub floating_viewer_window: bool,
     /// Preferred non-zero viewer playback gain (`1000..=10000`) restored on unmute (new windows always start muted at 0).
     pub viewer_volume_bp: u32,
     /// Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
@@ -60,6 +62,7 @@ impl Default for AppConfig {
             virtual_camera_name: hyperclix_media::DEFAULT_VIRTUAL_CAMERA_NAME.into(),
             viewer_right_click_back: false,
             remember_viewer_position: true,
+            floating_viewer_window: true,
             viewer_volume_bp: 5000,
             app_window_sizes: BTreeMap::new(),
             viewer_window_positions: BTreeMap::new(),
