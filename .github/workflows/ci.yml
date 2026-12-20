@@ -111,8 +111,12 @@ jobs:
         run: cargo test -p hyperclix-ipc --features flatpak
       - name: Enforce daemon dependency boundaries
         run: |
-          if cargo tree -p hyperclixd -p hyperclix-p2pd | rg -i 'ffmpeg|alsa|pipewire|gtk|webkit|tauri|xcb'; then
-            echo "Forbidden media/GUI/xcb dependency leaked into daemon crates" >&2
+          if cargo tree -p hyperclixd | rg -i 'ffmpeg|alsa|gtk|webkit|tauri|xcb'; then
+            echo "Forbidden media/GUI/xcb dependency leaked into hyperclixd" >&2
+            exit 1
+          fi
+          if cargo tree -p hyperclix-p2pd | rg -i 'ffmpeg|alsa|pipewire|gtk|webkit|tauri|xcb'; then
+            echo "Forbidden media/GUI/xcb dependency leaked into hyperclix-p2pd" >&2
             exit 1
           fi
       - name: Enforce zero #[allow(...)] attributes

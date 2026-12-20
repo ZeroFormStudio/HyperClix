@@ -343,4 +343,27 @@ impl HyperClixDaemon {
     ) -> fdo::Result<(String, OwnedFd)> {
         self.open_camera_stream(camera_id, width, height).await
     }
+
+    pub(super) async fn require_calling(&self) -> fdo::Result<hyperclix_core::calling::CallController> {
+        self.state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .and_then(|a| a.calling.clone())
+            .ok_or_else(|| fdo::Error::Failed("cross-device calling is not enabled".into()))
+    }
+
+    pub(super) async fn handle_get_active_call(&self) -> fdo::Result<String> {
+        let dto = self
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .and_then(|a| a.calling.as_ref())
+            .and_then(|c| c.current())
+            .map(|snap| crate::state::call_snapshot_to_dto(&snap));
+        serde_json::to_string(&dto).map_err(dbus_err)
+    }
 }

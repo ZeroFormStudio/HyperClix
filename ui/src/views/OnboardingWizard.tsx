@@ -9,6 +9,7 @@ import {
 } from '../lib/api';
 import { WindowControls } from '../components/WindowControls';
 import { useI18n } from '../lib/i18n';
+import { resolveLanInterface } from '../store/appStore';
 import { StepIndicator } from './onboarding/StepIndicator';
 import { PreferencesStep } from './onboarding/PreferencesStep';
 import { AccountStep } from './onboarding/AccountStep';
@@ -42,9 +43,9 @@ export function OnboardingWizard({
   const [receivedDir, setReceivedDir] = useState(config.received_dir);
   const [theme, setTheme] = useState<AppConfig['theme']>(config.theme);
   const [lanIp, setLanIp] = useState(
-    config.preferred_lan_ip && interfaces.some((i) => i.address === config.preferred_lan_ip)
-      ? config.preferred_lan_ip
-      : interfaces[0]?.address ?? '',
+    () =>
+      resolveLanInterface(interfaces, config.preferred_lan_iface, config.preferred_lan_ip)
+        ?.address ?? '',
   );
   const [wifiIface, setWifiIface] = useState(
     config.preferred_wifi_iface && wifiInterfaces.includes(config.preferred_wifi_iface)
@@ -124,6 +125,7 @@ export function OnboardingWizard({
       ...config,
       device_name: deviceName.trim() || 'Linux PC',
       received_dir: receivedDir.trim(),
+      preferred_lan_iface: interfaces.find((i) => i.address === lanIp)?.name ?? '',
       preferred_lan_ip: lanIp,
       preferred_wifi_iface: wifiIface,
       theme,

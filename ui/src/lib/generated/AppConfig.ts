@@ -22,7 +22,7 @@ viewer_volume_bp: number,
 /**
  * Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
  */
-app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, device_name: string, preferred_wifi_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, 
+app_window_sizes: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, device_name: string, preferred_wifi_iface: string, preferred_lan_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_enable_calling: boolean, 
 /**
  * Automatically reconnect to `last_device` when `hyperclixd` starts.
  */

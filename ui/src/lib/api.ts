@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AccountSummary,
+  ActiveCallDto,
   AppConfig,
   AppVersionInfo,
   AutostartStatus,
@@ -134,6 +135,17 @@ export const api = {
   getRelayState: () => invoke<RelayStateDto>('get_relay_state'),
   openRelay: () => invoke<RelayOpenResult>('open_relay'),
   listApps: () => invoke<PhoneAppUiDto[]>('list_apps'),
+
+  setCallingEnabled: (enabled: boolean) => invoke<void>('set_calling_enabled', { enabled }),
+  getActiveCall: () => invoke<ActiveCallDto | null>('get_active_call'),
+  answerCall: () => invoke<void>('answer_call'),
+  rejectCall: () => invoke<void>('reject_call'),
+  hangupCall: () => invoke<void>('hangup_call'),
+  holdCall: (hold: boolean) => invoke<void>('hold_call', { hold }),
+  silenceCall: () => invoke<void>('silence_call'),
+  setCallMicMuted: (muted: boolean) => invoke<void>('set_call_mic_muted', { muted }),
+  transferCallToPhone: () => invoke<void>('transfer_call_to_phone'),
+  dialNumber: (number: string) => invoke<void>('dial_number', { number }),
 
   openDesktopViewer: () => invoke<ViewerBootstrap>('open_desktop_viewer'),
   attachScreenViewer: () => invoke<ViewerBootstrap>('attach_screen_viewer'),

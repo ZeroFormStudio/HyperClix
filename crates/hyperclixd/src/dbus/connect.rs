@@ -331,7 +331,8 @@ impl HyperClixDaemon {
         wifi_iface: &str,
     ) -> (String, String, String) {
         let settings = self.state.lock().await.settings.clone();
-        let effective_local_ip = fallback_trimmed(local_ip, &settings.preferred_lan_ip);
+        let effective_local_ip =
+            fallback_trimmed(local_ip, &resolve_preferred_lan_ip(&settings));
         let effective_name =
             resolve_device_name(&fallback_trimmed(device_name, &settings.device_name));
         let effective_wifi = fallback_trimmed(wifi_iface, &settings.preferred_wifi_iface);
@@ -357,11 +358,12 @@ impl HyperClixDaemon {
             .await
             .map_err(dbus_err)?;
         guard.finish().await;
-        let (auto_relay, auto_clipboard) = {
+        let (auto_relay, auto_clipboard, auto_calling) = {
             let st = self.state.lock().await;
             (
                 st.settings.auto_enable_relay,
                 st.settings.auto_enable_clipboard,
+                st.settings.auto_enable_calling,
             )
         };
         if auto_relay && let Err(err) = self.apply_relay_enabled(true).await {
@@ -369,6 +371,9 @@ impl HyperClixDaemon {
         }
         if auto_clipboard && let Err(err) = self.apply_clipboard_enabled(true).await {
             tracing::warn!("[hyperclixd] auto-enable clipboard after connect failed: {err:#}");
+        }
+        if auto_calling && let Err(err) = self.apply_calling_enabled(true).await {
+            tracing::warn!("[hyperclixd] auto-enable calling after connect failed: {err:#}");
         }
         let summary = self.build_session_summary().await;
         serde_json::to_string(&summary).map_err(dbus_err)
@@ -439,6 +444,18 @@ async fn prepare_upgrader_cancellable(
         _ = wait_cancelled(cancelled) => Err(fdo::Error::Failed("connection cancelled".into())),
         res = prepare_optional_upgrader(account, wifi_iface) => Ok(res),
     }
+}
+
+/// Resolve the live IPv4 of `preferred_lan_iface`, falling back to legacy `preferred_lan_ip`.
+pub(crate) fn resolve_preferred_lan_ip(settings: &hyperclix_ipc::DaemonSettings) -> String {
+    let iface_name = settings.preferred_lan_iface.trim();
+    if !iface_name.is_empty()
+        && let Ok(ifaces) = discovery::interfaces()
+        && let Some(found) = ifaces.into_iter().find(|i| i.name == iface_name)
+    {
+        return found.address.to_string();
+    }
+    settings.preferred_lan_ip.trim().to_owned()
 }
 
 fn connect_options(name: &str, upgrader: Option<&UpgradeClient>) -> ConnectOptions {

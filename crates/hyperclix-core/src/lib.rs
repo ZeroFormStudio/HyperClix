@@ -28,7 +28,7 @@ pub mod proximity {
 pub const DEFAULT_DEVICE_NAME: &str = "Linux PC";
 
 pub use crate::common::{Error, Result, logging, paths};
-pub use crate::features::{apps, camera, clipboard, desktop, mishare, relay};
+pub use crate::features::{apps, calling, camera, clipboard, desktop, mishare, relay};
 pub use crate::identity::{
     Account, AccountRecord, AccountStore, Credentials, DeviceProfile, QrLogin, ServiceRegion,
 };

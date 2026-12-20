@@ -109,6 +109,7 @@ impl Session {
             endpoint.ip
         );
         let region = options.build_region.clone().unwrap_or_default();
+        let calling_enabled = AtomicBool::new(options.publish_calling);
         let session = Self {
             inner: Arc::new(SessionInner {
                 log_id,
@@ -127,6 +128,7 @@ impl Session {
                 peer_services: Mutex::new(BTreeMap::new()),
                 region: Mutex::new(region),
                 cast: Arc::new(CastPool::default()),
+                calling_enabled,
                 extensions: Mutex::new(HashMap::new()),
             }),
         };
@@ -849,6 +851,30 @@ impl Session {
         self.set_service("com.milink.service", "distributedHardware", Some(&[]))
             .await?;
         self.set_service("com.milink.service", "cameraCommand", Some(&[1, 1, 1, 1]))
+            .await?;
+        Ok(())
+    }
+    pub(crate) fn calling_enabled(&self) -> bool {
+        self.inner.calling_enabled.load(Ordering::Acquire)
+    }
+    pub(crate) fn device_name(&self) -> &str {
+        &self.inner.options.device_name
+    }
+    pub(crate) fn peer_name(&self) -> &str {
+        &self.inner.endpoint.name
+    }
+    /// Publish or withdraw the Lyra services required for cross-device calling.
+    pub async fn set_calling_services(&self, enabled: bool) -> Result<()> {
+        self.inner.calling_enabled.store(enabled, Ordering::Release);
+        let ver = crate::protocol::messages::calling::RELAY_SERVICE_VERSION;
+        let relay_data = enabled.then_some(ver.as_slice());
+        let empty = enabled.then_some(&[][..]);
+        self.set_service("com.windows.phone", "relayCall", relay_data)
+            .await?;
+        self.set_service("com.miui.audiomonitor", "DistAudioService", empty)
+            .await?;
+        let meta_ver = if enabled { [1u8, 0u8] } else { [0u8, 0u8] };
+        self.set_service("com.milink.service", "publicMetadataVersion", Some(&meta_ver))
             .await?;
         Ok(())
     }

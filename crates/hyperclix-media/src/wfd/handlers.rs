@@ -409,7 +409,7 @@ impl RtspState {
     }
 }
 
-pub(super) fn rtp_payload(packet: &[u8]) -> Result<&[u8]> {
+pub(crate) fn rtp_payload(packet: &[u8]) -> Result<&[u8]> {
     ensure!(
         packet.len() >= 12 && packet[0] >> 6 == 2,
         "invalid RTP header"

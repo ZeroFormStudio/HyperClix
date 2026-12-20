@@ -3,7 +3,7 @@ use crate::video_server::VideoServer;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use hyperclix_ipc::{
-    ClipboardContentDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
+    ActiveCallDto, ClipboardContentDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
     DAEMON_OBJECT_PATH, DaemonClient, LogEntryDto, RelayEventDto, ScreenConfigDto, SessionSummary,
     TransferEventDto, actions, events, process, signals,
 };
@@ -109,6 +109,7 @@ pub(crate) fn spawn_signal_forwarder(
                             *daemon_slot.lock().await = None;
                             video.close_all().await;
                             let _ = app.emit(events::SESSION_STATE, SessionSummary::disconnected());
+                            let _ = app.emit(events::CALL_STATE, Option::<ActiveCallDto>::None);
                         }
                         Some(Some(_)) => {}
                         None => break,
@@ -146,6 +147,9 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
         }
         signals::RELAY_EVENT => {
             forward_json_signal::<RelayEventDto>(app, signal, events::RELAY);
+        }
+        signals::CALL_STATE_CHANGED => {
+            forward_json_signal::<Option<ActiveCallDto>>(app, signal, events::CALL_STATE);
         }
         signals::ERROR_OCCURRED => {
             if let Ok(message) = signal.body().deserialize::<String>() {

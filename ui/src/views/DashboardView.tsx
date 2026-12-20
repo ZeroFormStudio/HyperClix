@@ -9,6 +9,7 @@ import { useAppStore } from '../store/appStore';
 import { ConnectionSetupCards } from './dashboard/ConnectionSetupCards';
 import { NearbyDiscoveryCard } from './dashboard/NearbyDiscoveryCard';
 import { ConnectedSessionCard } from './dashboard/ConnectedSessionCard';
+import { CallQuickCard } from './dashboard/CallQuickCard';
 import { QuickFeatureCards } from './dashboard/QuickFeatureCards';
 
 export function DashboardView() {
@@ -29,6 +30,7 @@ export function DashboardView() {
     connecting,
     receivedDir,
     relayState,
+    activeCall,
     clipboardHistory,
   } = useAppStore(
     useShallow((s) => ({
@@ -46,6 +48,7 @@ export function DashboardView() {
       connecting: s.connecting,
       receivedDir: s.receivedDir,
       relayState: s.relayState,
+      activeCall: s.activeCall,
       clipboardHistory: s.clipboardHistory,
     })),
   );
@@ -65,6 +68,8 @@ export function DashboardView() {
     openDesktop,
     openRelay,
     toggleClipboard,
+    toggleCalling,
+    dialNumber,
     sendFiles,
     openReceivedDir,
     setQrModalOpen,
@@ -232,6 +237,13 @@ export function DashboardView() {
           relayState={relayState}
           onOpenDesktop={() => void openDesktop()}
           onOpenRelay={() => void openRelay()}
+        />
+
+        <CallQuickCard
+          callingEnabled={session.calling_enabled}
+          hasActiveCall={Boolean(activeCall)}
+          onToggleCalling={toggleCalling}
+          onDial={dialNumber}
         />
 
         <QuickFeatureCards

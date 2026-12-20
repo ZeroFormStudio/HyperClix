@@ -6,18 +6,19 @@ use super::{
 use crate::Result;
 use anyhow::Context;
 use std::{
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, Ipv4Addr},
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
 use tokio::{
     io::AsyncReadExt,
-    net::{TcpSocket, TcpStream, UdpSocket},
+    net::{TcpStream, UdpSocket},
     sync::mpsc,
 };
 
 mod handlers;
-use handlers::{RtpState, RtspState, rtp_payload, wfd_capabilities};
+pub(crate) use handlers::rtp_payload;
+use handlers::{RtpState, RtspState, wfd_capabilities};
 
 /// Connect an RTSP TCP stream bound to `local_ip` (when specified) so traffic
 /// always traverses the intended P2P / station interface even with overlapping subnets.
@@ -27,11 +28,7 @@ pub(crate) async fn connect_tcp_bound(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let socket = TcpSocket::new_v4()?;
-    if !local_ip.is_unspecified() {
-        socket.bind(SocketAddr::from((local_ip, 0)))?;
-    }
-    let stream = tokio::time::timeout(timeout, socket.connect(SocketAddr::from((peer, port))))
+    let stream = tokio::time::timeout(timeout, crate::net::connect_tcp(local_ip, peer, port))
         .await
         .context("RTSP connection timed out")??;
     Ok(stream)

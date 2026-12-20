@@ -20,9 +20,11 @@ use tokio::task::JoinHandle;
 mod audio;
 #[cfg(feature = "decode")]
 mod audio_queue;
+pub mod call_audio;
 mod camera_ts;
 #[cfg(feature = "decode")]
 mod decode;
+pub mod net;
 #[cfg(feature = "decode")]
 mod pipewire;
 #[cfg(feature = "decode")]

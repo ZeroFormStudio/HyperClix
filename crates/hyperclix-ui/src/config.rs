@@ -86,8 +86,15 @@ fn load_config_from(path: &Path) -> AppConfig {
             return AppConfig::default();
         }
     };
-    match serde_json::from_str(&raw) {
-        Ok(cfg) => cfg,
+    match serde_json::from_str::<AppConfig>(&raw) {
+        Ok(mut cfg) => {
+            if migrate_preferred_lan_iface(&mut cfg)
+                && let Err(err) = save_config_to(path, &cfg)
+            {
+                tracing::debug!("[ui] silent LAN interface migration save skipped: {err:#}");
+            }
+            cfg
+        }
         Err(err) => {
             tracing::warn!(
                 "[ui] failed to parse config {}: {err}; using defaults",
@@ -122,6 +129,21 @@ fn save_config_to(path: &Path, cfg: &AppConfig) -> Result<()> {
         let _ = fs::remove_file(&tmp);
     }
     write_res
+}
+
+/// Silently upgrade legacy IP-only `preferred_lan_ip` configs to persist the interface name.
+fn migrate_preferred_lan_iface(cfg: &mut AppConfig) -> bool {
+    if !cfg.daemon.preferred_lan_iface.trim().is_empty() {
+        return false;
+    }
+    let Ok(ip) = cfg.daemon.preferred_lan_ip.trim().parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let Some(iface) = hyperclix_media::net::iface_for_ip(ip) else {
+        return false;
+    };
+    cfg.daemon.preferred_lan_iface = iface;
+    true
 }
 
 #[cfg(test)]
@@ -193,9 +215,11 @@ mod tests {
                 language: "zh-CN".into(),
                 device_name: "My Desktop".into(),
                 preferred_wifi_iface: String::new(),
+                preferred_lan_iface: String::new(),
                 preferred_lan_ip: String::new(),
                 auto_enable_clipboard: false,
                 auto_enable_relay: true,
+                auto_enable_calling: true,
                 auto_connect_on_boot: true,
                 last_device: None,
             }
@@ -210,5 +234,25 @@ mod tests {
         assert_eq!(serialized["received_flat"], false);
         assert_eq!(serialized["notify_on_receive"], false);
         assert_eq!(serialized["auto_connect_on_boot"], true);
+    }
+
+    #[test]
+    fn legacy_preferred_lan_ip_silently_migrates_to_iface_name() {
+        let dir = std::env::temp_dir().join(format!("hyperclix-mig-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("config.json");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&path, r#"{"preferred_lan_ip":"127.0.0.1"}"#).unwrap();
+
+        let loaded = load_config_from(&path);
+        assert!(!loaded.daemon.preferred_lan_iface.is_empty());
+        assert_eq!(loaded.daemon.preferred_lan_ip, "127.0.0.1");
+
+        let persisted: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            persisted["preferred_lan_iface"].as_str(),
+            Some(loaded.daemon.preferred_lan_iface.as_str())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -9,7 +9,6 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use std::{sync::Arc, time::Duration};
-use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, watch};
 
 impl UpgradeClient {
@@ -267,7 +266,7 @@ impl UpgradeClient {
             bail!("connection cancelled");
         }
 
-        let socket = match UdpSocket::bind((local_ip, 0))
+        let socket = match hyperclix_media::net::bind_udp(local_ip, 0)
             .await
             .context("bind secondary KCP local port")
         {

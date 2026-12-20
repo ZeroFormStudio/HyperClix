@@ -13,7 +13,7 @@ flatpak = ["hyperclix-ipc/flatpak"]
 [dependencies]
 hyperclix-proto.workspace = true
 hyperclix-ipc.workspace = true
-hyperclix-media = { path = "../hyperclix-media", default-features = false }
+hyperclix-media = { path = "../hyperclix-media", default-features = false, features = ["call-audio"] }
 
 anyhow.workspace = true
 tokio.workspace = true

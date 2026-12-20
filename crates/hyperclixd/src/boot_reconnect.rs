@@ -109,7 +109,8 @@ async fn try_connect_once(
     stop_rx: &watch::Receiver<bool>,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> bool {
-    let local_ip = settings.preferred_lan_ip.as_str();
+    let resolved_lan_ip = crate::dbus::resolve_preferred_lan_ip(settings);
+    let local_ip = resolved_lan_ip.as_str();
     let name = settings.device_name.as_str();
     let wifi = settings.preferred_wifi_iface.as_str();
 

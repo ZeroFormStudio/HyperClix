@@ -2,6 +2,7 @@
 // Do not edit manually.
 
 export type { AccountSummary } from './AccountSummary';
+export type { ActiveCallDto } from './ActiveCallDto';
 export type { AppConfig } from './AppConfig';
 export type { AppVersionInfo } from './AppVersionInfo';
 export type { AutostartStatus } from './AutostartStatus';

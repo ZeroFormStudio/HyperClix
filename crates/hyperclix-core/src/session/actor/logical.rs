@@ -4,7 +4,7 @@ use super::{LogicalConnection, PhysicalActor, UpgradeState};
 use crate::{
     Result,
     protocol::messages::{
-        camera::{CameraEnvelope, metadata_response},
+        camera::CameraEnvelope,
         device::{NetworkDevice, NetworkDeviceExt},
         lyra::{
             LogicalBody, LogicalEnvelope, LogicalFrame, LogicalSync, ServiceRequest,
@@ -18,7 +18,7 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use std::time::Duration;
-use tokio::{net::UdpSocket, sync::oneshot};
+use tokio::sync::oneshot;
 
 impl PhysicalActor {
     pub(super) fn start_logical(
@@ -291,13 +291,12 @@ impl PhysicalActor {
         c.trans_key = key.to_vec();
         ensure!(c.trans_key.len() == 32, "invalid PeerPort key length");
         let (local_ip, _) = self.route_for(c.physical);
-        let socket = UdpSocket::bind((local_ip, 0)).await?;
+        let socket = hyperclix_media::net::bind_udp(local_ip, 0).await?;
         let port = socket.local_addr()?.port();
         let channel = self.spawn_media(c, socket, None, c.sdk_id, true)?;
         if c.service == crate::protocol::service::CAMERA_METADATA {
             let channel = channel.clone();
-            let own_id = self.session.account().short_id();
-            let device_type = self.session.account().device_type as u64;
+            let session = self.session.clone();
             tokio::spawn(async move {
                 let mut events = channel.subscribe();
                 loop {
@@ -327,15 +326,19 @@ impl PhysicalActor {
                         }
                     };
                     let req_action = request.body.as_ref().map_or(0, |b| b.action());
-                    if req_action != 3 {
+                    let Some(response) = crate::session::device::hardware_metadata_reply(
+                        session.account(),
+                        session.device_name(),
+                        session.calling_enabled(),
+                        &request,
+                    ) else {
                         tracing::debug!(
                             target: "session",
                             "[session] reverse hardware ignored action={req_action} seq={}",
                             request.seq_id()
                         );
                         continue;
-                    }
-                    let response = metadata_response(&own_id, request.seq_id(), device_type, 4, 0);
+                    };
                     if let Err(error) = channel.send(&response).await {
                         tracing::warn!(
                             target: "session",
@@ -345,7 +348,7 @@ impl PhysicalActor {
                     }
                     tracing::info!(
                         target: "session",
-                        "[session] reverse hardware RESPONSE seq={} bytes={}",
+                        "[session] reverse hardware RESPONSE action={req_action} seq={} bytes={}",
                         request.seq_id(),
                         response.len()
                     );

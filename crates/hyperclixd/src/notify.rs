@@ -1,14 +1,19 @@
 //! Freedesktop desktop notifications via `notify-rust` (`zbus`) and `open`.
-use crate::i18n;
-use hyperclix_core::mishare::TransferSummary;
-use hyperclix_ipc::APP_ID;
+use crate::{i18n, state::HyperClixDaemon};
+use futures_util::StreamExt;
+use hyperclix_core::{
+    calling::{CallController, CallPhase},
+    mishare::TransferSummary,
+};
+use hyperclix_ipc::{APP_ID, actions};
 use notify_rust::{Hint, Notification, NotificationResponse};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     time::Duration,
 };
 use url::Url;
-use zbus::Connection;
+use zbus::{Connection, zvariant::Value};
 
 const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -255,5 +260,159 @@ fn format_bytes(bytes: u64) -> String {
         format!("{val:.1} {}", UNITS[idx])
     } else {
         format!("{val:.2} {}", UNITS[idx])
+    }
+}
+
+/// Spawn a critical desktop notification for an incoming phone call with Answer / Decline actions.
+///
+/// Uses the daemon's own `zbus::Connection` for both `Notify` and `ActionInvoked` so Wayland
+/// notification daemons (e.g. Noctalia, SwayNC, Plasma) that unicast `ActionInvoked` back to the
+/// caller's D-Bus unique name always deliver button clicks reliably.
+pub(crate) fn spawn_incoming_call(
+    locale: String,
+    caller: String,
+    device_name: String,
+    controller: CallController,
+    daemon: HyperClixDaemon,
+) {
+    tokio::spawn(send_incoming_call(
+        locale,
+        caller,
+        device_name,
+        controller,
+        daemon,
+    ));
+}
+
+async fn send_incoming_call(
+    locale: String,
+    caller: String,
+    device_name: String,
+    controller: CallController,
+    daemon: HyperClixDaemon,
+) {
+    let proxy = match zbus::Proxy::new(
+        &daemon.bus,
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+    )
+    .await
+    {
+        Ok(p) => p,
+        Err(err) => {
+            tracing::debug!("[hyperclixd] notification proxy failed: {err}");
+            return;
+        }
+    };
+    let Ok(action_stream) = proxy.receive_signal("ActionInvoked").await else {
+        return;
+    };
+    let Ok(closed_stream) = proxy.receive_signal("NotificationClosed").await else {
+        return;
+    };
+
+    let title = i18n::translate(&locale, "notify.incomingCallTitle");
+    let body = i18n::format(
+        &locale,
+        "notify.incomingCallBody",
+        &[("caller", &caller), ("device", &device_name)],
+    );
+    let answer_label = i18n::translate(&locale, "notify.answerCall");
+    let reject_label = i18n::translate(&locale, "notify.rejectCall");
+    let actions: Vec<&str> = vec!["answer", answer_label, "reject", reject_label];
+    let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+    hints.insert("desktop-entry", Value::from(APP_ID));
+    hints.insert("category", Value::from("call.incoming"));
+    hints.insert("urgency", Value::U8(2));
+
+    let id: u32 = match proxy
+        .call(
+            "Notify",
+            &("HyperClix", 0u32, APP_ID, title, body.as_str(), actions, hints, 0i32),
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            tracing::debug!("[hyperclixd] incoming call notification skipped: {err}");
+            return;
+        }
+    };
+
+    let chosen = wait_incoming_call_action(&proxy, id, action_stream, closed_stream, &controller).await;
+    tracing::info!("[hyperclixd] incoming call notification id={id} action={chosen:?}");
+    match chosen.as_deref() {
+        Some("answer") => {
+            if let Err(err) = controller.answer().await {
+                tracing::warn!("[hyperclixd] notification answer failed: {err:#}");
+            }
+        }
+        Some("reject") => {
+            if let Err(err) = controller.reject().await {
+                tracing::warn!("[hyperclixd] notification reject failed: {err:#}");
+            }
+        }
+        Some("default") => daemon.emit_ui_action(actions::SHOW).await,
+        _ => {}
+    }
+}
+
+async fn wait_incoming_call_action(
+    proxy: &zbus::Proxy<'_>,
+    id: u32,
+    mut action_stream: zbus::proxy::SignalStream<'_>,
+    mut closed_stream: zbus::proxy::SignalStream<'_>,
+    controller: &CallController,
+) -> Option<String> {
+    let mut rx = controller.subscribe();
+    let wait_stop = async {
+        while rx.changed().await.is_ok() {
+            if !rx
+                .borrow_and_update()
+                .as_ref()
+                .is_some_and(|c| c.phase == CallPhase::Ringing)
+            {
+                break;
+            }
+        }
+    };
+    tokio::pin!(wait_stop);
+    let timeout = tokio::time::sleep(Duration::from_secs(60));
+    tokio::pin!(timeout);
+    let mut close_grace: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(sig) = action_stream.next() => {
+                if let Ok((nid, key)) = sig.body().deserialize::<(u32, String)>()
+                    && nid == id
+                {
+                    return Some(key);
+                }
+            }
+            _ = &mut wait_stop => {
+                let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,)).await;
+                return None;
+            }
+            _ = &mut timeout => {
+                let _ = proxy.call::<_, _, ()>("CloseNotification", &(id,)).await;
+                return None;
+            }
+            Some(sig) = closed_stream.next(), if close_grace.is_none() => {
+                if let Ok((nid, _)) = sig.body().deserialize::<(u32, u32)>()
+                    && nid == id
+                {
+                    // Some notification daemons emit NotificationClosed right before ActionInvoked.
+                    close_grace = Some(Box::pin(tokio::time::sleep(Duration::from_millis(400))));
+                }
+            }
+            _ = async {
+                if let Some(sleep) = close_grace.as_mut() {
+                    sleep.await;
+                }
+            }, if close_grace.is_some() => return None,
+        }
     }
 }

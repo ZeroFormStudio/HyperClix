@@ -1,9 +1,9 @@
 //! Typed async Session D-Bus client for `hyperclixd` (`xyz.zeroform.HyperClix.Daemon`).
 use crate::{
-    AccountSummary, BleDeviceDto, CameraStreamMeta, ClipboardHistoryEntry, DAEMON_BUS_NAME,
-    DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings, DeviceEndpointDto, EnvCheckDto,
-    InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo, RelayOpenResult, RelayStateDto,
-    ScreenInputDto, ScreenStreamMeta, SessionSummary,
+    AccountSummary, ActiveCallDto, BleDeviceDto, CameraStreamMeta, ClipboardHistoryEntry,
+    DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings, DeviceEndpointDto,
+    EnvCheckDto, InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo, RelayOpenResult,
+    RelayStateDto, ScreenInputDto, ScreenStreamMeta, SessionSummary,
 };
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -194,4 +194,14 @@ daemon_rpc! {
     unit   close_screen(stream_id: &str) -> () => "CloseScreen";
     stream open_camera(camera_id: u32, width: u32, height: u32) -> CameraStreamMeta => "OpenCamera";
     unit   close_camera(stream_id: &str) -> () => "CloseCamera";
+    unit   set_calling_enabled(enabled: bool) -> () => "SetCallingEnabled";
+    json   get_active_call() -> Option<ActiveCallDto> => "GetActiveCall";
+    unit   answer_call() -> () => "AnswerCall";
+    unit   reject_call() -> () => "RejectCall";
+    unit   hangup_call() -> () => "HangupCall";
+    unit   hold_call(hold: bool) -> () => "HoldCall";
+    unit   silence_call() -> () => "SilenceCall";
+    unit   set_call_mic_muted(muted: bool) -> () => "SetCallMicMuted";
+    unit   transfer_call_to_phone() -> () => "TransferCallToPhone";
+    unit   dial_number(number: &str) -> () => "DialNumber";
 }

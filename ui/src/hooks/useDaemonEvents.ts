@@ -2,6 +2,7 @@ import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type {
+  ActiveCallDto,
   AppConfig,
   ClipboardHistoryEntry,
   LogEntryDto,
@@ -46,6 +47,9 @@ export function useDaemonEvents() {
       }),
       listen<RelayEventDto>('daemon://relay', (e) => {
         useAppStore.getState().applyRelayEvent(e.payload);
+      }),
+      listen<ActiveCallDto | null>('daemon://call-state', (e) => {
+        useAppStore.getState().setActiveCall(e.payload);
       }),
       listen<TransferEventDto>('daemon://transfer', (e) => {
         useLiveStore.getState().handleTransferEvent(e.payload);

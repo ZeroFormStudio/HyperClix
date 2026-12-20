@@ -59,14 +59,16 @@ pub fn hardware_message(
     .encode_to_vec()
 }
 
-/// Empty hardware metadata response sent by the PC peer.
-pub fn metadata_response(
+/// Hardware metadata response carrying local distributed hardware descriptors.
+pub fn metadata_response_with_hardware(
     own_id: &str,
     seq_id: u64,
     device_type: u64,
     action: u64,
     status: u64,
+    hardware: Vec<HardwareInfo>,
 ) -> Vec<u8> {
+    let count = (!hardware.is_empty()).then_some(hardware.len() as u64);
     CameraEnvelope {
         version: Some(1),
         own_id: Some(own_id.to_owned()),
@@ -80,11 +82,78 @@ pub fn metadata_response(
             action: Some(action),
             device_type: Some(device_type),
             service_name: Some("HardwareService".to_owned()),
+            flag: count,
             status: (status != 0).then_some(status),
+            hardware,
             ..Default::default()
         }),
     }
     .encode_to_vec()
+}
+
+/// One-way message (`packet_type = 0`) acknowledging hardware association actions (6, 8, 12).
+pub fn hardware_association_reply(
+    own_id: &str,
+    device_type: u64,
+    action: u64,
+    hardware: Vec<HardwareInfo>,
+    status: u64,
+) -> Vec<u8> {
+    CameraEnvelope {
+        version: Some(1),
+        own_id: Some(own_id.to_owned()),
+        timestamp: Some(epoch_ms()),
+        category: Some(METADATA_CATEGORY.to_owned()),
+        seq_id: None,
+        packet_type: Some(0),
+        response_code: None,
+        body: Some(CameraBody {
+            code: Some(3000011),
+            action: Some(action),
+            device_type: Some(device_type),
+            service_name: Some("HardwareService".to_owned()),
+            flag: Some(hardware.len() as u64),
+            hardware,
+            status: Some(status),
+            ..Default::default()
+        }),
+    }
+    .encode_to_vec()
+}
+
+/// Local virtual microphone (type 3) and speaker (type 4) descriptors for distributed audio.
+pub fn dist_audio_hardware(
+    own_id: &str,
+    device_name: &str,
+    device_type: u64,
+) -> Vec<HardwareInfo> {
+    const OWNER: &str = "com.xiaomi.distaudio";
+    const SPEAKER_ATTR: &str =
+        r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000}]}}"#;
+    const MIC_ATTR: &str =
+        r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000},{"channels":2,"bitDepth":16,"sampleRate":8000}]}}"#;
+    vec![
+        HardwareInfo {
+            id: Some(format!("{own_id}_speaker")),
+            owner: Some(OWNER.to_owned()),
+            kind: Some(4),
+            property: Some(String::new()),
+            attributes: Some(SPEAKER_ATTR.to_owned()),
+            device_id: Some(own_id.to_owned()),
+            device_name: Some(device_name.to_owned()),
+            device_type: Some(device_type),
+        },
+        HardwareInfo {
+            id: Some(format!("{own_id}_mic")),
+            owner: Some(OWNER.to_owned()),
+            kind: Some(3),
+            property: Some(String::new()),
+            attributes: Some(MIC_ATTR.to_owned()),
+            device_id: Some(own_id.to_owned()),
+            device_name: Some(device_name.to_owned()),
+            device_type: Some(device_type),
+        },
+    ]
 }
 
 pub fn hardware_from_envelope(env: &CameraEnvelope, index: usize) -> Result<HardwareInfo> {

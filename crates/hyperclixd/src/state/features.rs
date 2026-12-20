@@ -4,12 +4,13 @@ use super::{HyperClixDaemon, wait_cancelled};
 use crate::clipboard_bridge::ClipboardBridge;
 use hyperclix_core::{
     Account,
+    calling::{CallController, CallDirection, CallPhase, CallSnapshot},
     clipboard::Clipboard,
     paths,
     proximity::{BleDevice, NearbyOptions, NearbyScanner},
     relay::RelayEvent,
 };
-use hyperclix_ipc::{ClipboardHistoryEntry, RelayEventDto};
+use hyperclix_ipc::{ActiveCallDto, ClipboardHistoryEntry, RelayEventDto};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -332,5 +333,135 @@ impl HyperClixDaemon {
         }
         self.emit_session_state().await;
         Ok(())
+    }
+
+    pub(crate) async fn apply_calling_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+        if !enabled {
+            let (calling, task) = {
+                let mut st = self.state.lock().await;
+                match st.active.as_mut() {
+                    Some(active) => (active.calling.take(), active.calling_task.take()),
+                    None => (None, None),
+                }
+            };
+            if let Some(task) = task {
+                task.abort();
+            }
+            if let Some(ctrl) = calling {
+                ctrl.stop().await;
+            }
+            if let Some(em) = self.emitter() {
+                let _ = HyperClixDaemon::call_state_changed(&em, "null").await;
+            }
+            self.emit_session_state().await;
+            return Ok(());
+        }
+
+        let (session, expected_session_id) = {
+            let st = self.state.lock().await;
+            let active = st
+                .active
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
+            if active.calling.is_some() {
+                return Ok(());
+            }
+            let session = active
+                .session
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
+            (session, st.session_id)
+        };
+
+        let controller = CallController::start(&session).await?;
+        let rx = controller.subscribe();
+        let daemon = self.clone();
+        let ctrl_for_task = controller.clone();
+        let stale = {
+            let mut st = self.state.lock().await;
+            let session_id = st.session_id;
+            match st.active.as_mut() {
+                Some(active) if session_id == expected_session_id && active.calling.is_none() => {
+                    let task = tokio::spawn(watch_call_state(daemon, ctrl_for_task, rx));
+                    active.calling = Some(controller);
+                    active.calling_task = Some(task.abort_handle());
+                    None
+                }
+                _ => Some(controller),
+            }
+        };
+        if let Some(ctrl) = stale {
+            ctrl.stop().await;
+            return Ok(());
+        }
+        self.emit_session_state().await;
+        Ok(())
+    }
+}
+
+async fn watch_call_state(
+    daemon: HyperClixDaemon,
+    controller: CallController,
+    mut rx: tokio::sync::watch::Receiver<Option<CallSnapshot>>,
+) {
+    let mut last_ring_key: Option<String> = None;
+    while rx.changed().await.is_ok() {
+        let snap = rx.borrow_and_update().clone();
+        let dto = snap.as_ref().map(call_snapshot_to_dto);
+        if let Ok(json) = serde_json::to_string(&dto)
+            && let Some(em) = daemon.emitter()
+        {
+            let _ = HyperClixDaemon::call_state_changed(&em, &json).await;
+        }
+        if let Some(call) = snap.as_ref()
+            && call.phase == CallPhase::Ringing
+        {
+            let key = format!(
+                "{}:{}",
+                call.number,
+                call.contact_name.as_deref().unwrap_or("")
+            );
+            if last_ring_key.as_deref() != Some(key.as_str()) {
+                last_ring_key = Some(key);
+                let locale = daemon.state.lock().await.language.clone();
+                let caller = call
+                    .contact_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| call.number.clone());
+                crate::notify::spawn_incoming_call(
+                    locale,
+                    caller,
+                    call.host_device_name.clone(),
+                    controller.clone(),
+                    daemon.clone(),
+                );
+            }
+        } else {
+            last_ring_key = None;
+        }
+    }
+}
+
+pub(crate) fn call_snapshot_to_dto(call: &CallSnapshot) -> ActiveCallDto {
+    ActiveCallDto {
+        number: call.number.clone(),
+        contact_name: call.contact_name.clone(),
+        host_device_name: call.host_device_name.clone(),
+        phase: match call.phase {
+            CallPhase::Ringing => "ringing",
+            CallPhase::Dialing => "dialing",
+            CallPhase::Active => "active",
+            CallPhase::Holding => "holding",
+        }
+        .into(),
+        direction: match call.direction {
+            CallDirection::Incoming => "incoming",
+            CallDirection::Outgoing => "outgoing",
+            CallDirection::Transferred => "transferred",
+        }
+        .into(),
+        connected_at_ms: call.connected_at_ms,
+        mic_muted: call.mic_muted,
     }
 }

@@ -2,6 +2,7 @@
 
 mod account;
 mod connect;
+pub(crate) use connect::resolve_preferred_lan_ip;
 mod features;
 
 use crate::{
@@ -282,6 +283,61 @@ impl HyperClixDaemon {
         Ok(())
     }
 
+    async fn set_calling_enabled(&self, enabled: bool) -> fdo::Result<()> {
+        self.apply_calling_enabled(enabled).await.map_err(dbus_err)
+    }
+
+    async fn get_active_call(&self) -> fdo::Result<String> {
+        self.handle_get_active_call().await
+    }
+
+    async fn answer_call(&self) -> fdo::Result<()> {
+        self.require_calling().await?.answer().await.map_err(dbus_err)
+    }
+
+    async fn reject_call(&self) -> fdo::Result<()> {
+        self.require_calling().await?.reject().await.map_err(dbus_err)
+    }
+
+    async fn hangup_call(&self) -> fdo::Result<()> {
+        self.require_calling().await?.hangup().await.map_err(dbus_err)
+    }
+
+    async fn hold_call(&self, hold: bool) -> fdo::Result<()> {
+        let ctrl = self.require_calling().await?;
+        if hold {
+            ctrl.hold().await
+        } else {
+            ctrl.unhold().await
+        }
+        .map_err(dbus_err)
+    }
+
+    async fn silence_call(&self) -> fdo::Result<()> {
+        self.require_calling().await?.silence().await.map_err(dbus_err)
+    }
+
+    async fn set_call_mic_muted(&self, muted: bool) -> fdo::Result<()> {
+        self.require_calling().await?.set_mic_muted(muted);
+        Ok(())
+    }
+
+    async fn transfer_call_to_phone(&self) -> fdo::Result<()> {
+        self.require_calling()
+            .await?
+            .transfer_to_phone()
+            .await
+            .map_err(dbus_err)
+    }
+
+    async fn dial_number(&self, number: &str) -> fdo::Result<()> {
+        self.require_calling()
+            .await?
+            .dial(number)
+            .await
+            .map_err(dbus_err)
+    }
+
     #[zbus(signal)]
     pub(crate) async fn session_state_changed(
         em: &SignalEmitter<'_>,
@@ -340,6 +396,12 @@ impl HyperClixDaemon {
         em: &SignalEmitter<'_>,
         stream_id: &str,
         config_json: &str,
+    ) -> zbus::Result<()>;
+
+    #[zbus(signal)]
+    pub(crate) async fn call_state_changed(
+        em: &SignalEmitter<'_>,
+        call_json: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]

@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import {
   api,
   type AccountSummary,
+  type ActiveCallDto,
   type AppConfig,
   type AppVersionInfo,
   type BleDeviceDto,
@@ -18,6 +19,18 @@ import { translate } from '../lib/i18n';
 import type { NavTab } from '../components/Sidebar';
 import { runAction, useLiveStore } from './liveStore';
 
+export function resolveLanInterface(
+  ifaces: InterfaceDto[],
+  preferredIface?: string,
+  preferredIp?: string,
+): InterfaceDto | undefined {
+  return (
+    (preferredIface ? ifaces.find((i) => i.name === preferredIface) : undefined) ??
+    (preferredIp ? ifaces.find((i) => i.address === preferredIp) : undefined) ??
+    ifaces[0]
+  );
+}
+
 export const DEFAULT_SESSION: SessionSummary = {
   connected: false,
   state: 'disconnected',
@@ -28,6 +41,7 @@ export const DEFAULT_SESSION: SessionSummary = {
   peer_name: '',
   clipboard_enabled: false,
   relay_enabled: false,
+  calling_enabled: false,
 };
 
 export const DEFAULT_RELAY: RelayStateDto = {
@@ -74,6 +88,7 @@ interface AppStore {
   apps: PhoneAppUiDto[];
   appsLoading: boolean;
   relayState: RelayStateDto;
+  activeCall: ActiveCallDto | null;
   clipboardHistory: ClipboardHistoryEntry[];
   receivedDir: string;
   qrModalOpen: boolean;
@@ -97,6 +112,16 @@ interface AppStore {
   setMismatchDismissed: (mismatchDismissed: boolean) => void;
 
   applySessionUpdate: (next: SessionSummary) => void;
+  setActiveCall: (call: ActiveCallDto | null) => void;
+  toggleCalling: (enabled: boolean) => void;
+  dialNumber: (number: string) => Promise<void>;
+  answerCall: () => void;
+  rejectCall: () => void;
+  hangupCall: () => void;
+  holdCall: (hold: boolean) => void;
+  silenceCall: () => void;
+  toggleCallMicMute: () => void;
+  transferCallToPhone: () => void;
   pushClipboardEntry: (entry: ClipboardHistoryEntry) => void;
   applyRelayEvent: (ev: RelayEventDto) => void;
 
@@ -219,6 +244,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     apps: [],
     appsLoading: false,
     relayState: DEFAULT_RELAY,
+    activeCall: null,
     clipboardHistory: [],
     receivedDir: '',
     qrModalOpen: false,
@@ -252,11 +278,51 @@ export const useAppStore = create<AppStore>((set, get) => {
         session: s,
         apps: [],
         relayState: DEFAULT_RELAY,
+        activeCall: null,
         ...(dropped && !manualDisconnect && lastDevice
           ? { reconnectPrompt: lastDevice.name || translate('common.phone') }
           : {}),
       });
       manualDisconnect = false;
+    },
+
+    setActiveCall: (activeCall) => set({ activeCall }),
+
+    toggleCalling: (enabled) => {
+      void runAction(() => api.setCallingEnabled(enabled));
+    },
+
+    dialNumber: async (number) => {
+      await runAction(() => api.dialNumber(number));
+    },
+
+    answerCall: () => {
+      void runAction(() => api.answerCall());
+    },
+
+    rejectCall: () => {
+      void runAction(() => api.rejectCall());
+    },
+
+    hangupCall: () => {
+      void runAction(() => api.hangupCall());
+    },
+
+    holdCall: (hold) => {
+      void runAction(() => api.holdCall(hold));
+    },
+
+    silenceCall: () => {
+      void runAction(() => api.silenceCall());
+    },
+
+    toggleCallMicMute: () => {
+      const muted = !(get().activeCall?.mic_muted ?? false);
+      void runAction(() => api.setCallMicMuted(muted));
+    },
+
+    transferCallToPhone: () => {
+      void runAction(() => api.transferCallToPhone());
     },
 
     pushClipboardEntry: (entry) =>
@@ -296,13 +362,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     refreshLiveState: async () => {
-      const [session, receivedDir, relayState, clipboardHistory] = await Promise.all([
+      const [session, receivedDir, relayState, clipboardHistory, activeCall] = await Promise.all([
         api.sessionInfo(),
         api.getReceivedDir(),
         api.getRelayState(),
         api.getClipboardHistory(),
+        api.getActiveCall().catch(() => null),
       ]);
-      set({ session, receivedDir, relayState, clipboardHistory });
+      set({ session, receivedDir, relayState, clipboardHistory, activeCall });
     },
 
     saveConfig: async (next) => {
@@ -331,7 +398,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     selectLanIp: (ip) => {
       set({ selectedLanIp: ip });
       const cur = get().config;
-      if (cur) void get().saveConfig({ ...cur, preferred_lan_ip: ip });
+      const iface = get().interfaces.find((i) => i.address === ip);
+      if (cur) {
+        void get().saveConfig({
+          ...cur,
+          preferred_lan_iface: iface?.name ?? cur.preferred_lan_iface,
+          preferred_lan_ip: ip,
+        });
+      }
     },
 
     forgetLastDevice: () => {
@@ -478,12 +552,11 @@ export const useAppStore = create<AppStore>((set, get) => {
     scan: async () => {
       set({ scanning: true });
       await runAction(async () => {
-        const { interfaces, selectedLanIp } = get();
+        const { interfaces, selectedLanIp, config } = get();
         const freshIfaces = await api.listInterfaces().catch(() => interfaces);
         const effectiveLanIp =
-          selectedLanIp && freshIfaces.some((iface) => iface.address === selectedLanIp)
-            ? selectedLanIp
-            : freshIfaces[0]?.address ?? '';
+          resolveLanInterface(freshIfaces, config?.preferred_lan_iface, selectedLanIp)?.address ??
+          '';
         set({ interfaces: freshIfaces, selectedLanIp: effectiveLanIp });
         const [lanDevices, bleDevices] = await Promise.all([
           api.discoverLan(effectiveLanIp, 4).catch(() => [] as DeviceEndpointDto[]),

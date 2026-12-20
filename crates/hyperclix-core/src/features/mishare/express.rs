@@ -1,15 +1,11 @@
 //! MiExpress sender (LAN and Wi-Fi Direct) and SDK control messages.
 
-use std::{
-    net::{Ipv4Addr, SocketAddr},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{net::Ipv4Addr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, bail, ensure};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpSocket, TcpStream},
+    net::TcpStream,
     sync::broadcast,
     time::Instant,
 };
@@ -269,9 +265,7 @@ impl Control {
             result = tokio::time::timeout(SETUP_TIMEOUT, async {
                 let mut sockets = Vec::with_capacity(lanes.into());
                 for _ in 0..lanes {
-                    let socket = TcpSocket::new_v4()?;
-                    socket.bind(SocketAddr::from((local, 0)))?;
-                    let stream = socket.connect(SocketAddr::from((peer, port))).await?;
+                    let stream = hyperclix_media::net::connect_tcp(local, peer, port).await?;
                     stream.set_nodelay(true)?;
                     sockets.push(stream);
                 }

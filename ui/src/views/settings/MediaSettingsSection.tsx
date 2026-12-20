@@ -17,6 +17,7 @@ export function MediaSettingsSection({
       | 'auto_connect_on_boot'
       | 'auto_enable_relay'
       | 'auto_enable_clipboard'
+      | 'auto_enable_calling'
       | 'auto_open_phone_mirror'
       | 'viewer_right_click_back'
       | 'hw_decode_enabled'
@@ -42,6 +43,12 @@ export function MediaSettingsSection({
           title={t('settings.autoClipboard')}
           checked={config.auto_enable_clipboard}
           onToggle={() => toggle('auto_enable_clipboard')}
+        />
+        <SettingToggleRow
+          title={t('calling.autoEnableTitle')}
+          description={t('calling.autoEnableDesc')}
+          checked={config.auto_enable_calling}
+          onToggle={() => toggle('auto_enable_calling')}
         />
         <SettingToggleRow
           title={t('settings.autoMirror')}

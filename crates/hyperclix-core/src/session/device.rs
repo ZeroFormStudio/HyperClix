@@ -1,10 +1,14 @@
 //! Local device identity and published Networking services.
 use super::{ConnectOptions, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P, random_key};
 use crate::common::epoch_ms;
-use crate::protocol::messages::device::{
-    DeviceCredential, NetworkDevice, PhysicalDevice, device_group, device_service,
+use crate::protocol::messages::{
+    camera::{
+        CameraEnvelope, dist_audio_hardware, hardware_association_reply,
+        metadata_response_with_hardware,
+    },
+    device::{DeviceCredential, NetworkDevice, PhysicalDevice, device_group, device_service},
+    lyra::PhysicalFrame,
 };
-use crate::protocol::messages::lyra::PhysicalFrame;
 use crate::{Result, identity::Account, proximity::WifiCapabilities};
 use openssl::{hash::MessageDigest, sign::Signer};
 
@@ -125,4 +129,41 @@ pub(super) fn network_device(account: &Account, o: &ConnectOptions) -> Result<Ne
         lan_ip: None,
         wifi_ssid: None,
     })
+}
+
+/// Build the reply packet for inbound `com.milink.service:distributedHardware` requests.
+pub(super) fn hardware_metadata_reply(
+    account: &Account,
+    device_name: &str,
+    expose_audio: bool,
+    request: &CameraEnvelope,
+) -> Option<Vec<u8>> {
+    let body = request.body.as_ref()?;
+    let own_id = account.short_id();
+    let device_type = account.device_type as u64;
+    match body.action() {
+        3 => {
+            let hardware = if expose_audio {
+                dist_audio_hardware(&own_id, device_name, device_type)
+            } else {
+                Vec::new()
+            };
+            Some(metadata_response_with_hardware(
+                &own_id,
+                request.seq_id(),
+                device_type,
+                4,
+                0,
+                hardware,
+            ))
+        }
+        action @ (5 | 7 | 11) => Some(hardware_association_reply(
+            &own_id,
+            device_type,
+            action + 1,
+            body.hardware.clone(),
+            4,
+        )),
+        _ => None,
+    }
 }

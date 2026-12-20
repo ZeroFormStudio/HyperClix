@@ -138,6 +138,7 @@ impl Tray for HyperClixTray {
 
         let clip_checked = self.summary.clipboard_enabled;
         let relay_checked = self.summary.relay_enabled;
+        let calling_checked = self.summary.calling_enabled;
 
         vec![
             MenuItem::Standard(StandardItem {
@@ -185,6 +186,23 @@ impl Tray for HyperClixTray {
                         if let Err(err) = daemon.apply_relay_enabled(target).await {
                             daemon
                                 .emit_error(&format!("failed to toggle app relay: {err:#}"))
+                                .await;
+                        }
+                    });
+                }),
+                ..Default::default()
+            }),
+            MenuItem::Checkmark(CheckmarkItem {
+                label: self.t("tray.calling").into(),
+                enabled: connected,
+                checked: calling_checked,
+                activate: Box::new(|this: &mut Self| {
+                    let target = !this.summary.calling_enabled;
+                    let daemon = this.daemon.clone();
+                    this.runtime.spawn(async move {
+                        if let Err(err) = daemon.apply_calling_enabled(target).await {
+                            daemon
+                                .emit_error(&format!("failed to toggle calling: {err:#}"))
                                 .await;
                         }
                     });

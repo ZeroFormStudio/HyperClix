@@ -40,6 +40,8 @@ const INCOMING: &[&str] = &[
     crate::protocol::service::PC_MISHARE_BASIC,
     crate::protocol::service::PC_MISHARE_TRANSFER,
     crate::protocol::service::CLIPBOARD_LOCAL,
+    crate::protocol::service::CALL_RELAY_PC,
+    crate::protocol::service::DIST_AUDIO,
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +61,8 @@ pub struct ConnectOptions {
     pub publish_mishare: bool,
     /// Publish the notification service used by the phone's device-info filter.
     pub publish_notifications: bool,
+    /// Advertise cross-device calling (`relayCall` + `DistAudioService` + audio hardware).
+    pub publish_calling: bool,
     /// Protocol region. None follows the authenticated peer's advertised region.
     pub build_region: Option<String>,
     pub timeout: Duration,
@@ -78,6 +82,7 @@ impl Default for ConnectOptions {
             p2p_device_address: None,
             publish_mishare: true,
             publish_notifications: true,
+            publish_calling: true,
             build_region: None,
             timeout: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(60),
@@ -145,6 +150,7 @@ struct SessionInner {
     peer_services: Mutex<BTreeMap<String, Vec<u8>>>,
     region: Mutex<String>,
     cast: Arc<CastPool>,
+    calling_enabled: AtomicBool,
     extensions: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
 }
 

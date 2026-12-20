@@ -28,7 +28,6 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use openssl::ssl::{Ssl, SslAcceptor, SslMethod, SslVersion};
 use tokio::{
-    net::TcpListener,
     sync::{mpsc, watch},
     task::JoinSet,
 };
@@ -91,7 +90,7 @@ impl ResourceServer {
                 }),
             );
         }
-        let listener = TcpListener::bind((session.local_ip(), 0)).await?;
+        let listener = hyperclix_media::net::bind_tcp_listener(session.local_ip(), 0)?;
         let port = listener.local_addr()?.port();
         let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))?;

@@ -8,13 +8,16 @@ publish.workspace = true
 description = "HyperClix WFD RTSP/RTP bridge and optional libav/ALSA/PipeWire playback pipeline"
 
 [features]
-default = ["decode"]
+default = ["decode", "call-audio"]
 decode = ["dep:ffmpeg-next", "dep:alsa", "dep:libc", "dep:pipewire"]
+call-audio = ["dep:pipewire"]
 flatpak = []
 
 [dependencies]
 anyhow.workspace = true
+if-addrs.workspace = true
 openssl.workspace = true
+rand.workspace = true
 socket2.workspace = true
 tokio.workspace = true
 tracing.workspace = true

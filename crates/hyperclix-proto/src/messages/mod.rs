@@ -4,6 +4,7 @@
 //! Feature and session code must use the typed wrappers exposed here instead of
 //! touching raw wire bytes.
 pub mod auth;
+pub mod calling;
 pub mod camera;
 pub mod clipboard;
 pub mod data;

@@ -7,6 +7,7 @@ import { useDaemonEvents } from './hooks/useDaemonEvents';
 import { Sidebar } from './components/Sidebar';
 import { EulaGate } from './components/EulaGate';
 import { QrLoginModal } from './components/QrLoginModal';
+import { ActiveCallBanner } from './components/ActiveCallBanner';
 import { OnboardingWizard } from './views/OnboardingWizard';
 import { DashboardView } from './views/DashboardView';
 import { AppsView } from './views/AppsView';
@@ -344,6 +345,7 @@ function MainApp() {
         onError={(m) => notify('error', m)}
       />
 
+      <ActiveCallBanner />
       <ToastStack />
     </div>
   );

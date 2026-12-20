@@ -2,7 +2,7 @@ import { useEffect } from 'react';
 import { api, type LogEntryDto } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 import { applyTheme } from '../lib/theme';
-import { useAppStore } from '../store/appStore';
+import { resolveLanInterface, useAppStore } from '../store/appStore';
 import { runAction, useLiveStore } from '../store/liveStore';
 
 export function useAppBootstrap() {
@@ -103,11 +103,19 @@ export function useAppBootstrap() {
             ? cfg.preferred_wifi_iface
             : wifis[0] ?? '',
         );
-        app.setSelectedLanIp(
-          cfg.preferred_lan_ip && ifaces.some((i) => i.address === cfg.preferred_lan_ip)
-            ? cfg.preferred_lan_ip
-            : ifaces[0]?.address ?? '',
+        const matchedLan = resolveLanInterface(
+          ifaces,
+          cfg.preferred_lan_iface,
+          cfg.preferred_lan_ip,
         );
+        app.setSelectedLanIp(matchedLan?.address ?? '');
+        if (!cfg.preferred_lan_iface && matchedLan) {
+          void app.saveConfig({
+            ...cfg,
+            preferred_lan_iface: matchedLan.name,
+            preferred_lan_ip: matchedLan.address,
+          });
+        }
         await app.refreshLiveState();
         if (!cfg.onboarding_completed && list.length === 0) {
           app.setShowWizard(true);

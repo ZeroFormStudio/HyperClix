@@ -5,12 +5,13 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use features::call_snapshot_to_dto;
 pub(crate) use session::transfer_event_to_dto;
 
 use crate::{clipboard_bridge::ClipboardBridge, i18n, tray::HyperClixTray};
 use hyperclix_core::{
-    Account, Session, camera::CameraPreview, clipboard::Clipboard, desktop::Screen,
-    mishare::TransferTask, paths, proximity::BleDevice, relay::RelayMonitor,
+    Account, Session, calling::CallController, camera::CameraPreview, clipboard::Clipboard,
+    desktop::Screen, mishare::TransferTask, paths, proximity::BleDevice, relay::RelayMonitor,
 };
 use hyperclix_ipc::{
     ClipboardHistoryEntry, DAEMON_OBJECT_PATH, DaemonSettings, LogEntryDto, SessionSummary,
@@ -47,6 +48,8 @@ pub(crate) struct ActiveSession {
     pub clipboard_bridge: Option<ClipboardBridge>,
     pub relay: Option<RelayMonitor>,
     pub relay_task: Option<(AbortHandle, Arc<()>)>,
+    pub calling: Option<CallController>,
+    pub calling_task: Option<AbortHandle>,
     pub receiver_stop: Option<watch::Sender<bool>>,
     pub session_watcher: Option<AbortHandle>,
     pub transfers: BTreeMap<String, TransferTask>,
@@ -69,6 +72,8 @@ impl ActiveSession {
             clipboard_bridge: None,
             relay: None,
             relay_task: None,
+            calling: None,
+            calling_task: None,
             receiver_stop: Some(receiver_stop),
             session_watcher: Some(session_watcher),
             transfers: BTreeMap::new(),
@@ -90,6 +95,8 @@ impl ActiveSession {
             clipboard_bridge: None,
             relay: None,
             relay_task: None,
+            calling: None,
+            calling_task: None,
             receiver_stop: Some(receiver_stop),
             session_watcher: Some(session_watcher),
             transfers: BTreeMap::new(),
@@ -108,6 +115,9 @@ impl ActiveSession {
             task.abort();
         }
         if let Some((task, _)) = self.relay_task {
+            task.abort();
+        }
+        if let Some(task) = self.calling_task {
             task.abort();
         }
         for task in self.transfers.values() {
@@ -136,6 +146,9 @@ impl ActiveSession {
         }
         if let Some(relay) = self.relay {
             relay.close().await;
+        }
+        if let Some(calling) = self.calling {
+            calling.stop().await;
         }
         if let Some(session) = self.session {
             let _ = session.close().await;
@@ -493,6 +506,7 @@ impl HyperClixDaemon {
                 peer_name: session.peer_short_id(),
                 clipboard_enabled: active.clipboard.is_some(),
                 relay_enabled: active.relay.is_some(),
+                calling_enabled: active.calling.is_some(),
             },
             None => SessionSummary::disconnected(),
         }

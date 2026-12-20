@@ -142,7 +142,7 @@ mod ts_export_tests {
         video_server::ViewerBootstrap,
     };
     use hyperclix_ipc::{
-        AccountSummary, BleDeviceDto, ClipboardContentDto, ClipboardHistoryEntry,
+        AccountSummary, ActiveCallDto, BleDeviceDto, ClipboardContentDto, ClipboardHistoryEntry,
         DeviceEndpointDto, InterfaceDto, LogEntryDto, RelayEventDto, RelayOpenResult,
         RelayStateDto, SessionSummary, TransferEventDto,
     };
@@ -171,6 +171,7 @@ mod ts_export_tests {
         LoginFinishedPayload::export_all(&cfg).unwrap();
         ScreenConfigEventPayload::export_all(&cfg).unwrap();
         AccountSummary::export_all(&cfg).unwrap();
+        ActiveCallDto::export_all(&cfg).unwrap();
         SessionSummary::export_all(&cfg).unwrap();
         InterfaceDto::export_all(&cfg).unwrap();
         DeviceEndpointDto::export_all(&cfg).unwrap();

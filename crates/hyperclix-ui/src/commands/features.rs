@@ -2,7 +2,7 @@
 
 use super::{PhoneAppUiDto, UiState, daemon_cmd, err_str};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
-use hyperclix_ipc::{ClipboardHistoryEntry, RelayOpenResult, RelayStateDto};
+use hyperclix_ipc::{ActiveCallDto, ClipboardHistoryEntry, RelayOpenResult, RelayStateDto};
 use tauri::State;
 
 daemon_cmd! {
@@ -14,6 +14,16 @@ daemon_cmd! {
     cancel_transfer(transfer_id: String) -> () => cancel_transfer(&transfer_id);
     get_relay_state() -> RelayStateDto => get_relay_state();
     open_relay() -> RelayOpenResult => open_relay();
+    set_calling_enabled(enabled: bool) -> () => set_calling_enabled(enabled);
+    get_active_call() -> Option<ActiveCallDto> => get_active_call();
+    answer_call() -> () => answer_call();
+    reject_call() -> () => reject_call();
+    hangup_call() -> () => hangup_call();
+    hold_call(hold: bool) -> () => hold_call(hold);
+    silence_call() -> () => silence_call();
+    set_call_mic_muted(muted: bool) -> () => set_call_mic_muted(muted);
+    transfer_call_to_phone() -> () => transfer_call_to_phone();
+    dial_number(number: String) -> () => dial_number(&number);
 }
 
 #[tauri::command]

@@ -36,6 +36,7 @@ pub mod signals {
     pub const RELAY_EVENT: &str = "RelayEvent";
     pub const SCREEN_AUDIO_CHANGED: &str = "ScreenAudioChanged";
     pub const SCREEN_CONFIG_CHANGED: &str = "ScreenConfigChanged";
+    pub const CALL_STATE_CHANGED: &str = "CallStateChanged";
     pub const ERROR_OCCURRED: &str = "ErrorOccurred";
 
     pub const ALL: &[&str] = &[
@@ -49,6 +50,7 @@ pub mod signals {
         RELAY_EVENT,
         SCREEN_AUDIO_CHANGED,
         SCREEN_CONFIG_CHANGED,
+        CALL_STATE_CHANGED,
         ERROR_OCCURRED,
     ];
 }
@@ -63,6 +65,7 @@ pub mod events {
     pub const ERROR: &str = "daemon://error";
     pub const LOGIN_FINISHED: &str = "daemon://login-finished";
     pub const SCREEN_CONFIG: &str = "daemon://screen-config";
+    pub const CALL_STATE: &str = "daemon://call-state";
     pub const UI_ACTION: &str = "daemon://ui-action";
     pub const CONFIG_UPDATED: &str = "config://updated";
     pub const LOG_ENTRIES: &str = "log://entries";
@@ -122,9 +125,11 @@ pub struct DaemonSettings {
     pub language: String,
     pub device_name: String,
     pub preferred_wifi_iface: String,
+    pub preferred_lan_iface: String,
     pub preferred_lan_ip: String,
     pub auto_enable_clipboard: bool,
     pub auto_enable_relay: bool,
+    pub auto_enable_calling: bool,
     /// Automatically reconnect to `last_device` when `hyperclixd` starts.
     pub auto_connect_on_boot: bool,
     /// Last successfully connected phone for quick / boot reconnect.
@@ -140,9 +145,11 @@ impl Default for DaemonSettings {
             language: "auto".into(),
             device_name: default_hostname(),
             preferred_wifi_iface: String::new(),
+            preferred_lan_iface: String::new(),
             preferred_lan_ip: String::new(),
             auto_enable_clipboard: true,
             auto_enable_relay: true,
+            auto_enable_calling: true,
             auto_connect_on_boot: false,
             last_device: None,
         }
@@ -156,6 +163,7 @@ impl DaemonSettings {
             language: self.language.trim().to_owned(),
             device_name: self.device_name.trim().to_owned(),
             preferred_wifi_iface: self.preferred_wifi_iface.trim().to_owned(),
+            preferred_lan_iface: self.preferred_lan_iface.trim().to_owned(),
             preferred_lan_ip: self.preferred_lan_ip.trim().to_owned(),
             ..self.clone()
         }
@@ -194,6 +202,8 @@ pub struct SessionSummary {
     pub peer_name: String,
     pub clipboard_enabled: bool,
     pub relay_enabled: bool,
+    #[serde(default)]
+    pub calling_enabled: bool,
 }
 
 impl SessionSummary {
@@ -208,6 +218,7 @@ impl SessionSummary {
             peer_name: String::new(),
             clipboard_enabled: false,
             relay_enabled: false,
+            calling_enabled: false,
         }
     }
 }
@@ -555,6 +566,27 @@ pub enum TransferEventDto {
     Failed {
         error: String,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
+pub struct ActiveCallDto {
+    pub number: String,
+    pub contact_name: Option<String>,
+    pub host_device_name: String,
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(type = "'ringing' | 'dialing' | 'active' | 'holding'")
+    )]
+    pub phase: String,
+    #[cfg_attr(
+        feature = "ts-export",
+        ts(type = "'incoming' | 'outgoing' | 'transferred'")
+    )]
+    pub direction: String,
+    #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
+    pub connected_at_ms: Option<u64>,
+    pub mic_muted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

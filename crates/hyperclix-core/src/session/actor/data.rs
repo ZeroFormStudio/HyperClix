@@ -5,7 +5,7 @@ use super::{LogicalConnection, PhysicalActor};
 use crate::{
     Result,
     protocol::messages::{
-        camera::{CameraEnvelope, metadata_response},
+        camera::CameraEnvelope,
         data::{DataFrame, DataKind, NetworkingPayload},
         device::{NetworkingMessage, encode_networking_reply, encode_networking_sync},
         sdk::{ChannelBody, ChannelControl},
@@ -14,7 +14,6 @@ use crate::{
 use anyhow::ensure;
 use prost::Message as _;
 use std::net::SocketAddr;
-use tokio::net::UdpSocket;
 
 impl PhysicalActor {
     pub(super) async fn receive_data(&mut self, frame: DataFrame, physical_id: u8) -> Result<()> {
@@ -247,7 +246,7 @@ impl PhysicalActor {
                         );
                     } else {
                         let (local_ip, peer_ip) = self.route_for(c.physical);
-                        match UdpSocket::bind((local_ip, 0))
+                        match hyperclix_media::net::bind_udp(local_ip, 0)
                             .await
                             .map_err(anyhow::Error::from)
                             .and_then(|socket| {
@@ -325,7 +324,7 @@ impl PhysicalActor {
                         return;
                     }
                     let (local_ip, peer_ip) = self.route_for(c.physical);
-                    match UdpSocket::bind((local_ip, 0))
+                    match hyperclix_media::net::bind_udp(local_ip, 0)
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|socket| {
@@ -375,14 +374,14 @@ impl PhysicalActor {
             response.seq_id(),
             response.packet_type()
         );
-        let (action, status) = match req_action {
-            3 => (4, 0),
-            5 => (6, 4),
-            _ => return,
+        let Some(packet) = crate::session::device::hardware_metadata_reply(
+            self.session.account(),
+            self.session.device_name(),
+            self.session.calling_enabled(),
+            &response,
+        ) else {
+            return;
         };
-        let own_id = self.session.account().short_id();
-        let device_type = self.session.account().device_type as u64;
-        let packet = metadata_response(&own_id, response.seq_id(), device_type, action, status);
         if let Some(channel) = &c.channel
             && let Err(error) = channel.send(&packet).await
         {
