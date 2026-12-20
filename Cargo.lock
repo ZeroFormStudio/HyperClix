@@ -2121,7 +2121,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-core"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2161,7 +2161,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-ipc"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "directories",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-media"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "alsa",
  "anyhow",
@@ -2195,7 +2195,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-p2pd"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2216,7 +2216,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-proto"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2233,7 +2233,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-ui"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclixd"
-version = "0.3.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "clap",

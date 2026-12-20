@@ -85,6 +85,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.0.0" date="2026-12-20">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.0.0</url>
+      <description>
+        <ul>
+          <li>Native multi-device architecture: connect and manage multiple same-account devices simultaneously over LAN and Wi-Fi Direct with per-device controls for mirroring, apps, camera, file transfer, calling, and app relay</li>
+          <li>Added daemon-wide ClipboardHub, startup auto-reconnect across known devices, multi-device system tray menu, viewer window position memory, and configurable default floating window hint</li>
+          <li>Unified network/media helpers, streamlined daemon and UI state boundaries, and removed legacy single-session wrappers</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.3.0" date="2026-12-20">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.3.0</url>
       <description>
