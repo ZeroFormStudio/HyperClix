@@ -11,9 +11,17 @@ export function useAppBootstrap() {
   const backgroundBlurSupported = useAppStore((s) => s.backgroundBlurSupported);
   const setBackgroundBlurSupported = useAppStore((s) => s.setBackgroundBlurSupported);
   const activeTab = useAppStore((s) => s.activeTab);
-  const sessionConnected = useAppStore((s) => s.session.connected);
-  const appsCount = useAppStore((s) => s.apps.length);
-  const appsLoading = useAppStore((s) => s.appsLoading);
+  const selectedDeviceId = useAppStore((s) => s.selectedDeviceId);
+  const selectedConnected = useAppStore((s) =>
+    Boolean(s.selectedDeviceId && s.sessions[s.selectedDeviceId]),
+  );
+  const appsCount = useAppStore((s) =>
+    s.selectedDeviceId ? (s.appsByDevice[s.selectedDeviceId]?.length ?? 0) : 0,
+  );
+  const appsLoading = useAppStore((s) =>
+    s.selectedDeviceId ? Boolean(s.appsLoadingByDevice[s.selectedDeviceId]) : false,
+  );
+
   // Sync theme and language preference
   useEffect(() => {
     if (!config) return;
@@ -26,8 +34,7 @@ export function useAppBootstrap() {
     return () => mq.removeEventListener('change', onChange);
   }, [config, setLanguagePref]);
 
-  // Probe Wayland support once so the Settings switch can disable itself instead
-  // of pretending blur is available on X11 / XWayland.
+  // Probe Wayland support once so the Settings switch disables itself on X11 / XWayland.
   useEffect(() => {
     let cancelled = false;
     void api
@@ -110,11 +117,11 @@ export function useAppBootstrap() {
         );
         app.setSelectedLanIp(matchedLan?.address ?? '');
         if (!cfg.preferred_lan_iface && matchedLan) {
-          void app.saveConfig({
-            ...cfg,
+          void app.patchConfig((cur) => ({
+            ...cur,
             preferred_lan_iface: matchedLan.name,
             preferred_lan_ip: matchedLan.address,
-          });
+          }));
         }
         await app.refreshLiveState();
         if (!cfg.onboarding_completed && list.length === 0) {
@@ -130,10 +137,16 @@ export function useAppBootstrap() {
     };
   }, [setLanguagePref]);
 
-  // Auto-load phone apps when switching to Apps tab
+  // Auto-load apps for the selected device when viewing Apps tab
   useEffect(() => {
-    if (activeTab === 'apps' && sessionConnected && appsCount === 0 && !appsLoading) {
-      void useAppStore.getState().refreshApps();
+    if (
+      activeTab === 'apps' &&
+      selectedDeviceId &&
+      selectedConnected &&
+      appsCount === 0 &&
+      !appsLoading
+    ) {
+      void useAppStore.getState().refreshApps(selectedDeviceId);
     }
-  }, [activeTab, appsCount, appsLoading, sessionConnected]);
+  }, [activeTab, appsCount, appsLoading, selectedConnected, selectedDeviceId]);
 }

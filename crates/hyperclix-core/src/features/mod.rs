@@ -4,6 +4,5 @@ pub mod calling;
 pub mod camera;
 pub mod clipboard;
 pub mod desktop;
-pub(crate) mod files;
 pub mod mishare;
 pub mod relay;

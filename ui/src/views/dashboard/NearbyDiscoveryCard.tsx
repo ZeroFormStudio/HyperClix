@@ -1,37 +1,65 @@
-import { ArrowRight, Bluetooth, RefreshCw, Smartphone, Wifi, X } from 'lucide-react';
+import { ArrowRight, Bluetooth, Check, RefreshCw, Smartphone, Wifi, X } from 'lucide-react';
+import type { SessionSummary } from '../../lib/api';
 import type { DiscoveredDevice } from '../../lib/deviceDiscovery';
 import { useI18n } from '../../lib/i18n';
 
 interface NearbyDiscoveryCardProps {
   discovered: DiscoveredDevice[];
+  sessions: SessionSummary[];
   scanning: boolean;
-  connecting: boolean;
+  connectingTargets: Record<string, boolean>;
   hasActiveAccount: boolean;
   debugMode: boolean;
   isPcProfile: boolean;
   selectedWifi: string;
   onScan: () => void;
-  onCancelConnect: () => void;
+  onCancelConnect: (targetKey?: string) => void;
+  onSelectConnectedDevice: (deviceId: string) => void;
   onConnectDevice: (dev: DiscoveredDevice) => void;
   onConnectBleLan: (address: string, name?: string) => void;
   onConnectBleP2p: (address: string, name?: string) => void;
 }
 
+function matchConnectedSession(
+  dev: DiscoveredDevice,
+  sessions: SessionSummary[],
+): SessionSummary | undefined {
+  return sessions.find((s) => {
+    if (
+      dev.ble?.address &&
+      s.ble_address &&
+      dev.ble.address.toLowerCase() === s.ble_address.toLowerCase()
+    ) {
+      return true;
+    }
+    if (dev.lan?.ip && s.peer_ip === dev.lan.ip) {
+      return true;
+    }
+    if (dev.lan?.instance && s.device_id.toLowerCase() === dev.lan.instance.toLowerCase()) {
+      return true;
+    }
+    return false;
+  });
+}
+
 export function NearbyDiscoveryCard({
   discovered,
+  sessions,
   scanning,
-  connecting,
+  connectingTargets,
   hasActiveAccount,
   debugMode,
   isPcProfile,
   selectedWifi,
   onScan,
   onCancelConnect,
+  onSelectConnectedDevice,
   onConnectDevice,
   onConnectBleLan,
   onConnectBleP2p,
 }: NearbyDiscoveryCardProps) {
   const { t } = useI18n();
+  const anyConnecting = Object.keys(connectingTargets).length > 0;
 
   return (
     <>
@@ -39,7 +67,7 @@ export function NearbyDiscoveryCard({
       <div className="ln-card p-4 flex items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
           <div className="relative w-10 h-10 flex items-center justify-center shrink-0">
-            {(scanning || connecting) && (
+            {(scanning || anyConnecting) && (
               <>
                 <span
                   className="radar-ring absolute inset-0 rounded-full"
@@ -63,7 +91,7 @@ export function NearbyDiscoveryCard({
             </div>
           </div>
           <div className="text-[13px] font-medium">
-            {connecting
+            {anyConnecting
               ? t('dashboard.connecting')
               : scanning
                 ? t('dashboard.scanning')
@@ -71,16 +99,17 @@ export function NearbyDiscoveryCard({
           </div>
         </div>
 
-        {connecting ? (
-          <button
-            type="button"
-            onClick={onCancelConnect}
-            className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1.5"
-          >
-            <X size={12} />
-            <span>{t('common.cancel')}</span>
-          </button>
-        ) : (
+        <div className="flex items-center gap-2">
+          {anyConnecting && (
+            <button
+              type="button"
+              onClick={() => onCancelConnect()}
+              className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1.5"
+            >
+              <X size={12} />
+              <span>{t('common.cancel')}</span>
+            </button>
+          )}
           <button
             type="button"
             disabled={scanning || !hasActiveAccount}
@@ -90,101 +119,136 @@ export function NearbyDiscoveryCard({
             <RefreshCw size={12} className={scanning ? 'animate-spin' : ''} />
             <span>{scanning ? t('dashboard.scanningBtn') : t('dashboard.scanBtn')}</span>
           </button>
-        )}
+        </div>
       </div>
 
-      {/* Unified Discovered Devices (LAN direct preferred, BLE auto-upgrades when needed) */}
+      {/* Unified Discovered Devices */}
       {discovered.length > 0 && (
         <div className="space-y-2">
-          {discovered.map((dev) => (
-            <div
-              key={dev.key}
-              className="ln-card p-3.5 flex items-center justify-between gap-4"
-            >
-              <div className="flex items-center gap-3 min-w-0">
-                <div
-                  className="w-8 h-8 rounded-[6px] flex items-center justify-center shrink-0"
-                  style={{ background: 'var(--hc-sub)', border: '1px solid var(--hc-border)' }}
-                >
-                  {dev.lan ? <Wifi size={14} /> : <Smartphone size={14} />}
-                </div>
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-[13px] font-medium truncate">{dev.name}</span>
-                    {dev.lan && (
-                      <span
-                        className="text-[11px] px-1.5 py-0.5 rounded-full shrink-0"
-                        style={{
-                          background: 'var(--hc-success-bg)',
-                          color: 'var(--hc-success)',
-                          border: '1px solid var(--hc-success-border)',
-                        }}
-                      >
-                        {t('common.lan')}
-                      </span>
-                    )}
-                    {dev.sameAccount && (
-                      <span
-                        className="text-[11px] px-1.5 py-0.5 rounded-full shrink-0"
-                        style={{
-                          background: 'var(--hc-success-bg)',
-                          color: 'var(--hc-success)',
-                          border: '1px solid var(--hc-success-border)',
-                        }}
-                      >
-                        {t('common.sameAccount')}
-                      </span>
-                    )}
-                  </div>
+          {discovered.map((dev) => {
+            const connected = matchConnectedSession(dev, sessions);
+            const isConnecting = Boolean(connectingTargets[dev.key]);
+            return (
+              <div
+                key={dev.key}
+                className="ln-card p-3.5 flex items-center justify-between gap-4"
+              >
+                <div className="flex items-center gap-3 min-w-0">
                   <div
-                    className="text-[11px] font-mono tabular mt-0.5 truncate"
-                    style={{ color: 'var(--hc-text-subtle)' }}
+                    className="w-8 h-8 rounded-[6px] flex items-center justify-center shrink-0"
+                    style={{ background: 'var(--hc-sub)', border: '1px solid var(--hc-border)' }}
                   >
-                    {dev.lan
-                      ? `${dev.lan.ip}:${dev.lan.port}${dev.ble ? ` · ${dev.ble.address}` : ''}`
-                      : dev.ble
-                        ? `${dev.ble.address}${dev.ble.rssi !== null ? ` · ${dev.ble.rssi} dBm` : ''}`
-                        : ''}
+                    {dev.lan ? <Wifi size={14} /> : <Smartphone size={14} />}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="text-[13px] font-medium truncate">{dev.name}</span>
+                      {connected && (
+                        <span
+                          className="text-[11px] px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{
+                            background: 'var(--hc-success-bg)',
+                            color: 'var(--hc-success)',
+                            border: '1px solid var(--hc-success-border)',
+                          }}
+                        >
+                          {t('common.connected')}
+                        </span>
+                      )}
+                      {dev.lan && (
+                        <span
+                          className="text-[11px] px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{
+                            background: 'var(--hc-success-bg)',
+                            color: 'var(--hc-success)',
+                            border: '1px solid var(--hc-success-border)',
+                          }}
+                        >
+                          {t('common.lan')}
+                        </span>
+                      )}
+                      {dev.sameAccount && (
+                        <span
+                          className="text-[11px] px-1.5 py-0.5 rounded-full shrink-0"
+                          style={{
+                            background: 'var(--hc-success-bg)',
+                            color: 'var(--hc-success)',
+                            border: '1px solid var(--hc-success-border)',
+                          }}
+                        >
+                          {t('common.sameAccount')}
+                        </span>
+                      )}
+                    </div>
+                    <div
+                      className="text-[11px] font-mono tabular mt-0.5 truncate"
+                      style={{ color: 'var(--hc-text-subtle)' }}
+                    >
+                      {dev.lan
+                        ? `${dev.lan.ip}:${dev.lan.port}${dev.ble ? ` · ${dev.ble.address}` : ''}`
+                        : dev.ble
+                          ? `${dev.ble.address}${dev.ble.rssi !== null ? ` · ${dev.ble.rssi} dBm` : ''}`
+                          : ''}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div className="flex items-center gap-2 shrink-0">
-                {debugMode && dev.ble && (
-                  <>
-                    <button
-                      type="button"
-                      disabled={connecting}
-                      onClick={() => onConnectBleLan(dev.ble!.address, dev.name)}
-                      className="ln-btn-sec px-2.5 py-1.5 text-xs flex items-center gap-1"
-                    >
-                      <Wifi size={12} />
-                      <span>BLE → LAN</span>
-                    </button>
-                    {isPcProfile && (
+                <div className="flex items-center gap-2 shrink-0">
+                  {debugMode && !connected && dev.ble && (
+                    <>
                       <button
                         type="button"
-                        disabled={connecting || !selectedWifi}
-                        onClick={() => onConnectBleP2p(dev.ble!.address, dev.name)}
-                        className="ln-btn-sec px-2.5 py-1.5 text-xs"
+                        disabled={isConnecting}
+                        onClick={() => onConnectBleLan(dev.ble!.address, dev.name)}
+                        className="ln-btn-sec px-2.5 py-1.5 text-xs flex items-center gap-1"
                       >
-                        BLE → P2P
+                        <Wifi size={12} />
+                        <span>BLE → LAN</span>
                       </button>
-                    )}
-                  </>
-                )}
-                <button
-                  type="button"
-                  disabled={connecting}
-                  onClick={() => onConnectDevice(dev)}
-                  className="ln-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
-                >
-                  <span>{t('common.connect')}</span>
-                  <ArrowRight size={12} />
-                </button>
+                      {isPcProfile && (
+                        <button
+                          type="button"
+                          disabled={isConnecting || !selectedWifi}
+                          onClick={() => onConnectBleP2p(dev.ble!.address, dev.name)}
+                          className="ln-btn-sec px-2.5 py-1.5 text-xs"
+                        >
+                          BLE → P2P
+                        </button>
+                      )}
+                    </>
+                  )}
+                  {connected ? (
+                    <button
+                      type="button"
+                      onClick={() => onSelectConnectedDevice(connected.device_id)}
+                      className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1"
+                    >
+                      <Check size={12} />
+                      <span>{t('dashboard.viewDevice')}</span>
+                    </button>
+                  ) : isConnecting ? (
+                    <button
+                      type="button"
+                      onClick={() => onCancelConnect(dev.key)}
+                      className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1"
+                    >
+                      <X size={12} />
+                      <span>{t('common.cancel')}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onConnectDevice(dev)}
+                      className="ln-btn-primary px-3.5 py-1.5 text-xs flex items-center gap-1.5"
+                    >
+                      <span>{t('common.connect')}</span>
+                      <ArrowRight size={12} />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </>

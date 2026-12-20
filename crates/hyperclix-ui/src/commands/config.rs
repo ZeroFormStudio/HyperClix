@@ -60,6 +60,20 @@ pub(crate) async fn reset_app_window_sizes(
 }
 
 #[tauri::command]
+pub(crate) async fn reset_viewer_positions(
+    app: AppHandle,
+    state: State<'_, UiState>,
+) -> Result<AppConfig, String> {
+    let mut cfg = state.config.lock().await;
+    cfg.viewer_window_positions.clear();
+    config::save_config(&cfg).map_err(err_str)?;
+    let updated = cfg.clone();
+    drop(cfg);
+    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
 pub(crate) async fn set_app_window_size(
     app: AppHandle,
     state: State<'_, UiState>,
@@ -214,21 +228,6 @@ pub(crate) async fn save_config(
 
     {
         let mut guard = state.config.lock().await;
-        // Preserve app window dimensions and viewer positions recorded by viewer windows.
-        if cfg.app_window_sizes.is_empty() && !guard.app_window_sizes.is_empty() {
-            cfg.app_window_sizes = guard.app_window_sizes.clone();
-        } else {
-            for (k, v) in &guard.app_window_sizes {
-                cfg.app_window_sizes.entry(k.clone()).or_insert(*v);
-            }
-        }
-        if cfg.viewer_window_positions.is_empty() && !guard.viewer_window_positions.is_empty() {
-            cfg.viewer_window_positions = guard.viewer_window_positions.clone();
-        } else {
-            for (k, v) in &guard.viewer_window_positions {
-                cfg.viewer_window_positions.entry(k.clone()).or_insert(*v);
-            }
-        }
         cfg.eula_accepted = cfg.eula_accepted || guard.eula_accepted;
         cfg.viewer_volume_bp = if cfg.viewer_volume_bp == 0 {
             guard.viewer_volume_bp

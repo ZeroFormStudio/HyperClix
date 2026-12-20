@@ -291,7 +291,8 @@ impl PhysicalActor {
         c.trans_key = key.to_vec();
         ensure!(c.trans_key.len() == 32, "invalid PeerPort key length");
         let (local_ip, _) = self.route_for(c.physical);
-        let socket = hyperclix_media::net::bind_udp(local_ip, 0).await?;
+        let iface = self.bind_iface_for(c.physical);
+        let socket = hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref()).await?;
         let port = socket.local_addr()?.port();
         let channel = self.spawn_media(c, socket, None, c.sdk_id, true)?;
         if c.service == crate::protocol::service::CAMERA_METADATA {
@@ -416,6 +417,19 @@ impl PhysicalActor {
             );
             *self.session.inner.peer_short.lock().unwrap() = id[..8].to_owned();
         }
+        let learned_name = device
+            .name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                device
+                    .market_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let learned_type = device.device_type.map(|t| t as u32).filter(|&t| t != 0);
+        self.session
+            .update_peer_identity(learned_name, learned_type);
         let region = device.region().to_owned();
         *self.session.inner.peer_services.lock().unwrap() =
             device.services_map().into_iter().collect();

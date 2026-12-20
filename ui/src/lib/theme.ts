@@ -1,4 +1,4 @@
-export type ThemePreference = 'system' | 'dark' | 'light';
+type ThemePreference = 'system' | 'dark' | 'light';
 
 function resolveTheme(pref: ThemePreference): 'dark' | 'light' {
   if (pref === 'dark' || pref === 'light') return pref;

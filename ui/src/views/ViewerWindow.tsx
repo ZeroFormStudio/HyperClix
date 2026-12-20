@@ -35,11 +35,16 @@ export function ViewerWindow({ streamId }: ViewerWindowProps) {
   const canvasDisplaySize = computeCanvasDisplaySize(stream.viewportSize, stream.phoneDims);
   const volPercent = Math.round(stream.gainBp / 100);
   const linkBadge = formatLinkBadge(stream.bootstrap?.meta.link_kind) || null;
-  const title =
+  const primaryTitle =
     stream.bootstrap?.meta.kind === 'screen'
       ? stream.bootstrap.meta.app_name ||
         (stream.isAppWindow ? stream.bootstrap.package : t('viewer.phoneDesktop'))
       : t('viewer.phoneCamera');
+  const deviceLabel = stream.bootstrap?.device_name?.trim();
+  const title =
+    deviceLabel && deviceLabel.toLowerCase() !== primaryTitle.toLowerCase()
+      ? `${primaryTitle} · ${deviceLabel}`
+      : primaryTitle;
 
   return (
     <div

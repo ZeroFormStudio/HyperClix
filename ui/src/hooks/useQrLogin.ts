@@ -10,9 +10,9 @@ import {
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
 
-export type QrProfile = DeviceProfileId;
+type QrProfile = DeviceProfileId;
 
-export interface UseQrLoginOptions {
+interface UseQrLoginOptions {
   active: boolean;
   envCheck?: FullEnvCheck | null;
   envSettled?: boolean;

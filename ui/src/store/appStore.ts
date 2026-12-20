@@ -6,18 +6,25 @@ import {
   type AppConfig,
   type AppVersionInfo,
   type BleDeviceDto,
+  type CallStateSignalDto,
   type ClipboardHistoryEntry,
   type DeviceEndpointDto,
   type InterfaceDto,
   type PhoneAppUiDto,
-  type RelayEventDto,
+  type RelaySignalDto,
   type RelayStateDto,
+  type SavedDeviceConfig,
   type SessionSummary,
 } from '../lib/api';
 import type { DiscoveredDevice } from '../lib/deviceDiscovery';
 import { translate } from '../lib/i18n';
 import type { NavTab } from '../components/Sidebar';
 import { runAction, useLiveStore } from './liveStore';
+import {
+  createConnectActions,
+  manualDisconnectIds,
+  mergeKnownDevices,
+} from './connectActions';
 
 export function resolveLanInterface(
   ifaces: InterfaceDto[],
@@ -31,42 +38,16 @@ export function resolveLanInterface(
   );
 }
 
-export const DEFAULT_SESSION: SessionSummary = {
-  connected: false,
-  state: 'disconnected',
-  link_kind: null,
-  local_ip: null,
-  peer_ip: null,
-  peer_port: null,
-  peer_name: '',
-  clipboard_enabled: false,
-  relay_enabled: false,
-  calling_enabled: false,
-};
-
-export const DEFAULT_RELAY: RelayStateDto = {
-  enabled: false,
-  app: null,
-  content: null,
-  channel_id: null,
-  link_kind: null,
-};
-
-interface RememberDeviceMeta {
-  name: string;
-  ble_address: string | null;
-  lan_ip: string | null;
-  lan_port: number | null;
+export function emptyRelayState(deviceId = ''): RelayStateDto {
+  return {
+    device_id: deviceId,
+    enabled: false,
+    app: null,
+    content: null,
+    channel_id: null,
+    link_kind: null,
+  };
 }
-
-interface ConnectActionResult {
-  session: SessionSummary;
-  remember?: RememberDeviceMeta;
-  refreshLive?: boolean;
-}
-
-let manualDisconnect = false;
-let connectCancelled = false;
 
 interface AppStore {
   config: AppConfig | null;
@@ -74,9 +55,11 @@ interface AppStore {
   debugMode: boolean;
   showWizard: boolean;
   activeTab: NavTab;
+  dashboardMode: 'device' | 'connect';
   accounts: AccountSummary[];
   activeAccount: AccountSummary | null;
-  session: SessionSummary;
+  sessions: Record<string, SessionSummary>;
+  selectedDeviceId: string | null;
   interfaces: InterfaceDto[];
   wifiInterfaces: string[];
   selectedWifi: string;
@@ -84,15 +67,15 @@ interface AppStore {
   bleDevices: BleDeviceDto[];
   lanDevices: DeviceEndpointDto[];
   scanning: boolean;
-  connecting: boolean;
-  apps: PhoneAppUiDto[];
-  appsLoading: boolean;
-  relayState: RelayStateDto;
-  activeCall: ActiveCallDto | null;
+  connectingTargets: Record<string, boolean>;
+  appsByDevice: Record<string, PhoneAppUiDto[]>;
+  appsLoadingByDevice: Record<string, boolean>;
+  relayByDevice: Record<string, RelayStateDto>;
+  callsByDevice: Record<string, ActiveCallDto>;
   clipboardHistory: ClipboardHistoryEntry[];
   receivedDir: string;
   qrModalOpen: boolean;
-  reconnectPrompt: string | null;
+  reconnectPrompts: Record<string, SavedDeviceConfig>;
   versionInfo: AppVersionInfo | null;
   mismatchDismissed: boolean;
   restartingDaemon: boolean;
@@ -102,127 +85,143 @@ interface AppStore {
   setDebugMode: (debugMode: boolean) => void;
   setShowWizard: (showWizard: boolean) => void;
   setActiveTab: (activeTab: NavTab) => void;
+  setDashboardMode: (mode: 'device' | 'connect') => void;
+  selectDevice: (deviceId: string | null) => void;
   setInterfaces: (interfaces: InterfaceDto[]) => void;
   setWifiInterfaces: (wifiInterfaces: string[]) => void;
   setSelectedWifi: (selectedWifi: string) => void;
   setSelectedLanIp: (selectedLanIp: string) => void;
   setQrModalOpen: (qrModalOpen: boolean) => void;
-  setReconnectPrompt: (reconnectPrompt: string | null) => void;
+  dismissReconnectPrompt: (deviceId: string) => void;
   setVersionInfo: (versionInfo: AppVersionInfo | null) => void;
   setMismatchDismissed: (mismatchDismissed: boolean) => void;
 
-  applySessionUpdate: (next: SessionSummary) => void;
-  setActiveCall: (call: ActiveCallDto | null) => void;
-  toggleCalling: (enabled: boolean) => void;
-  dialNumber: (number: string) => Promise<void>;
-  answerCall: () => void;
-  rejectCall: () => void;
-  hangupCall: () => void;
-  holdCall: (hold: boolean) => void;
-  silenceCall: () => void;
-  toggleCallMicMute: () => void;
-  transferCallToPhone: () => void;
+  applySessionsUpdate: (list: SessionSummary[]) => void;
+  applyCallSignal: (signal: CallStateSignalDto) => void;
+  toggleCalling: (deviceId: string, enabled: boolean) => void;
+  dialNumber: (deviceId: string, number: string) => Promise<void>;
+  answerCall: (deviceId: string) => void;
+  rejectCall: (deviceId: string) => void;
+  hangupCall: (deviceId: string) => void;
+  holdCall: (deviceId: string, hold: boolean) => void;
+  silenceCall: (deviceId: string) => void;
+  toggleCallMicMute: (deviceId: string) => void;
+  transferCallToPhone: (deviceId: string) => void;
   pushClipboardEntry: (entry: ClipboardHistoryEntry) => void;
-  applyRelayEvent: (ev: RelayEventDto) => void;
+  applyRelaySignal: (signal: RelaySignalDto) => void;
 
   refreshAccounts: () => Promise<{ list: AccountSummary[]; current: AccountSummary | null }>;
   refreshLiveState: () => Promise<void>;
 
+  patchConfig: (updater: (cur: AppConfig) => AppConfig) => Promise<void>;
   saveConfig: (next: AppConfig) => Promise<void>;
   selectWifi: (iface: string) => void;
   selectLanIp: (ip: string) => void;
-  forgetLastDevice: () => void;
-  openDesktop: () => Promise<void>;
-  openApp: (pkg: string) => Promise<void>;
-  refreshApps: () => Promise<void>;
-  openRelay: () => Promise<void>;
-  sendFiles: (paths: string[]) => Promise<void>;
-  cancelTransfers: () => void;
+  toggleSavedDeviceAutoConnect: (deviceId: string) => void;
+  forgetSavedDevice: (deviceId: string) => void;
+  openDesktop: (deviceId: string) => Promise<void>;
+  openApp: (deviceId: string, pkg: string) => Promise<void>;
+  refreshApps: (deviceId: string) => Promise<void>;
+  toggleRelay: (deviceId: string, enabled: boolean) => void;
+  openRelay: (deviceId: string) => Promise<void>;
+  sendFiles: (deviceId: string, paths: string[]) => Promise<void>;
+  cancelTransfer: (transferId: string) => void;
   openReceivedDir: () => void;
-  toggleClipboard: (enabled: boolean) => void;
-  sendClipboardText: (text: string) => void;
-  openCamera: (cameraId: number, width: number, height: number) => void;
-  setAppWindowSize: (pkg: string, width: number | null, height: number | null) => Promise<void>;
+  toggleClipboard: (deviceId: string, enabled: boolean) => void;
+  sendClipboardText: (deviceId: string, text: string) => void;
+  openCamera: (deviceId: string, cameraId: number, width: number, height: number) => void;
+  setAppWindowSize: (key: string, width: number | null, height: number | null) => Promise<void>;
   resetAppWindowSizes: () => Promise<void>;
+  resetViewerPositions: () => Promise<void>;
   restartDaemon: () => Promise<void>;
   switchAccount: (id: string) => void;
   refreshCert: (id: string) => void;
   removeAccount: (id: string) => void;
 
   scan: () => Promise<void>;
-  cancelConnect: () => Promise<void>;
+  cancelConnect: (targetKey?: string) => Promise<void>;
   connectDevice: (dev: DiscoveredDevice) => Promise<void>;
-  connectBleP2p: (address: string, name?: string) => Promise<void>;
-  connectBleLan: (address: string, name?: string) => Promise<void>;
-  connectLan: (ip: string, port: number, name?: string, localIp?: string) => Promise<void>;
-  reconnectLast: () => Promise<void>;
-  upgradeP2p: () => Promise<void>;
-  disconnect: () => void;
+  connectBleP2p: (address: string) => Promise<void>;
+  connectBleLan: (address: string) => Promise<void>;
+  connectLan: (ip: string, port: number, localIp?: string) => Promise<void>;
+  connectSavedDevice: (saved: SavedDeviceConfig) => Promise<void>;
+  upgradeP2p: (deviceId: string) => Promise<void>;
+  disconnect: (deviceId: string) => void;
+  disconnectAll: () => void;
 }
 
 const notify = (kind: 'info' | 'error', text: string) => useLiveStore.getState().notify(kind, text);
 
+// Serialize all config saves so concurrent connects, bootstrap migration, and settings edits
+// always patch the latest persisted AppConfig without clobbering each other.
+let configSaveQueue: Promise<void> = Promise.resolve();
+
 export const useAppStore = create<AppStore>((set, get) => {
-  const rememberConnectedDevice = async (meta: RememberDeviceMeta) => {
-    const { config, activeAccount, saveConfig } = get();
-    if (!config || !activeAccount) return;
-    await saveConfig({ ...config, last_device: { ...meta, account_id: activeAccount.id } });
+  const persistConfig = (buildNext: (cur: AppConfig | null) => AppConfig | null): Promise<void> => {
+    const task = configSaveQueue.then(async () => {
+      const cur = get().config;
+      const next = buildNext(cur);
+      if (!next) return;
+      const prevDir = cur?.received_dir ?? '';
+      await runAction(
+        () => api.saveConfig(next),
+        async (saved) => {
+          set({ config: saved });
+          if (saved.received_dir !== prevDir) {
+            try {
+              set({ receivedDir: await api.getReceivedDir() });
+            } catch {
+              if (saved.received_dir) set({ receivedDir: saved.received_dir });
+            }
+          }
+        },
+      );
+    });
+    configSaveQueue = task.catch(() => {});
+    return task;
   };
 
-  const runConnectAction = async (
-    action: () => Promise<ConnectActionResult>,
-    options?: { onError?: (err: unknown, cancelled: boolean) => Promise<void> | void },
-  ) => {
-    connectCancelled = false;
-    set({ connecting: true });
-    try {
-      const { session: nextSession, remember, refreshLive = true } = await action();
-      set({ session: nextSession });
+  const syncKnownDevices = (sessions: SessionSummary[]) => {
+    const { config, activeAccount } = get();
+    if (!config || !activeAccount || sessions.length === 0) return;
+    if (!mergeKnownDevices(config.known_devices ?? [], sessions, activeAccount)) return;
+    void persistConfig((cur) => {
+      if (!cur) return null;
+      const updated = mergeKnownDevices(cur.known_devices ?? [], sessions, get().activeAccount);
+      return updated ? { ...cur, known_devices: updated } : null;
+    });
+  };
+
+  const connectActions = createConnectActions({
+    getConfig: () => get().config,
+    getSelectedLanIp: () => get().selectedLanIp,
+    getSelectedWifi: () => get().selectedWifi,
+    getConnectingTargets: () => get().connectingTargets,
+    getSessions: () => get().sessions,
+    setConnecting: (targetKey, active) =>
+      set((s) => {
+        const next = { ...s.connectingTargets };
+        if (active) next[targetKey] = true;
+        else delete next[targetKey];
+        return { connectingTargets: next };
+      }),
+    onConnected: async (nextSession, refreshLive) => {
+      set((s) => {
+        const nextPrompts = { ...s.reconnectPrompts };
+        delete nextPrompts[nextSession.device_id];
+        return {
+          sessions: { ...s.sessions, [nextSession.device_id]: nextSession },
+          selectedDeviceId: nextSession.device_id,
+          dashboardMode: 'device',
+          reconnectPrompts: nextPrompts,
+        };
+      });
       if (refreshLive) await get().refreshLiveState();
-      if (remember) await rememberConnectedDevice(remember);
-    } catch (err) {
-      if (options?.onError) {
-        await options.onError(err, connectCancelled);
-      } else if (!connectCancelled) {
-        notify('error', String(err));
-      }
-    } finally {
-      set({ connecting: false });
-    }
-  };
-
-  const connectLanWithBleFallback = async (opts: {
-    lanLocalIp: string;
-    lanIp: string | null;
-    lanPort: number | null;
-    bleAddress: string | null;
-    deviceName: string;
-    fallbackLog: string;
-    noAddrError: string;
-  }): Promise<SessionSummary> => {
-    const { selectedLanIp, selectedWifi } = get();
-    let s: SessionSummary | null = null;
-    let lanErr: unknown = null;
-    if (opts.lanIp && opts.lanPort) {
-      try {
-        s = await api.connectLan(opts.lanLocalIp, opts.lanIp, opts.lanPort, opts.deviceName, selectedWifi);
-      } catch (err) {
-        lanErr = err;
-        if (connectCancelled || !opts.bleAddress) throw err;
-        useLiveStore.getState().pushLog('info', opts.fallbackLog);
-      }
-    }
-    if (!s) {
-      if (opts.bleAddress) {
-        s = await api.connectBleSmart(opts.bleAddress, selectedLanIp, opts.deviceName, selectedWifi);
-      } else if (lanErr) {
-        throw lanErr;
-      } else {
-        throw new Error(opts.noAddrError);
-      }
-    }
-    return s;
-  };
+      syncKnownDevices([nextSession]);
+    },
+    dismissReconnectPrompt: (deviceId) => get().dismissReconnectPrompt(deviceId),
+    clearReconnectPrompts: () => set({ reconnectPrompts: {} }),
+  });
 
   return {
     config: null,
@@ -230,9 +229,11 @@ export const useAppStore = create<AppStore>((set, get) => {
     debugMode: false,
     showWizard: false,
     activeTab: 'dashboard',
+    dashboardMode: 'connect',
     accounts: [],
     activeAccount: null,
-    session: DEFAULT_SESSION,
+    sessions: {},
+    selectedDeviceId: null,
     interfaces: [],
     wifiInterfaces: [],
     selectedWifi: '',
@@ -240,15 +241,15 @@ export const useAppStore = create<AppStore>((set, get) => {
     bleDevices: [],
     lanDevices: [],
     scanning: false,
-    connecting: false,
-    apps: [],
-    appsLoading: false,
-    relayState: DEFAULT_RELAY,
-    activeCall: null,
+    connectingTargets: {},
+    appsByDevice: {},
+    appsLoadingByDevice: {},
+    relayByDevice: {},
+    callsByDevice: {},
     clipboardHistory: [],
     receivedDir: '',
     qrModalOpen: false,
-    reconnectPrompt: null,
+    reconnectPrompts: {},
     versionInfo: null,
     mismatchDismissed: false,
     restartingDaemon: false,
@@ -258,95 +259,189 @@ export const useAppStore = create<AppStore>((set, get) => {
     setDebugMode: (debugMode) => set({ debugMode }),
     setShowWizard: (showWizard) => set({ showWizard }),
     setActiveTab: (activeTab) => set({ activeTab }),
+    setDashboardMode: (dashboardMode) => set({ dashboardMode }),
+    selectDevice: (deviceId) =>
+      set((s) => ({
+        selectedDeviceId: deviceId,
+        dashboardMode: deviceId && s.sessions[deviceId] ? 'device' : s.dashboardMode,
+      })),
     setInterfaces: (interfaces) => set({ interfaces }),
     setWifiInterfaces: (wifiInterfaces) => set({ wifiInterfaces }),
     setSelectedWifi: (selectedWifi) => set({ selectedWifi }),
     setSelectedLanIp: (selectedLanIp) => set({ selectedLanIp }),
     setQrModalOpen: (qrModalOpen) => set({ qrModalOpen }),
-    setReconnectPrompt: (reconnectPrompt) => set({ reconnectPrompt }),
+    dismissReconnectPrompt: (deviceId) =>
+      set((s) => {
+        const next = { ...s.reconnectPrompts };
+        delete next[deviceId];
+        return { reconnectPrompts: next };
+      }),
     setVersionInfo: (versionInfo) => set({ versionInfo }),
     setMismatchDismissed: (mismatchDismissed) => set({ mismatchDismissed }),
 
-    applySessionUpdate: (s) => {
-      const dropped = get().session.connected && !s.connected;
-      if (s.connected) {
-        set({ session: s, reconnectPrompt: null });
-        return;
+    applySessionsUpdate: (list) => {
+      const prev = get();
+      const nextSessions: Record<string, SessionSummary> = {};
+      for (const s of list) {
+        nextSessions[s.device_id] = s;
       }
-      const lastDevice = get().config?.last_device;
+
+      const nextApps = { ...prev.appsByDevice };
+      const nextRelay = { ...prev.relayByDevice };
+      const nextCalls = { ...prev.callsByDevice };
+      const nextPrompts = { ...prev.reconnectPrompts };
+      const known = prev.config?.known_devices ?? [];
+
+      for (const s of list) {
+        delete nextPrompts[s.device_id];
+        if (!s.relay_enabled) {
+          nextRelay[s.device_id] = emptyRelayState(s.device_id);
+        }
+      }
+
+      for (const oldId of Object.keys(prev.sessions)) {
+        if (!nextSessions[oldId]) {
+          delete nextApps[oldId];
+          delete nextRelay[oldId];
+          delete nextCalls[oldId];
+          const wasManual = manualDisconnectIds.delete(oldId);
+          if (!wasManual) {
+            const saved = known.find((d) => d.device_id === oldId);
+            if (saved) nextPrompts[oldId] = saved;
+          }
+        }
+      }
+
+      const nextIds = Object.keys(nextSessions);
+      const nextSelected =
+        prev.selectedDeviceId && nextSessions[prev.selectedDeviceId]
+          ? prev.selectedDeviceId
+          : nextIds[0] ?? null;
+      const nextMode =
+        nextIds.length === 0
+          ? 'connect'
+          : prev.selectedDeviceId === null
+            ? 'device'
+            : prev.dashboardMode;
+
       set({
-        session: s,
-        apps: [],
-        relayState: DEFAULT_RELAY,
-        activeCall: null,
-        ...(dropped && !manualDisconnect && lastDevice
-          ? { reconnectPrompt: lastDevice.name || translate('common.phone') }
-          : {}),
+        sessions: nextSessions,
+        selectedDeviceId: nextSelected,
+        dashboardMode: nextMode,
+        appsByDevice: nextApps,
+        relayByDevice: nextRelay,
+        callsByDevice: nextCalls,
+        reconnectPrompts: nextPrompts,
       });
-      manualDisconnect = false;
+
+      syncKnownDevices(list);
+
+      for (const s of list) {
+        if (s.relay_enabled && !nextRelay[s.device_id]?.enabled) {
+          void api
+            .getRelayState(s.device_id)
+            .then((rs) => {
+              set((cur) => ({
+                relayByDevice: { ...cur.relayByDevice, [s.device_id]: rs },
+              }));
+            })
+            .catch(() => {});
+        }
+      }
     },
 
-    setActiveCall: (activeCall) => set({ activeCall }),
-
-    toggleCalling: (enabled) => {
-      void runAction(() => api.setCallingEnabled(enabled));
+    applyCallSignal: (signal) => {
+      set((s) => {
+        const next = { ...s.callsByDevice };
+        if (signal.call) next[signal.device_id] = signal.call;
+        else delete next[signal.device_id];
+        return { callsByDevice: next };
+      });
     },
 
-    dialNumber: async (number) => {
-      await runAction(() => api.dialNumber(number));
+    toggleCalling: (deviceId, enabled) => {
+      void runAction(() => api.setCallingEnabled(deviceId, enabled));
     },
 
-    answerCall: () => {
-      void runAction(() => api.answerCall());
+    dialNumber: async (deviceId, number) => {
+      await runAction(() => api.dialNumber(deviceId, number));
     },
 
-    rejectCall: () => {
-      void runAction(() => api.rejectCall());
+    answerCall: (deviceId) => {
+      void runAction(() => api.answerCall(deviceId));
     },
 
-    hangupCall: () => {
-      void runAction(() => api.hangupCall());
+    rejectCall: (deviceId) => {
+      void runAction(() => api.rejectCall(deviceId));
     },
 
-    holdCall: (hold) => {
-      void runAction(() => api.holdCall(hold));
+    hangupCall: (deviceId) => {
+      void runAction(() => api.hangupCall(deviceId));
     },
 
-    silenceCall: () => {
-      void runAction(() => api.silenceCall());
+    holdCall: (deviceId, hold) => {
+      void runAction(() => api.holdCall(deviceId, hold));
     },
 
-    toggleCallMicMute: () => {
-      const muted = !(get().activeCall?.mic_muted ?? false);
-      void runAction(() => api.setCallMicMuted(muted));
+    silenceCall: (deviceId) => {
+      void runAction(() => api.silenceCall(deviceId));
     },
 
-    transferCallToPhone: () => {
-      void runAction(() => api.transferCallToPhone());
+    toggleCallMicMute: (deviceId) => {
+      const muted = !(get().callsByDevice[deviceId]?.mic_muted ?? false);
+      void runAction(() => api.setCallMicMuted(deviceId, muted));
+    },
+
+    transferCallToPhone: (deviceId) => {
+      void runAction(() => api.transferCallToPhone(deviceId));
     },
 
     pushClipboardEntry: (entry) =>
       set((s) => ({ clipboardHistory: [entry, ...s.clipboardHistory].slice(0, 30) })),
 
-    applyRelayEvent: (ev) => {
+    applyRelaySignal: (signal) => {
+      const { device_id, event: ev } = signal;
       switch (ev.kind) {
         case 'app_changed':
-          set((s) => ({ relayState: { ...s.relayState, enabled: true, app: ev.app } }));
+          set((s) => ({
+            relayByDevice: {
+              ...s.relayByDevice,
+              [device_id]: {
+                ...(s.relayByDevice[device_id] ?? emptyRelayState(device_id)),
+                enabled: true,
+                app: ev.app,
+              },
+            },
+          }));
           break;
         case 'content':
-          set((s) => ({ relayState: { ...s.relayState, enabled: true, content: ev.content } }));
+          set((s) => ({
+            relayByDevice: {
+              ...s.relayByDevice,
+              [device_id]: {
+                ...(s.relayByDevice[device_id] ?? emptyRelayState(device_id)),
+                enabled: true,
+                content: ev.content,
+              },
+            },
+          }));
           break;
         case 'closed':
-          set({ relayState: DEFAULT_RELAY });
+          set((s) => ({
+            relayByDevice: {
+              ...s.relayByDevice,
+              [device_id]: emptyRelayState(device_id),
+            },
+          }));
           break;
         case 'mirror_requested':
           if (get().config?.auto_open_phone_mirror) {
-            void runAction(() => api.openDesktopViewer());
+            void runAction(() => api.openDesktopViewer(device_id));
           }
           break;
         case 'attach_requested':
           if (get().config?.auto_open_phone_mirror) {
-            void runAction(() => api.attachScreenViewer());
+            void runAction(() => api.attachScreenViewer(device_id));
           }
           break;
         case 'error':
@@ -362,81 +457,113 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     refreshLiveState: async () => {
-      const [session, receivedDir, relayState, clipboardHistory, activeCall] = await Promise.all([
-        api.sessionInfo(),
+      const [sessionList, receivedDir, clipboardHistory, activeCalls] = await Promise.all([
+        api.listSessions(),
         api.getReceivedDir(),
-        api.getRelayState(),
         api.getClipboardHistory(),
-        api.getActiveCall().catch(() => null),
+        api.getActiveCalls().catch(() => [] as ActiveCallDto[]),
       ]);
-      set({ session, receivedDir, relayState, clipboardHistory, activeCall });
+      const relayEntries = await Promise.all(
+        sessionList.map(async (s) => {
+          const rs = await api
+            .getRelayState(s.device_id)
+            .catch(() => emptyRelayState(s.device_id));
+          return [s.device_id, rs] as const;
+        }),
+      );
+      const relayByDevice: Record<string, RelayStateDto> = {};
+      for (const [id, rs] of relayEntries) relayByDevice[id] = rs;
+      const callsByDevice: Record<string, ActiveCallDto> = {};
+      for (const c of activeCalls) callsByDevice[c.device_id] = c;
+      const sessionsMap: Record<string, SessionSummary> = {};
+      for (const s of sessionList) sessionsMap[s.device_id] = s;
+      const prevSelected = get().selectedDeviceId;
+      const selectedDeviceId =
+        prevSelected && sessionsMap[prevSelected]
+          ? prevSelected
+          : sessionList[0]?.device_id ?? null;
+      set({
+        sessions: sessionsMap,
+        selectedDeviceId,
+        dashboardMode: selectedDeviceId ? 'device' : 'connect',
+        receivedDir,
+        relayByDevice,
+        clipboardHistory,
+        callsByDevice,
+      });
+      syncKnownDevices(sessionList);
     },
 
-    saveConfig: async (next) => {
-      const prevDir = get().config?.received_dir ?? '';
-      await runAction(
-        () => api.saveConfig(next),
-        async (saved) => {
-          set({ config: saved });
-          if (saved.received_dir !== prevDir) {
-            try {
-              set({ receivedDir: await api.getReceivedDir() });
-            } catch {
-              if (saved.received_dir) set({ receivedDir: saved.received_dir });
-            }
-          }
-        },
-      );
-    },
+    patchConfig: (updater) => persistConfig((cur) => (cur ? updater(cur) : null)),
+    saveConfig: (next) => persistConfig(() => next),
 
     selectWifi: (iface) => {
       set({ selectedWifi: iface });
-      const cur = get().config;
-      if (cur) void get().saveConfig({ ...cur, preferred_wifi_iface: iface });
+      void get().patchConfig((cur) => ({ ...cur, preferred_wifi_iface: iface }));
     },
 
     selectLanIp: (ip) => {
       set({ selectedLanIp: ip });
-      const cur = get().config;
       const iface = get().interfaces.find((i) => i.address === ip);
-      if (cur) {
-        void get().saveConfig({
-          ...cur,
-          preferred_lan_iface: iface?.name ?? cur.preferred_lan_iface,
-          preferred_lan_ip: ip,
-        });
-      }
+      void get().patchConfig((cur) => ({
+        ...cur,
+        preferred_lan_iface: iface?.name ?? cur.preferred_lan_iface,
+        preferred_lan_ip: ip,
+      }));
     },
 
-    forgetLastDevice: () => {
-      const cur = get().config;
-      if (cur) void get().saveConfig({ ...cur, last_device: null });
+    toggleSavedDeviceAutoConnect: (deviceId) => {
+      void get().patchConfig((cur) => ({
+        ...cur,
+        known_devices: (cur.known_devices ?? []).map((d) =>
+          d.device_id === deviceId ? { ...d, auto_connect: !d.auto_connect } : d,
+        ),
+      }));
     },
 
-    openDesktop: async () => {
-      await runAction(() => api.openDesktopViewer());
+    forgetSavedDevice: (deviceId) => {
+      void get().patchConfig((cur) => ({
+        ...cur,
+        known_devices: (cur.known_devices ?? []).filter((d) => d.device_id !== deviceId),
+      }));
+      get().dismissReconnectPrompt(deviceId);
     },
 
-    openApp: async (pkg) => {
-      await runAction(() => api.openAppViewer(pkg));
+    openDesktop: async (deviceId) => {
+      await runAction(() => api.openDesktopViewer(deviceId));
     },
 
-    refreshApps: async () => {
-      if (!get().session.connected) return;
-      set({ appsLoading: true });
+    openApp: async (deviceId, pkg) => {
+      await runAction(() => api.openAppViewer(deviceId, pkg));
+    },
+
+    refreshApps: async (deviceId) => {
+      if (!get().sessions[deviceId]) return;
+      set((s) => ({
+        appsLoadingByDevice: { ...s.appsLoadingByDevice, [deviceId]: true },
+      }));
       await runAction(
-        () => api.listApps(),
-        (apps) => set({ apps }),
+        () => api.listApps(deviceId),
+        (apps) =>
+          set((s) => ({
+            appsByDevice: { ...s.appsByDevice, [deviceId]: apps },
+          })),
       );
-      set({ appsLoading: false });
+      set((s) => ({
+        appsLoadingByDevice: { ...s.appsLoadingByDevice, [deviceId]: false },
+      }));
     },
 
-    openRelay: async () => {
+    toggleRelay: (deviceId, enabled) => {
+      void runAction(() => api.setRelayEnabled(deviceId, enabled));
+    },
+
+    openRelay: async (deviceId) => {
       await runAction(
-        () => api.openRelay(),
+        () => api.openRelay(deviceId),
         async (res) => {
           if (res.kind === 'app') {
-            await get().openApp(res.package);
+            await get().openApp(deviceId, res.package);
           } else if (res.kind === 'external') {
             notify('info', translate('app.toast.openedTarget', { target: res.target }));
           } else if (res.kind === 'file') {
@@ -446,17 +573,16 @@ export const useAppStore = create<AppStore>((set, get) => {
       );
     },
 
-    sendFiles: async (paths) => {
+    sendFiles: async (deviceId, paths) => {
+      const devName = get().sessions[deviceId]?.display_name || deviceId;
       await runAction(
-        () => api.sendFiles(paths),
-        (tid) => useLiveStore.getState().addActiveTransferId(tid),
+        () => api.sendFiles(deviceId, paths),
+        (tid) => useLiveStore.getState().registerOutgoingTransfer(tid, deviceId, devName),
       );
     },
 
-    cancelTransfers: () => {
-      for (const tid of useLiveStore.getState().activeTransferIds) {
-        void runAction(() => api.cancelTransfer(tid));
-      }
+    cancelTransfer: (transferId) => {
+      void runAction(() => api.cancelTransfer(transferId));
     },
 
     openReceivedDir: () => {
@@ -464,22 +590,23 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (dir) void runAction(() => api.openDir(dir));
     },
 
-    toggleClipboard: (enabled) => {
-      void runAction(() => api.setClipboardEnabled(enabled));
+    toggleClipboard: (deviceId, enabled) => {
+      void runAction(() => api.setClipboardEnabled(deviceId, enabled));
     },
 
-    sendClipboardText: (text) => {
+    sendClipboardText: (deviceId, text) => {
       void runAction(
-        () => api.sendClipboardText(text),
+        () => api.sendClipboardText(deviceId, text),
         () => notify('info', translate('app.toast.sentToPhone')),
       );
     },
 
-    openCamera: (cameraId, width, height) => {
+    openCamera: (deviceId, cameraId, width, height) => {
       const cur = get().config;
       if (!cur) return;
       void runAction(() =>
         api.openCameraViewer(
+          deviceId,
           cameraId,
           width,
           height,
@@ -489,9 +616,9 @@ export const useAppStore = create<AppStore>((set, get) => {
       );
     },
 
-    setAppWindowSize: async (pkg, width, height) => {
+    setAppWindowSize: async (key, width, height) => {
       await runAction(
-        () => api.setAppWindowSize(pkg, width, height),
+        () => api.setAppWindowSize(key, width, height),
         (config) => set({ config }),
       );
     },
@@ -502,6 +629,16 @@ export const useAppStore = create<AppStore>((set, get) => {
         (config) => {
           set({ config });
           notify('info', translate('app.toast.appSizesReset'));
+        },
+      );
+    },
+
+    resetViewerPositions: async () => {
+      await runAction(
+        () => api.resetViewerPositions(),
+        (config) => {
+          set({ config });
+          notify('info', translate('app.toast.viewerPositionsReset'));
         },
       );
     },
@@ -525,7 +662,10 @@ export const useAppStore = create<AppStore>((set, get) => {
     switchAccount: (id) => {
       void runAction(
         () => api.loadAccount(id),
-        () => get().refreshAccounts().then(() => undefined),
+        async () => {
+          await get().refreshAccounts();
+          await get().refreshLiveState().catch(() => {});
+        },
       );
     },
 
@@ -567,134 +707,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       set({ scanning: false });
     },
 
-    cancelConnect: async () => {
-      connectCancelled = true;
-      await runAction(() => api.cancelConnect());
-    },
-
-    connectDevice: async (dev) => {
-      const cur = get().config;
-      if (!cur) return;
-      await runConnectAction(async () => {
-        const s = await connectLanWithBleFallback({
-          lanLocalIp: dev.lan?.local_ip || get().selectedLanIp,
-          lanIp: dev.lan?.ip ?? null,
-          lanPort: dev.lan?.port ?? null,
-          bleAddress: dev.ble?.address ?? null,
-          deviceName: cur.device_name,
-          fallbackLog: translate('app.log.lanFallbackConnect'),
-          noAddrError: translate('app.err.deviceNoAddr'),
-        });
-        const isLan = s.link_kind === 'Lan';
-        return {
-          session: s,
-          remember: {
-            name:
-              dev.name ||
-              s.peer_name ||
-              dev.ble?.address ||
-              dev.lan?.ip ||
-              translate('common.connectedPhone'),
-            ble_address: dev.ble?.address ?? null,
-            lan_ip: isLan ? (s.peer_ip ?? dev.lan?.ip ?? null) : null,
-            lan_port: isLan ? (s.peer_port ?? dev.lan?.port ?? null) : null,
-          },
-        };
-      });
-    },
-
-    connectBleP2p: async (address, name) => {
-      const cur = get().config;
-      if (!cur) return;
-      await runConnectAction(async () => {
-        const s = await api.connectBleToP2p(address, cur.device_name, get().selectedWifi);
-        return {
-          session: s,
-          remember: { name: name || s.peer_name || address, ble_address: address, lan_ip: null, lan_port: null },
-        };
-      });
-    },
-
-    connectBleLan: async (address, name) => {
-      const cur = get().config;
-      if (!cur) return;
-      await runConnectAction(async () => {
-        const { selectedLanIp, selectedWifi } = get();
-        const s = await api.connectBleToLan(address, selectedLanIp, cur.device_name, selectedWifi);
-        return {
-          session: s,
-          remember: { name: name || s.peer_name || address, ble_address: address, lan_ip: s.peer_ip, lan_port: s.peer_port },
-        };
-      });
-    },
-
-    connectLan: async (ip, port, name, localIp) => {
-      const cur = get().config;
-      if (!cur) return;
-      await runConnectAction(async () => {
-        const { selectedLanIp, selectedWifi } = get();
-        const s = await api.connectLan(localIp || selectedLanIp, ip, port, cur.device_name, selectedWifi);
-        const latest = get().config;
-        const prevBle = latest?.last_device?.lan_ip === ip ? latest.last_device.ble_address : null;
-        return {
-          session: s,
-          remember: { name: name || s.peer_name || ip, ble_address: prevBle, lan_ip: ip, lan_port: s.peer_port ?? port },
-        };
-      });
-    },
-
-    reconnectLast: async () => {
-      const cur = get().config;
-      const last = cur?.last_device;
-      if (!cur || !last) return;
-      await runConnectAction(
-        async () => {
-          const s = await connectLanWithBleFallback({
-            lanLocalIp: '',
-            lanIp: last.lan_ip,
-            lanPort: last.lan_port,
-            bleAddress: last.ble_address,
-            deviceName: cur.device_name,
-            fallbackLog: translate('app.log.lanFallbackReconnect'),
-            noAddrError: translate('app.err.lastDeviceNoAddr'),
-          });
-          const isLan = s.link_kind === 'Lan';
-          return {
-            session: s,
-            remember: {
-              name: last.name || s.peer_name || translate('common.connectedPhone'),
-              ble_address: last.ble_address,
-              lan_ip: isLan ? (s.peer_ip ?? last.lan_ip) : null,
-              lan_port: isLan ? (s.peer_port ?? last.lan_port) : null,
-            },
-          };
-        },
-        {
-          onError: async (err, cancelled) => {
-            if (!cancelled) {
-              notify('error', translate('app.toast.reconnectFailed', { error: String(err) }));
-            } else {
-              notify('info', translate('app.toast.connectCancelled'));
-            }
-          },
-        },
-      );
-    },
-
-    upgradeP2p: async () => {
-      await runConnectAction(async () => ({
-        session: await api.upgradeToP2p(get().selectedWifi),
-        refreshLive: false,
-      }));
-    },
-
-    disconnect: () => {
-      manualDisconnect = true;
-      set({ reconnectPrompt: null });
-      void api.disconnect().catch((err) => {
-        manualDisconnect = false;
-        notify('error', String(err));
-      });
-    },
+    ...connectActions,
   };
 });

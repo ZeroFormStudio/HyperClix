@@ -1,13 +1,10 @@
 //! D-Bus account management and environment check handlers.
 
-use crate::{
-    account::{
-        account_summary, dbus_err, parse_profile, parse_region, record_summary, resolve_account_id,
-    },
-    native_clipboard::NativeMonitor,
-    state::HyperClixDaemon,
+use super::dbus_err;
+use crate::{clipboard::native::NativeMonitor, state::HyperClixDaemon};
+use hyperclix_core::{
+    Account, AccountRecord, AccountStore, DeviceProfile, QrLogin, ServiceRegion, discovery,
 };
-use hyperclix_core::{AccountStore, QrLogin, discovery};
 use hyperclix_ipc::{AccountSummary, EnvCheckDto, QrLoginInfo};
 use zbus::fdo;
 
@@ -29,33 +26,48 @@ impl HyperClixDaemon {
         serde_json::to_string(&summary).map_err(dbus_err)
     }
 
+    async fn activate_account(&self, account: Account) {
+        let new_key = account.account_key();
+        let switching = {
+            let st = self.state.lock().await;
+            st.account
+                .as_ref()
+                .is_some_and(|cur| cur.account_key() != new_key)
+        };
+        if switching {
+            self.cancel_connect_attempt("").await;
+            self.teardown_all_sessions().await;
+        }
+        self.state.lock().await.account = Some(account);
+    }
+
     pub(super) async fn handle_load_account(&self, selector: &str) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
+        self.stop_startup_reconnect().await;
         let store = AccountStore::default_store();
         let id = resolve_account_id(&store, selector)?;
         let (_record, account) = store.load(&id).await.map_err(dbus_err)?;
         let summary = account_summary(&account, true);
-        self.state.lock().await.account = Some(account);
+        self.activate_account(account).await;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
 
     pub(super) async fn handle_register_account(&self, selector: &str) -> fdo::Result<String> {
-        self.stop_boot_reconnect().await;
+        self.stop_startup_reconnect().await;
         let store = AccountStore::default_store();
         let id = resolve_account_id(&store, selector)?;
         let (_record, account) = store.register_existing(&id).await.map_err(dbus_err)?;
         let summary = account_summary(&account, true);
-        self.state.lock().await.account = Some(account);
+        self.activate_account(account).await;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
 
     pub(super) async fn handle_remove_account(&self, id: &str) -> fdo::Result<()> {
-        self.stop_boot_reconnect().await;
+        self.stop_startup_reconnect().await;
         {
             let st = self.state.lock().await;
-            if st.active.is_some() {
+            if st.sessions.values().any(|s| s.account_id == id) {
                 return Err(fdo::Error::Failed(
-                    "disconnect from phone before removing account".into(),
+                    "disconnect active devices on this account before removing it".into(),
                 ));
             }
         }
@@ -90,7 +102,7 @@ impl HyperClixDaemon {
         if let Some(dir) = prev_staging {
             let _ = tokio::fs::remove_dir_all(dir).await;
         }
-        let login = match QrLogin::begin_with_options(&staging, "miconnect", region, locale).await {
+        let login = match QrLogin::begin(&staging, "miconnect", region, locale).await {
             Ok(login) => login,
             Err(err) => {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
@@ -122,9 +134,8 @@ impl HyperClixDaemon {
                             .await
                         {
                             Ok((record, account)) => {
-                                let mut st = daemon.state.lock().await;
-                                if st.login_gen == my_gen {
-                                    st.account = Some(account);
+                                if daemon.state.lock().await.login_gen == my_gen {
+                                    daemon.activate_account(account).await;
                                 }
                                 (true, record.display_name())
                             }
@@ -232,6 +243,77 @@ impl HyperClixDaemon {
         };
         serde_json::to_string(&dto).map_err(dbus_err)
     }
+}
+
+fn parse_profile(raw: &str) -> fdo::Result<DeviceProfile> {
+    DeviceProfile::parse_slug(raw).ok_or_else(|| {
+        fdo::Error::InvalidArgs(format!(
+            "unknown profile `{raw}` (expected `pc` or `other-pc`)"
+        ))
+    })
+}
+
+fn parse_region(raw: &str) -> fdo::Result<ServiceRegion> {
+    ServiceRegion::parse_slug(raw).ok_or_else(|| {
+        fdo::Error::InvalidArgs(format!(
+            "unknown region `{raw}` (expected one of `cn`, `sg`, `de`, `ru`, `i2`, `us`)"
+        ))
+    })
+}
+
+fn account_summary(account: &Account, active: bool) -> AccountSummary {
+    let profile = account.profile();
+    AccountSummary {
+        id: account.account_key(),
+        user_id: account.uid.clone(),
+        device_type: account.device_type,
+        profile: profile.slug().into(),
+        region: account.region.slug().into(),
+        label: String::new(),
+        active,
+        directory: account.directory.display().to_string(),
+    }
+}
+
+fn record_summary(
+    store: &AccountStore,
+    record: &AccountRecord,
+    active_id: Option<&str>,
+) -> AccountSummary {
+    AccountSummary {
+        id: record.id.clone(),
+        user_id: record.user_id.clone(),
+        device_type: record.profile.device_type(),
+        profile: record.profile.slug().into(),
+        region: record.region.slug().into(),
+        label: record.label.clone(),
+        active: active_id == Some(record.id.as_str()),
+        directory: store
+            .account_dir(&record.id)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+    }
+}
+
+fn resolve_account_id(store: &AccountStore, selector: &str) -> fdo::Result<String> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return store.active_id().map_err(dbus_err)?.ok_or_else(|| {
+            fdo::Error::Failed("no saved account; please sign in via QR first".into())
+        });
+    }
+    if store.get(trimmed).map_err(dbus_err)?.is_some() {
+        return Ok(trimmed.to_owned());
+    }
+    if let Some(profile) = DeviceProfile::parse_slug(trimmed) {
+        let accounts = store.list().map_err(dbus_err)?;
+        if let Some(record) = accounts.into_iter().find(|r| r.profile == profile) {
+            return Ok(record.id);
+        }
+    }
+    Err(fdo::Error::Failed(format!(
+        "account record not found: {trimmed}"
+    )))
 }
 
 async fn resolve_p2p_env_status(

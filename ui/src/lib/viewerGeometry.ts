@@ -10,7 +10,7 @@ export interface Point {
 
 type ResizeAnchor = 'width' | 'height' | 'contain' | 'orientation';
 
-export type ResizeDir =
+type ResizeDir =
   | 'East'
   | 'North'
   | 'NorthEast'

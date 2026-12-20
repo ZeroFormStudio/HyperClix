@@ -10,6 +10,7 @@ import {
   Play,
   Smartphone,
 } from 'lucide-react';
+import type { ActiveCallDto } from '../lib/api';
 import { useAppStore } from '../store/appStore';
 import { useI18n } from '../lib/i18n';
 
@@ -20,9 +21,8 @@ function formatDuration(connectedAtMs: number, nowMs: number): string {
   return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
 }
 
-export function ActiveCallBanner() {
+function CallBannerCard({ call, nowMs }: { call: ActiveCallDto; nowMs: number }) {
   const { t } = useI18n();
-  const call = useAppStore((s) => s.activeCall);
   const {
     answerCall,
     rejectCall,
@@ -32,16 +32,6 @@ export function ActiveCallBanner() {
     toggleCallMicMute,
     transferCallToPhone,
   } = useAppStore.getState();
-
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!call?.connected_at_ms) return;
-    setNowMs(Date.now());
-    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
-    return () => window.clearInterval(id);
-  }, [call?.connected_at_ms]);
-
-  if (!call) return null;
 
   const isRinging = call.phase === 'ringing';
   const isHolding = call.phase === 'holding';
@@ -54,10 +44,11 @@ export function ActiveCallBanner() {
           ? t('calling.holding')
           : t('calling.active');
   const title = call.contact_name || call.number;
+  const devId = call.device_id;
 
   return (
     <div
-      className="fixed top-4 right-4 z-50 w-80 ln-popover p-3.5 shadow-xl space-y-3"
+      className="w-80 ln-popover p-3.5 shadow-xl space-y-3"
       style={{ border: '1px solid var(--hc-border-strong)' }}
     >
       <div className="flex items-start justify-between gap-2.5">
@@ -73,11 +64,16 @@ export function ActiveCallBanner() {
           </div>
           <div className="min-w-0">
             <div className="text-[13px] font-medium truncate">{title}</div>
-            <div className="text-[11px] flex items-center gap-1.5" style={{ color: 'var(--hc-text-muted)' }}>
+            <div
+              className="text-[11px] flex items-center gap-1.5"
+              style={{ color: 'var(--hc-text-muted)' }}
+            >
               {call.contact_name && <span className="font-mono truncate">{call.number}</span>}
               <span>{phaseLabel}</span>
               {call.connected_at_ms !== null && (
-                <span className="font-mono tabular">· {formatDuration(call.connected_at_ms, nowMs)}</span>
+                <span className="font-mono tabular">
+                  · {formatDuration(call.connected_at_ms, nowMs)}
+                </span>
               )}
             </div>
           </div>
@@ -93,7 +89,7 @@ export function ActiveCallBanner() {
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={answerCall}
+            onClick={() => answerCall(devId)}
             className="flex-1 py-1.5 px-3 rounded-[6px] text-xs font-medium flex items-center justify-center gap-1.5 text-white"
             style={{ background: '#16a34a' }}
           >
@@ -102,7 +98,7 @@ export function ActiveCallBanner() {
           </button>
           <button
             type="button"
-            onClick={rejectCall}
+            onClick={() => rejectCall(devId)}
             className="flex-1 py-1.5 px-3 rounded-[6px] text-xs font-medium flex items-center justify-center gap-1.5 text-white"
             style={{ background: '#dc2626' }}
           >
@@ -111,7 +107,7 @@ export function ActiveCallBanner() {
           </button>
           <button
             type="button"
-            onClick={silenceCall}
+            onClick={() => silenceCall(devId)}
             className="ln-btn-sec p-1.5"
             title={t('calling.silence')}
           >
@@ -122,7 +118,7 @@ export function ActiveCallBanner() {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={toggleCallMicMute}
+            onClick={() => toggleCallMicMute(devId)}
             className="ln-btn-sec flex-1 py-1.5 px-2 text-xs flex items-center justify-center gap-1"
             title={call.mic_muted ? t('calling.unmuteMic') : t('calling.muteMic')}
           >
@@ -133,7 +129,7 @@ export function ActiveCallBanner() {
           </button>
           <button
             type="button"
-            onClick={() => holdCall(!isHolding)}
+            onClick={() => holdCall(devId, !isHolding)}
             className="ln-btn-sec py-1.5 px-2 text-xs flex items-center justify-center gap-1"
             title={isHolding ? t('calling.unhold') : t('calling.hold')}
           >
@@ -141,7 +137,7 @@ export function ActiveCallBanner() {
           </button>
           <button
             type="button"
-            onClick={transferCallToPhone}
+            onClick={() => transferCallToPhone(devId)}
             className="ln-btn-sec py-1.5 px-2 text-xs flex items-center justify-center gap-1"
             title={t('calling.transferToPhone')}
           >
@@ -149,7 +145,7 @@ export function ActiveCallBanner() {
           </button>
           <button
             type="button"
-            onClick={hangupCall}
+            onClick={() => hangupCall(devId)}
             className="py-1.5 px-3 rounded-[6px] text-xs font-medium flex items-center justify-center gap-1 text-white"
             style={{ background: '#dc2626' }}
             title={t('calling.hangup')}
@@ -159,6 +155,30 @@ export function ActiveCallBanner() {
           </button>
         </div>
       )}
+    </div>
+  );
+}
+
+export function ActiveCallBanner() {
+  const callsByDevice = useAppStore((s) => s.callsByDevice);
+  const calls = Object.values(callsByDevice);
+  const hasConnectedTimer = calls.some((c) => c.connected_at_ms !== null);
+
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (!hasConnectedTimer) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasConnectedTimer]);
+
+  if (calls.length === 0) return null;
+
+  return (
+    <div className="fixed top-4 right-4 z-50 flex flex-col gap-2">
+      {calls.map((call) => (
+        <CallBannerCard key={call.device_id} call={call} nowMs={nowMs} />
+      ))}
     </div>
   );
 }

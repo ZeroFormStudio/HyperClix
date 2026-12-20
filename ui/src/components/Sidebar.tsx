@@ -23,6 +23,7 @@ import {
   type SessionSummary,
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import { DeviceIcon } from './DevicePicker';
 
 export type NavTab =
   | 'dashboard'
@@ -35,27 +36,35 @@ export type NavTab =
 
 interface SidebarProps {
   activeTab: NavTab;
+  dashboardMode: 'device' | 'connect';
   onSelectTab: (tab: NavTab) => void;
-  session: SessionSummary;
+  sessions: SessionSummary[];
+  selectedDeviceId: string | null;
   accounts: AccountSummary[];
   activeAccount: AccountSummary | null;
-  relayState: RelayStateDto;
+  relayByDevice: Record<string, RelayStateDto>;
+  onSelectDevice: (deviceId: string) => void;
+  onAddDevice: () => void;
   onSwitchAccount: (id: string) => void;
   onRefreshCert: (id: string) => void;
   onRemoveAccount: (id: string) => void;
   onOpenQrLogin: () => void;
   onQuickScan: () => void;
   onQuickMirror: () => void;
-  onOpenRelay: () => void;
+  onOpenRelay: (deviceId: string) => void;
 }
 
 export function Sidebar({
   activeTab,
+  dashboardMode,
   onSelectTab,
-  session,
+  sessions,
+  selectedDeviceId,
   accounts,
   activeAccount,
-  relayState,
+  relayByDevice,
+  onSelectDevice,
+  onAddDevice,
   onSwitchAccount,
   onRefreshCert,
   onRemoveAccount,
@@ -89,19 +98,22 @@ export function Sidebar({
     { id: 'camera', label: t('nav.camera'), icon: Camera },
   ];
 
+  const activeRelay = selectedDeviceId ? relayByDevice[selectedDeviceId] : undefined;
   const relayLabel =
-    relayState.app?.name ||
-    (relayState.content && 'Browser' in relayState.content
+    activeRelay?.app?.name ||
+    (activeRelay?.content && 'Browser' in activeRelay.content
       ? t('sidebar.relayBrowser')
-      : relayState.content && 'Office' in relayState.content
+      : activeRelay?.content && 'Office' in activeRelay.content
         ? t('sidebar.relayOffice')
         : null);
 
-  const linkBadge = formatLinkBadge(session.link_kind);
+  const activeAccountInUse = Boolean(
+    activeAccount && sessions.some((s) => s.account_id === activeAccount.id),
+  );
 
   return (
     <aside className="ln-sidebar w-[184px] shrink-0 flex flex-col px-2.5 py-2.5 relative">
-      {/* Top workspace/account switcher row (authentic Linear chrome) */}
+      {/* Top workspace/account switcher row */}
       <div
         data-tauri-drag-region
         className="flex items-center justify-between gap-1 mb-2.5"
@@ -130,7 +142,7 @@ export function Sidebar({
           <button
             type="button"
             onClick={onQuickMirror}
-            disabled={!session.connected}
+            disabled={!selectedDeviceId}
             className="ln-icon-btn disabled:opacity-35"
             title={t('sidebar.openDesktop')}
           >
@@ -218,7 +230,7 @@ export function Sidebar({
                 </button>
                 <button
                   type="button"
-                  disabled={session.connected}
+                  disabled={activeAccountInUse}
                   onClick={() => {
                     setMenuOpen(false);
                     onRemoveAccount(activeAccount.id);
@@ -254,73 +266,98 @@ export function Sidebar({
         })}
       </nav>
 
-      {/* Collapsible Group: Device */}
-      <div className="mt-4">
-        <button
-          type="button"
-          onClick={() => setDeviceGroupOpen((v) => !v)}
-          className="px-2 mb-1 text-[11px] font-medium flex items-center gap-1 hover:opacity-80"
-          style={{ color: 'var(--hc-text-subtle)' }}
-        >
-          <span>{t('nav.group.device')}</span>
-          <span className="text-[9px]">{deviceGroupOpen ? '▾' : '▸'}</span>
-        </button>
+      {/* Collapsible Group: Devices (native multi-device switcher + add button) */}
+      <div className="mt-4 flex-1 min-h-0 flex flex-col">
+        <div className="px-2 mb-1 flex items-center justify-between">
+          <button
+            type="button"
+            onClick={() => setDeviceGroupOpen((v) => !v)}
+            className="text-[11px] font-medium flex items-center gap-1 hover:opacity-80"
+            style={{ color: 'var(--hc-text-subtle)' }}
+          >
+            <span>{t('nav.group.device')}</span>
+            {sessions.length > 0 && (
+              <span className="font-mono text-[10px] opacity-75">({sessions.length})</span>
+            )}
+            <span className="text-[9px]">{deviceGroupOpen ? '▾' : '▸'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={onAddDevice}
+            className="p-0.5 rounded hover:bg-[var(--hc-nav-hover)]"
+            style={{ color: 'var(--hc-text-subtle)' }}
+            title={t('sidebar.addDevice')}
+          >
+            <Plus size={12} />
+          </button>
+        </div>
+
         {deviceGroupOpen && (
-          <div className="space-y-0.5">
-            {session.connected ? (
-              <>
+          <div className="space-y-0.5 overflow-y-auto">
+            {sessions.map((s) => {
+              const isSelected = s.device_id === selectedDeviceId;
+              const linkBadge = formatLinkBadge(s.link_kind);
+              return (
                 <button
+                  key={s.device_id}
                   type="button"
-                  onClick={() => onSelectTab('dashboard')}
+                  onClick={() => {
+                    onSelectDevice(s.device_id);
+                    if (activeTab === 'dashboard' && dashboardMode === 'connect') {
+                      onSelectTab('dashboard');
+                    }
+                  }}
+                  data-active={isSelected && !(activeTab === 'dashboard' && dashboardMode === 'connect')}
                   className="ln-nav justify-between"
                 >
-                  <span className="flex items-center gap-2 min-w-0">
+                  <span className="flex items-center gap-1.5 min-w-0">
                     <span
                       className="w-1.5 h-1.5 rounded-full shrink-0"
                       style={{ background: 'var(--hc-success)' }}
                     />
+                    <DeviceIcon
+                      deviceType={s.device_type}
+                      size={12.5}
+                      className="opacity-70 shrink-0"
+                    />
                     <span className="truncate" style={{ color: 'var(--hc-text)' }}>
-                      {session.peer_name || t('common.connectedPhone')}
+                      {s.display_name || s.device_id}
                     </span>
                   </span>
                   {linkBadge && (
-                    <span className="text-[10px] font-mono opacity-55 shrink-0">
-                      {linkBadge}
-                    </span>
+                    <span className="text-[10px] font-mono opacity-55 shrink-0">{linkBadge}</span>
                   )}
                 </button>
+              );
+            })}
 
-                {relayLabel && (
-                  <button
-                    type="button"
-                    onClick={onOpenRelay}
-                    className="ln-nav"
-                    title={t('sidebar.openRelayHint')}
-                  >
-                    <Globe size={13.5} strokeWidth={1.75} className="opacity-75 shrink-0" />
-                    <span className="truncate">{relayLabel}</span>
-                  </button>
-                )}
-              </>
-            ) : (
+            {selectedDeviceId && relayLabel && (
               <button
                 type="button"
-                onClick={() => onSelectTab('dashboard')}
+                onClick={() => onOpenRelay(selectedDeviceId)}
                 className="ln-nav"
+                title={t('sidebar.openRelayHint')}
               >
-                <span
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                  style={{ background: 'var(--hc-text-subtle)' }}
-                />
-                <span>{t('common.notConnected')}</span>
+                <Globe size={13.5} strokeWidth={1.75} className="opacity-75 shrink-0" />
+                <span className="truncate">{relayLabel}</span>
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onAddDevice}
+              data-active={activeTab === 'dashboard' && dashboardMode === 'connect'}
+              className="ln-nav"
+            >
+              <Plus size={13} strokeWidth={1.75} className="opacity-70 shrink-0" />
+              <span className="truncate">{t('sidebar.addDevice')}</span>
+            </button>
           </div>
         )}
       </div>
 
       {/* Collapsible Group: System */}
-      <div className="mt-4">
+      <div className="mt-3 shrink-0">
         <button
           type="button"
           onClick={() => setSystemGroupOpen((v) => !v)}

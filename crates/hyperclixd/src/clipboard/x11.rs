@@ -1,7 +1,7 @@
 //! Pure-Rust X11 / XWayland clipboard monitor and owner via `x11rb` + `XFixes`.
 //! Enables bidirectional clipboard sync on pure X11 desktops and on Ubuntu GNOME Wayland
 //! (via Mutter's XWayland clipboard bridge) with zero C/GTK dependencies.
-use crate::native_clipboard::{MAX_CLIPBOARD_BYTES, SelectionData, select_image_mime};
+use super::native::{MAX_CLIPBOARD_BYTES, SelectionData, select_image_mime};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},

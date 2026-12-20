@@ -1,10 +1,36 @@
 //! Screen and camera viewer lifecycle, input forwarding, audio, and window sizing commands.
 
 use super::{UiState, err_str, normalize_app_size};
-use crate::{config, keymap, video_server::ViewerBootstrap, viewer};
+use crate::{
+    config, keymap,
+    video_server::{ViewerBootstrap, ViewerMeta},
+    viewer,
+};
 use hyperclix_ipc::{ScreenInputDto, ScreenStreamMeta, events, stream_hints};
 use hyperclix_media::{MediaPlayer, PlaybackOptions};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+fn format_viewer_title(primary: &str, device_name: &str) -> String {
+    let dev = device_name.trim();
+    if dev.is_empty() || primary.eq_ignore_ascii_case(dev) {
+        primary.to_owned()
+    } else {
+        format!("{primary} · {dev}")
+    }
+}
+
+fn format_virtual_camera_name(base: &str, device_name: &str) -> String {
+    let base = match base.trim() {
+        "" => hyperclix_media::DEFAULT_VIRTUAL_CAMERA_NAME,
+        other => other,
+    };
+    let dev = device_name.trim();
+    if dev.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base} ({dev})")
+    }
+}
 
 async fn launch_screen_viewer(
     app: &AppHandle,
@@ -25,14 +51,15 @@ async fn launch_screen_viewer(
             hw_decode: cfg.hw_decode_enabled,
         },
     );
-    let title = if meta.app_name.is_empty() {
-        fallback_title.to_owned()
+    let primary = if meta.app_name.is_empty() {
+        fallback_title
     } else {
-        meta.app_name.clone()
+        meta.app_name.as_str()
     };
+    let title = format_viewer_title(primary, &meta.device_name);
     let (w, h) =
         viewer::preferred_screen_dims(meta.width, meta.height, meta.real_width, meta.real_height);
-    let bootstrap = state.video.register_screen(meta, player).await;
+    let bootstrap = state.video.register(ViewerMeta::Screen(meta), player).await;
     viewer::launch_viewer_window(
         app,
         state.video.clone(),
@@ -45,73 +72,85 @@ async fn launch_screen_viewer(
     .await
 }
 
-pub(crate) async fn open_desktop_for_app(app: &AppHandle) -> Result<ViewerBootstrap, String> {
+pub(crate) async fn open_desktop(
+    app: &AppHandle,
+    device_id: &str,
+) -> Result<ViewerBootstrap, String> {
     let state = app.state::<UiState>();
     let (meta, stream) = state
         .require_daemon()
         .await?
-        .open_desktop()
+        .open_desktop(device_id)
         .await
         .map_err(err_str)?;
-    launch_screen_viewer(app, &state, meta, stream, "desktop", "Phone Desktop").await
+    let window_key = format!("{}:desktop", meta.device_id);
+    launch_screen_viewer(app, &state, meta, stream, &window_key, "Screen").await
 }
 
 #[tauri::command]
-pub(crate) async fn open_desktop_viewer(app: AppHandle) -> Result<ViewerBootstrap, String> {
-    open_desktop_for_app(&app).await
+pub(crate) async fn open_desktop_viewer(
+    app: AppHandle,
+    device_id: String,
+) -> Result<ViewerBootstrap, String> {
+    open_desktop(&app, &device_id).await
 }
 
 #[tauri::command]
 pub(crate) async fn attach_screen_viewer(
     app: AppHandle,
     state: State<'_, UiState>,
+    device_id: String,
 ) -> Result<ViewerBootstrap, String> {
     let (meta, stream) = state
         .require_daemon()
         .await?
-        .attach_screen()
+        .attach_screen(&device_id)
         .await
         .map_err(err_str)?;
-    launch_screen_viewer(&app, &state, meta, stream, "desktop", "Phone App").await
+    let window_key = format!("{}:desktop", meta.device_id);
+    launch_screen_viewer(&app, &state, meta, stream, &window_key, "App").await
 }
 
 #[tauri::command]
 pub(crate) async fn open_app_viewer(
     app: AppHandle,
     state: State<'_, UiState>,
+    device_id: String,
     package: String,
 ) -> Result<ViewerBootstrap, String> {
-    let saved_size = state
-        .config
-        .lock()
-        .await
-        .app_window_sizes
-        .get(&package)
-        .copied();
+    let scoped_key = format!("{device_id}:{package}");
+    let saved_size = {
+        let cfg = state.config.lock().await;
+        cfg.app_window_sizes
+            .get(&scoped_key)
+            .or_else(|| cfg.app_window_sizes.get(&package))
+            .copied()
+    };
     let (w, h) = saved_size.map_or((None, None), |(w, h)| (Some(w), Some(h)));
     let (meta, stream) = state
         .require_daemon()
         .await?
-        .open_app(&package, w, h, None)
+        .open_app(&device_id, &package, w, h, None)
         .await
         .map_err(err_str)?;
-    let window_key = format!("app:{package}");
+    let window_key = format!("{}:app:{package}", meta.device_id);
     launch_screen_viewer(&app, &state, meta, stream, &window_key, &package).await
 }
 
 #[tauri::command]
 pub(crate) async fn open_camera_viewer(
     app: AppHandle,
-    state: State<'_, UiState>,
+    device_id: String,
     camera_id: u32,
     width: u32,
     height: u32,
     virtual_camera: bool,
     virtual_camera_name: String,
 ) -> Result<ViewerBootstrap, String> {
+    let state = app.state::<UiState>();
     let client = state.require_daemon().await?;
     let (meta, stream) = client
-        .open_camera(camera_id, width, height)
+        .open_camera(&device_id, camera_id, width, height)
         .await
         .map_err(err_str)?;
     let hint: &'static str = if meta.hint == stream_hints::CAMERA_HEVC {
@@ -119,7 +158,8 @@ pub(crate) async fn open_camera_viewer(
     } else {
         stream_hints::CAMERA_H264
     };
-    let virtual_camera = virtual_camera.then_some(virtual_camera_name);
+    let virtual_camera =
+        virtual_camera.then(|| format_virtual_camera_name(&virtual_camera_name, &meta.device_name));
     let hw_decode = state.config.lock().await.hw_decode_enabled;
     let player = MediaPlayer::play_fd(
         stream,
@@ -132,13 +172,15 @@ pub(crate) async fn open_camera_viewer(
         },
     );
     let (w, h) = (meta.width, meta.height);
-    let bootstrap = state.video.register_camera(meta, player).await;
+    let window_key = format!("{}:camera", meta.device_id);
+    let title = format_viewer_title("Camera", &meta.device_name);
+    let bootstrap = state.video.register(ViewerMeta::Camera(meta), player).await;
     viewer::launch_viewer_window(
         &app,
         state.video.clone(),
         bootstrap,
-        "camera",
-        "Phone Camera",
+        &window_key,
+        &title,
         w,
         h,
     )
@@ -291,6 +333,7 @@ pub(crate) async fn resize_app_screen(
     app: AppHandle,
     state: State<'_, UiState>,
     stream_id: String,
+    device_id: String,
     package: String,
     width: u32,
     height: u32,
@@ -303,10 +346,15 @@ pub(crate) async fn resize_app_screen(
         .await
         .map_err(err_str)?;
     if !package.is_empty() {
+        let key = if device_id.trim().is_empty() {
+            package
+        } else {
+            format!("{}:{package}", device_id.trim())
+        };
         let updated = {
             let mut cfg = state.config.lock().await;
-            if cfg.app_window_sizes.get(&package) != Some(&(w, h)) {
-                cfg.app_window_sizes.insert(package, (w, h));
+            if cfg.app_window_sizes.get(&key) != Some(&(w, h)) {
+                cfg.app_window_sizes.insert(key, (w, h));
                 let _ = config::save_config(&cfg);
                 Some(cfg.clone())
             } else {

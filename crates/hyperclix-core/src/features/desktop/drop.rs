@@ -6,10 +6,9 @@ use anyhow::{Context, bail, ensure};
 use prost::Message as _;
 use tokio::sync::broadcast;
 
-use super::Screen;
+use super::{Screen, resource::ResourceServer};
 use crate::{
     Result,
-    features::files::resource::ResourceServer,
     protocol::messages::mirror::{
         DragMsg, FrameDecoder, ScreenUpdate, TYPE_DRAG, TYPE_SCREEN, frame_msg,
     },

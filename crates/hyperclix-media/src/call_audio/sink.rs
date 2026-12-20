@@ -30,7 +30,10 @@ pub(super) async fn run_sink(
     #[cfg(feature = "call-audio")]
     let output = CallAudioOutput::start()?;
     let mut demuxer = AudioTsDemuxer::default();
-    let url = format!("rtsp://{peer}:{}/wfd1.0/streamid=0", socket.peer_addr()?.port());
+    let url = format!(
+        "rtsp://{peer}:{}/wfd1.0/streamid=0",
+        socket.peer_addr()?.port()
+    );
     let caps = BTreeMap::from([
         ("wfd_audio_codecs", "LPCM 00000002 00".to_owned()),
         ("wfd_audio_codecs_v2", "63 0 0 0 63".to_owned()),
@@ -125,7 +128,11 @@ struct SinkRtspState {
 
 impl SinkRtspState {
     async fn handle(&mut self, socket: &mut TcpStream, msg: &RtspMessage) -> Result<()> {
-        let cseq = msg.headers.get("cseq").cloned().unwrap_or_else(|| "1".into());
+        let cseq = msg
+            .headers
+            .get("cseq")
+            .cloned()
+            .unwrap_or_else(|| "1".into());
         if msg.start.starts_with("RTSP/") {
             let id: u32 = cseq.parse().unwrap_or(0);
             if let Some(method) = self.sent.remove(&id) {
@@ -152,7 +159,10 @@ impl SinkRtspState {
                         self.rtp_port
                     );
                 } else if method == "PLAY" {
-                    tracing::info!("[call-audio] speaker sink RTSP PLAY response: {}", msg.start);
+                    tracing::info!(
+                        "[call-audio] speaker sink RTSP PLAY response: {}",
+                        msg.start
+                    );
                 }
             }
             return Ok(());

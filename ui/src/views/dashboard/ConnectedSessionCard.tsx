@@ -1,5 +1,7 @@
-import { ArrowRight, Globe, Smartphone } from 'lucide-react';
-import type { AccountSummary, RelayStateDto, SessionSummary } from '../../lib/api';
+import { ArrowRight, Globe } from 'lucide-react';
+import { formatRelayTarget, type AccountSummary, type RelayStateDto, type SessionSummary } from '../../lib/api';
+import { DeviceIcon } from '../../components/DevicePicker';
+import { SettingToggleRow } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
 
 interface ConnectedSessionCardProps {
@@ -7,6 +9,7 @@ interface ConnectedSessionCardProps {
   activeAccount: AccountSummary | null;
   relayState: RelayStateDto;
   onOpenDesktop: () => void;
+  onToggleRelay: (enabled: boolean) => void;
   onOpenRelay: () => void;
 }
 
@@ -15,18 +18,11 @@ export function ConnectedSessionCard({
   activeAccount,
   relayState,
   onOpenDesktop,
+  onToggleRelay,
   onOpenRelay,
 }: ConnectedSessionCardProps) {
   const { t } = useI18n();
-
-  const relayTarget =
-    relayState.content && 'Browser' in relayState.content
-      ? relayState.content.Browser.url
-      : relayState.content && 'Office' in relayState.content
-        ? relayState.content.Office.path || relayState.content.Office.url
-        : relayState.content && 'Intent' in relayState.content
-          ? relayState.content.Intent.uri
-          : relayState.app?.name || null;
+  const relayTarget = session.relay_enabled ? formatRelayTarget(relayState) : null;
 
   return (
     <>
@@ -59,7 +55,7 @@ export function ConnectedSessionCard({
         <div className="ln-card col-span-5 p-4 flex flex-col justify-between gap-4">
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-medium">{t('dashboard.phoneDesktop')}</span>
-            <Smartphone size={14} className="opacity-60" />
+            <DeviceIcon deviceType={session.device_type} size={14} className="opacity-60" />
           </div>
           <button
             type="button"
@@ -72,17 +68,27 @@ export function ConnectedSessionCard({
         </div>
       </div>
 
-      {relayTarget && (
-        <div className="ln-card px-4 py-3 flex items-center justify-between gap-4">
-          <div className="flex items-center gap-3 min-w-0">
-            <Globe size={14} style={{ color: 'var(--hc-text-muted)' }} className="shrink-0" />
-            <div className="min-w-0">
-              <div className="text-[12.5px] font-medium truncate">{relayTarget}</div>
-              <div className="text-[11px]" style={{ color: 'var(--hc-text-subtle)' }}>
-                {relayState.app?.name || t('dashboard.appRelay')}
-              </div>
-            </div>
+      <div className="ln-card px-4 py-3 flex items-center justify-between gap-4">
+        <div className="flex items-center gap-3 min-w-0 flex-1">
+          <Globe size={14} style={{ color: 'var(--hc-text-muted)' }} className="shrink-0" />
+          <div className="min-w-0 flex-1">
+            <SettingToggleRow
+              className=""
+              titleClassName="text-xs font-medium"
+              title={relayTarget || t('dashboard.appRelay')}
+              description={
+                session.relay_enabled
+                  ? relayTarget
+                    ? relayState.app?.name || t('dashboard.appRelay')
+                    : t('dashboard.waitingRelay')
+                  : t('dashboard.disabled')
+              }
+              checked={session.relay_enabled}
+              onToggle={() => onToggleRelay(!session.relay_enabled)}
+            />
           </div>
+        </div>
+        {relayTarget && (
           <button
             type="button"
             onClick={onOpenRelay}
@@ -91,8 +97,8 @@ export function ConnectedSessionCard({
             <span>{t('common.open')}</span>
             <ArrowRight size={12} />
           </button>
-        </div>
-      )}
+        )}
+      </div>
     </>
   );
 }

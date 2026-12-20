@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { Trash2 } from 'lucide-react';
 import { api, type AppConfig } from '../../lib/api';
 import { SettingToggleRow } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
@@ -6,11 +7,13 @@ import { useI18n } from '../../lib/i18n';
 interface MediaSettingsSectionProps {
   config: AppConfig;
   onSaveConfig: (next: AppConfig) => void;
+  onResetViewerPositions: () => void;
 }
 
 export function MediaSettingsSection({
   config,
   onSaveConfig,
+  onResetViewerPositions,
 }: MediaSettingsSectionProps) {
   const { t } = useI18n();
   const [positionSupported, setPositionSupported] = useState<boolean | null>(null);
@@ -32,7 +35,7 @@ export function MediaSettingsSection({
 
   const toggle = (
     key:
-      | 'auto_connect_on_boot'
+      | 'auto_connect_on_startup'
       | 'auto_enable_relay'
       | 'auto_enable_clipboard'
       | 'auto_enable_calling'
@@ -44,6 +47,8 @@ export function MediaSettingsSection({
       | 'audio_enabled',
   ) => onSaveConfig({ ...config, [key]: !config[key] });
 
+  const savedPositionCount = Object.keys(config.viewer_window_positions || {}).length;
+
   return (
     <>
       {/* Automation */}
@@ -51,8 +56,8 @@ export function MediaSettingsSection({
         <SettingToggleRow
           title={t('settings.autoConnectOnBoot')}
           description={t('settings.autoConnectOnBootHint')}
-          checked={config.auto_connect_on_boot}
-          onToggle={() => toggle('auto_connect_on_boot')}
+          checked={config.auto_connect_on_startup}
+          onToggle={() => toggle('auto_connect_on_startup')}
         />
         <SettingToggleRow
           title={t('settings.autoRelay')}
@@ -75,17 +80,32 @@ export function MediaSettingsSection({
           checked={config.auto_open_phone_mirror}
           onToggle={() => toggle('auto_open_phone_mirror')}
         />
-        <SettingToggleRow
-          title={t('settings.rememberViewerPosition')}
-          description={t('settings.rememberViewerPositionHint')}
-          warning={
-            positionSupported === false
-              ? t('settings.rememberViewerPositionWaylandHint')
-              : undefined
-          }
-          checked={config.remember_viewer_position}
-          onToggle={() => toggle('remember_viewer_position')}
-        />
+        <div className="p-3.5 space-y-2">
+          <SettingToggleRow
+            className=""
+            title={t('settings.rememberViewerPosition')}
+            description={t('settings.rememberViewerPositionHint')}
+            warning={
+              positionSupported === false
+                ? t('settings.rememberViewerPositionWaylandHint')
+                : undefined
+            }
+            checked={config.remember_viewer_position}
+            onToggle={() => toggle('remember_viewer_position')}
+          />
+          {savedPositionCount > 0 && (
+            <div className="flex justify-end">
+              <button
+                type="button"
+                onClick={onResetViewerPositions}
+                className="ln-btn-sec px-2.5 py-1 text-[11px] flex items-center gap-1"
+              >
+                <Trash2 size={11} />
+                <span>{t('settings.resetViewerPositions')}</span>
+              </button>
+            </div>
+          )}
+        </div>
         <SettingToggleRow
           title={t('settings.floatingViewerWindow')}
           description={t('settings.floatingViewerWindowHint')}

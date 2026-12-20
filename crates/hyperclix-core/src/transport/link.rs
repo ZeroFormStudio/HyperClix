@@ -131,7 +131,7 @@ impl Link for ClosedLink {
 pub(crate) async fn open_lan(
     endpoint: &crate::discovery::DeviceEndpoint,
 ) -> Result<super::lan::LanLink> {
-    let socket = hyperclix_media::net::bind_udp(endpoint.local_ip, 0).await?;
+    let socket = hyperclix_media::net::bind_udp(endpoint.local_ip, 0, None).await?;
     socket.connect((endpoint.ip, endpoint.port)).await?;
     super::lan::LanLink::new(super::lan::PhysicalIo {
         socket: std::sync::Arc::new(socket),

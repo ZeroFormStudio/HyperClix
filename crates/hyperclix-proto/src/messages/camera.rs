@@ -60,7 +60,7 @@ pub fn hardware_message(
 }
 
 /// Hardware metadata response carrying local distributed hardware descriptors.
-pub fn metadata_response_with_hardware(
+pub fn metadata_response(
     own_id: &str,
     seq_id: u64,
     device_type: u64,
@@ -122,16 +122,11 @@ pub fn hardware_association_reply(
 }
 
 /// Local virtual microphone (type 3) and speaker (type 4) descriptors for distributed audio.
-pub fn dist_audio_hardware(
-    own_id: &str,
-    device_name: &str,
-    device_type: u64,
-) -> Vec<HardwareInfo> {
+pub fn dist_audio_hardware(own_id: &str, device_name: &str, device_type: u64) -> Vec<HardwareInfo> {
     const OWNER: &str = "com.xiaomi.distaudio";
     const SPEAKER_ATTR: &str =
         r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000}]}}"#;
-    const MIC_ATTR: &str =
-        r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000},{"channels":2,"bitDepth":16,"sampleRate":8000}]}}"#;
+    const MIC_ATTR: &str = r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000},{"channels":2,"bitDepth":16,"sampleRate":8000}]}}"#;
     vec![
         HardwareInfo {
             id: Some(format!("{own_id}_speaker")),

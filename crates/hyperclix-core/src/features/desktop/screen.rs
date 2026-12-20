@@ -279,6 +279,11 @@ impl Screen {
         self.inner.channel.local_ip()
     }
 
+    /// Explicit Linux interface name when this screen rides over a P2P link.
+    pub fn bind_iface(&self) -> Option<String> {
+        self.inner.session.bind_iface()
+    }
+
     pub fn link_kind(&self) -> Option<crate::session::LinkKind> {
         self.inner.session.link_kind()
     }

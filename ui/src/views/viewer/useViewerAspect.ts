@@ -126,7 +126,9 @@ export function useViewerAspect({
           }
           lastSettledViewportRef.current = viewportSize;
           lastAppResizeRef.current = next;
-          await api.resizeAppScreen(streamId, bootstrap.package, next.width, next.height).catch(() => {});
+          await api
+            .resizeAppScreen(streamId, bootstrap.device_id, bootstrap.package, next.width, next.height)
+            .catch(() => {});
           return;
         }
         if (fs || max || isAspectSynced(viewportSize, phoneDims)) {

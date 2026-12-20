@@ -6,7 +6,7 @@ use hyperclix_ipc::{CameraStreamMeta, DaemonClient, ScreenStreamMeta};
 use hyperclix_media::MediaPlayer;
 use serde::Serialize;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     sync::Arc,
     time::{Duration, Instant},
@@ -64,10 +64,50 @@ pub(crate) enum ViewerMeta {
     Camera(CameraStreamMeta),
 }
 
+impl ViewerMeta {
+    pub(crate) fn stream_id(&self) -> &str {
+        match self {
+            Self::Screen(s) => &s.stream_id,
+            Self::Camera(c) => &c.stream_id,
+        }
+    }
+
+    pub(crate) fn device_id(&self) -> &str {
+        match self {
+            Self::Screen(s) => &s.device_id,
+            Self::Camera(c) => &c.device_id,
+        }
+    }
+
+    pub(crate) fn device_name(&self) -> &str {
+        match self {
+            Self::Screen(s) => &s.device_name,
+            Self::Camera(c) => &c.device_name,
+        }
+    }
+
+    pub(crate) fn is_screen(&self) -> bool {
+        matches!(self, Self::Screen(_))
+    }
+
+    pub(crate) fn is_app_window(&self) -> bool {
+        matches!(self, Self::Screen(s) if s.screen_id != 0 || !s.package.is_empty())
+    }
+
+    pub(crate) fn package(&self) -> &str {
+        match self {
+            Self::Screen(s) => &s.package,
+            Self::Camera(_) => "",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[cfg_attr(feature = "ts-export", derive(ts_rs::TS))]
 pub(crate) struct ViewerBootstrap {
     pub stream_id: String,
+    pub device_id: String,
+    pub device_name: String,
     pub ws_url: String,
     pub meta: ViewerMeta,
     pub is_app_window: bool,
@@ -98,8 +138,6 @@ pub(crate) struct ActiveStream {
     pub player: Arc<MediaPlayer>,
     pub stop_tx: watch::Sender<bool>,
     pub meta: ViewerMeta,
-    pub is_screen: bool,
-    pub package: String,
 }
 
 pub(crate) struct VideoServer {
@@ -143,69 +181,36 @@ impl VideoServer {
         Ok(server)
     }
 
-    pub(crate) async fn register_screen(
-        &self,
-        meta: ScreenStreamMeta,
-        player: MediaPlayer,
-    ) -> ViewerBootstrap {
-        let stream_id = meta.stream_id.clone();
-        let token = uuid::Uuid::new_v4().simple().to_string();
-        let is_app_window = meta.screen_id != 0 || !meta.package.is_empty();
-        let package = meta.package.clone();
-        player.set_focus_muted(meta.focus_muted);
-
-        let bootstrap = ViewerBootstrap {
-            stream_id: stream_id.clone(),
+    fn build_bootstrap(&self, meta: &ViewerMeta, token: &str) -> ViewerBootstrap {
+        let stream_id = meta.stream_id().to_owned();
+        ViewerBootstrap {
             ws_url: format!(
                 "ws://127.0.0.1:{}/stream/{stream_id}?token={token}",
                 self.port
             ),
-            meta: ViewerMeta::Screen(meta.clone()),
-            is_app_window,
-            package: package.clone(),
-        };
-        let (stop_tx, _) = watch::channel(false);
-        self.streams.lock().await.insert(
             stream_id,
-            ActiveStream {
-                token,
-                player: Arc::new(player),
-                stop_tx,
-                meta: ViewerMeta::Screen(meta),
-                is_screen: true,
-                package,
-            },
-        );
-        bootstrap
+            device_id: meta.device_id().to_owned(),
+            device_name: meta.device_name().to_owned(),
+            is_app_window: meta.is_app_window(),
+            package: meta.package().to_owned(),
+            meta: meta.clone(),
+        }
     }
 
-    pub(crate) async fn register_camera(
-        &self,
-        meta: CameraStreamMeta,
-        player: MediaPlayer,
-    ) -> ViewerBootstrap {
-        let stream_id = meta.stream_id.clone();
+    pub(crate) async fn register(&self, meta: ViewerMeta, player: MediaPlayer) -> ViewerBootstrap {
+        if let ViewerMeta::Screen(s) = &meta {
+            player.set_focus_muted(s.focus_muted);
+        }
         let token = uuid::Uuid::new_v4().simple().to_string();
-        let bootstrap = ViewerBootstrap {
-            stream_id: stream_id.clone(),
-            ws_url: format!(
-                "ws://127.0.0.1:{}/stream/{stream_id}?token={token}",
-                self.port
-            ),
-            meta: ViewerMeta::Camera(meta.clone()),
-            is_app_window: false,
-            package: String::new(),
-        };
+        let bootstrap = self.build_bootstrap(&meta, &token);
         let (stop_tx, _) = watch::channel(false);
         self.streams.lock().await.insert(
-            stream_id,
+            bootstrap.stream_id.clone(),
             ActiveStream {
                 token,
                 player: Arc::new(player),
                 stop_tx,
-                meta: ViewerMeta::Camera(meta),
-                is_screen: false,
-                package: String::new(),
+                meta,
             },
         );
         bootstrap
@@ -214,20 +219,7 @@ impl VideoServer {
     pub(crate) async fn get_bootstrap(&self, stream_id: &str) -> Option<ViewerBootstrap> {
         let st = self.streams.lock().await;
         let active = st.get(stream_id)?;
-        let is_app_window = match &active.meta {
-            ViewerMeta::Screen(s) => s.screen_id != 0 || !s.package.is_empty(),
-            ViewerMeta::Camera(_) => false,
-        };
-        Some(ViewerBootstrap {
-            stream_id: stream_id.to_owned(),
-            ws_url: format!(
-                "ws://127.0.0.1:{}/stream/{stream_id}?token={}",
-                self.port, active.token
-            ),
-            meta: active.meta.clone(),
-            is_app_window,
-            package: active.package.clone(),
-        })
+        Some(self.build_bootstrap(&active.meta, &active.token))
     }
 
     pub(crate) async fn set_focus_muted(&self, stream_id: &str, focus_muted: bool) {
@@ -252,7 +244,7 @@ impl VideoServer {
         let _ = active.stop_tx.send(true);
         active.player.set_gain_basis_points(0);
         if let Some(client) = self.client.lock().await.clone() {
-            if active.is_screen {
+            if active.meta.is_screen() {
                 let _ = client.close_screen(stream_id).await;
             } else {
                 let _ = client.close_camera(stream_id).await;
@@ -262,11 +254,30 @@ impl VideoServer {
         let _ = tokio::time::timeout(Duration::from_secs(3), active.player.close()).await;
     }
 
-    pub(crate) async fn close_all(&self) {
-        let ids: Vec<String> = self.streams.lock().await.keys().cloned().collect();
-        for id in ids {
-            self.close_stream(&id).await;
+    pub(crate) async fn close_inactive_device_streams(
+        &self,
+        active_device_ids: &HashSet<&str>,
+    ) -> Vec<String> {
+        let ids: Vec<String> = self
+            .streams
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, s)| !active_device_ids.contains(s.meta.device_id()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &ids {
+            self.close_stream(id).await;
         }
+        ids
+    }
+
+    pub(crate) async fn close_all(&self) -> Vec<String> {
+        let ids: Vec<String> = self.streams.lock().await.keys().cloned().collect();
+        for id in &ids {
+            self.close_stream(id).await;
+        }
+        ids
     }
 
     async fn handle_client(&self, socket: TcpStream, _addr: SocketAddr) -> Result<()> {
@@ -293,7 +304,7 @@ impl VideoServer {
             }
             (
                 active.player.clone(),
-                active.is_screen,
+                active.meta.is_screen(),
                 active.stop_tx.subscribe(),
             )
         };

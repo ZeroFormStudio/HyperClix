@@ -1,9 +1,9 @@
 //! Typed async Session D-Bus client for `hyperclixd` (`xyz.zeroform.HyperClix.Daemon`).
 use crate::{
     AccountSummary, ActiveCallDto, BleDeviceDto, CameraStreamMeta, ClipboardHistoryEntry,
-    DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings, DeviceEndpointDto,
-    EnvCheckDto, InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo, RelayOpenResult,
-    RelayStateDto, ScreenInputDto, ScreenStreamMeta, SessionSummary,
+    ConnectDeviceRequest, DAEMON_BUS_NAME, DAEMON_INTERFACE, DAEMON_OBJECT_PATH, DaemonSettings,
+    DeviceEndpointDto, EnvCheckDto, InterfaceDto, LogEntryDto, PhoneAppDto, QrLoginInfo,
+    RelayOpenResult, RelayStateDto, ScreenInputDto, ScreenStreamMeta, SessionSummary,
 };
 use anyhow::{Context, Result};
 use serde::{Serialize, de::DeserializeOwned};
@@ -30,7 +30,8 @@ macro_rules! daemon_rpc {
         pub const DAEMON_RPC_CONTRACT: &[(&str, usize)] = &[
             $(($method, count_args!($($arg),*)),)*
             ("ApplySettings", 1),
-            ("OpenApp", 4),
+            ("ConnectDevice", 1),
+            ("OpenApp", 5),
             ("SendScreenInput", 2),
         ];
     };
@@ -118,9 +119,15 @@ impl DaemonClient {
         self.call_unit("ApplySettings", &(json,)).await
     }
 
-    /// Open an independent phone app window (`width`/`height`/`density` = `None` uses phone native).
+    pub async fn connect_device(&self, req: &ConnectDeviceRequest) -> Result<SessionSummary> {
+        let json = serde_json::to_string(req)?;
+        self.call_json("ConnectDevice", &(json,)).await
+    }
+
+    /// Open an independent app window on `device_id` (`width`/`height`/`density` = `None` uses native).
     pub async fn open_app(
         &self,
+        device_id: &str,
         package: &str,
         width: Option<u32>,
         height: Option<u32>,
@@ -129,6 +136,7 @@ impl DaemonClient {
         self.call_stream(
             "OpenApp",
             &(
+                device_id,
                 package,
                 width.unwrap_or(0),
                 height.unwrap_or(0),
@@ -166,42 +174,43 @@ daemon_rpc! {
     raw    list_wifi_interfaces() -> Vec<String> => "ListWifiInterfaces";
     json   scan_ble(timeout_secs: u64) -> Vec<BleDeviceDto> => "ScanBle";
     json   discover_lan(local_ip: &str, timeout_secs: u64) -> Vec<DeviceEndpointDto> => "DiscoverLan";
-    json   session_info() -> SessionSummary => "SessionInfo";
+    json   list_sessions() -> Vec<SessionSummary> => "ListSessions";
     json   connect_lan(local_ip: &str, peer_ip: &str, port: u16, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectLan";
     json   connect_ble_to_lan(ble_address: &str, local_ip: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToLan";
     json   connect_ble_to_p2p(ble_address: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToP2p";
     json   connect_ble_smart(ble_address: &str, local_ip: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleSmart";
-    unit   cancel_connect() -> () => "CancelConnect";
-    json   upgrade_to_p2p(wifi_iface: &str) -> SessionSummary => "UpgradeToP2p";
-    unit   disconnect() -> () => "Disconnect";
-    unit   set_clipboard_enabled(enabled: bool) -> () => "SetClipboardEnabled";
-    unit   send_clipboard_text(text: &str) -> () => "SendClipboardText";
+    unit   cancel_connect(target: &str) -> () => "CancelConnect";
+    json   upgrade_to_p2p(device_id: &str, wifi_iface: &str) -> SessionSummary => "UpgradeToP2p";
+    unit   disconnect(device_id: &str) -> () => "Disconnect";
+    unit   disconnect_all() -> () => "DisconnectAll";
+    unit   set_clipboard_enabled(device_id: &str, enabled: bool) -> () => "SetClipboardEnabled";
+    unit   send_clipboard_text(device_id: &str, text: &str) -> () => "SendClipboardText";
     json   clipboard_history() -> Vec<ClipboardHistoryEntry> => "GetClipboardHistory";
     json   check_environment() -> EnvCheckDto => "CheckEnvironment";
     unit   trigger_ui_action(action: &str) -> () => "TriggerUiAction";
     raw    get_received_dir() -> String => "GetReceivedDir";
-    json   list_apps() -> Vec<PhoneAppDto> => "ListApps";
-    raw    send_files(paths: Vec<String>) -> String => "SendFiles";
+    json   list_apps(device_id: &str) -> Vec<PhoneAppDto> => "ListApps";
+    raw    send_files(device_id: &str, paths: Vec<String>) -> String => "SendFiles";
     unit   cancel_transfer(transfer_id: &str) -> () => "CancelTransfer";
-    unit   set_relay_enabled(enabled: bool) -> () => "SetRelayEnabled";
-    json   get_relay_state() -> RelayStateDto => "GetRelayState";
-    json   open_relay() -> RelayOpenResult => "OpenRelay";
-    stream open_desktop() -> ScreenStreamMeta => "OpenDesktop";
-    stream attach_screen() -> ScreenStreamMeta => "AttachScreen";
+    unit   set_relay_enabled(device_id: &str, enabled: bool) -> () => "SetRelayEnabled";
+    json   get_relay_state(device_id: &str) -> RelayStateDto => "GetRelayState";
+    json   open_relay(device_id: &str) -> RelayOpenResult => "OpenRelay";
+    stream open_desktop(device_id: &str) -> ScreenStreamMeta => "OpenDesktop";
+    stream attach_screen(device_id: &str) -> ScreenStreamMeta => "AttachScreen";
     unit   resize_app_screen(stream_id: &str, width: u32, height: u32) -> () => "ResizeAppScreen";
     unit   drop_files_to_screen(stream_id: &str, paths: Vec<String>, x: i32, y: i32) -> () => "DropFilesToScreen";
     unit   request_screen_keyframe(stream_id: &str) -> () => "RequestScreenKeyframe";
     unit   close_screen(stream_id: &str) -> () => "CloseScreen";
-    stream open_camera(camera_id: u32, width: u32, height: u32) -> CameraStreamMeta => "OpenCamera";
+    stream open_camera(device_id: &str, camera_id: u32, width: u32, height: u32) -> CameraStreamMeta => "OpenCamera";
     unit   close_camera(stream_id: &str) -> () => "CloseCamera";
-    unit   set_calling_enabled(enabled: bool) -> () => "SetCallingEnabled";
-    json   get_active_call() -> Option<ActiveCallDto> => "GetActiveCall";
-    unit   answer_call() -> () => "AnswerCall";
-    unit   reject_call() -> () => "RejectCall";
-    unit   hangup_call() -> () => "HangupCall";
-    unit   hold_call(hold: bool) -> () => "HoldCall";
-    unit   silence_call() -> () => "SilenceCall";
-    unit   set_call_mic_muted(muted: bool) -> () => "SetCallMicMuted";
-    unit   transfer_call_to_phone() -> () => "TransferCallToPhone";
-    unit   dial_number(number: &str) -> () => "DialNumber";
+    unit   set_calling_enabled(device_id: &str, enabled: bool) -> () => "SetCallingEnabled";
+    json   get_active_calls() -> Vec<ActiveCallDto> => "GetActiveCalls";
+    unit   answer_call(device_id: &str) -> () => "AnswerCall";
+    unit   reject_call(device_id: &str) -> () => "RejectCall";
+    unit   hangup_call(device_id: &str) -> () => "HangupCall";
+    unit   hold_call(device_id: &str, hold: bool) -> () => "HoldCall";
+    unit   silence_call(device_id: &str) -> () => "SilenceCall";
+    unit   set_call_mic_muted(device_id: &str, muted: bool) -> () => "SetCallMicMuted";
+    unit   transfer_call_to_phone(device_id: &str) -> () => "TransferCallToPhone";
+    unit   dial_number(device_id: &str, number: &str) -> () => "DialNumber";
 }

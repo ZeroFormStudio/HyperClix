@@ -90,7 +90,9 @@ impl ResourceServer {
                 }),
             );
         }
-        let listener = hyperclix_media::net::bind_tcp_listener(session.local_ip(), 0)?;
+        let bind_iface = session.bind_iface();
+        let listener =
+            hyperclix_media::net::bind_tcp_listener(session.local_ip(), 0, bind_iface.as_deref())?;
         let port = listener.local_addr()?.port();
         let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))?;

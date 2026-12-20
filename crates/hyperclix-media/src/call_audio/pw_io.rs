@@ -20,7 +20,7 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
@@ -28,6 +28,7 @@ use std::{
 use tokio::sync::mpsc;
 
 static PW_AUDIO_INIT: Once = Once::new();
+static PW_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_PLAYBACK_BUFFER_BYTES: usize = CALL_FRAME_BYTES * 8; // ~160 ms ceiling
 
 enum LoopCmd {
@@ -54,12 +55,14 @@ impl PwStreamHandle {
         PW_AUDIO_INIT.call_once(pw::init);
         let (quit_tx, quit_rx) = pw::channel::channel::<LoopCmd>();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+        let seq = PW_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let unique_node_name = format!("{node_name}-{seq}");
         let thread = thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
                 if let Err(err) = run_pw_stream(
                     stream_name,
-                    node_name,
+                    &unique_node_name,
                     category,
                     direction,
                     quit_rx,
@@ -104,7 +107,9 @@ pub struct CallAudioOutput {
 
 impl CallAudioOutput {
     pub fn start() -> Result<Self> {
-        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_PLAYBACK_BUFFER_BYTES)));
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(
+            MAX_PLAYBACK_BUFFER_BYTES,
+        )));
         let ring_cb = Arc::clone(&ring);
         let handle = PwStreamHandle::spawn(
             "hyperclix-call-out",
@@ -226,7 +231,8 @@ where
     F: FnMut(&pw::stream::Stream) + 'static,
 {
     let mainloop = pw::main_loop::MainLoopRc::new(None).context("create PipeWire mainloop")?;
-    let context = pw::context::ContextRc::new(&mainloop, None).context("create PipeWire context")?;
+    let context =
+        pw::context::ContextRc::new(&mainloop, None).context("create PipeWire context")?;
     let core = context.connect_rc(None).context("connect to PipeWire")?;
     let props = properties! {
         *pw::keys::MEDIA_TYPE => "Audio",

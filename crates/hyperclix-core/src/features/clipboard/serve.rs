@@ -6,9 +6,8 @@ use anyhow::Context;
 use prost::Message as _;
 use tokio::sync::watch;
 
-use super::{BOTH, ContextData, TIMEOUT, mime, release};
+use super::{BOTH, ContextData, TIMEOUT, channel_file, mime, release};
 use crate::{
-    features::files::channel as channel_file,
     protocol::messages::clipboard::{
         ClipboardEnvelope, ClipboardFileContentRequest, ClipboardFileFailure,
         ClipboardFileInfoMeta, ClipboardFileInfoRequest, ClipboardFileInfoResponse,

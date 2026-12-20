@@ -5,22 +5,22 @@
 //! handles. Streams raw MPEG-TS / H.264 / HEVC video to frontends over Unix
 //! `socketpair` `OwnedFd` passed via Session D-Bus (`xyz.zeroform.HyperClix.Daemon`).
 
-mod account;
-mod boot_reconnect;
-mod clipboard_bridge;
+mod clipboard;
 mod dbus;
 mod i18n;
 mod media;
-mod native_clipboard;
 mod notify;
 mod state;
 mod tray;
-mod x11_clipboard;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
-use hyperclix_core::{AccountStore, logging, paths};
-use hyperclix_ipc::{DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, LogEntryDto};
+use hyperclix_core::AccountStore;
+use hyperclix_ipc::{
+    DAEMON_BUS_NAME, DAEMON_OBJECT_PATH, LogEntryDto,
+    logging::{self, LogInitOptions},
+    paths,
+};
 use state::{DaemonState, HyperClixDaemon};
 use std::{
     collections::VecDeque,
@@ -61,10 +61,12 @@ async fn main() -> Result<()> {
     )));
     let (log_tx, mut log_rx) = mpsc::channel::<LogEntryDto>(LOG_CHANNEL_CAPACITY);
     let sink_buf = log_buffer.clone();
-    let _log_path = logging::init_with_sink(
-        &log_dir,
-        "hyperclixd",
-        Some(Arc::new(move |record| {
+    let _log_path = logging::init(LogInitOptions {
+        directory: log_dir,
+        file_prefix: "app-",
+        keep_files: 10,
+        extra_silence: "",
+        sink: Some(Arc::new(move |record| {
             let entry = LogEntryDto {
                 ts_ms: record.ts_ms,
                 level: record.level,
@@ -80,7 +82,14 @@ async fn main() -> Result<()> {
             }
             let _ = log_tx.try_send(entry);
         })),
-    )?;
+    })?;
+    tracing::info!(
+        target: "app",
+        application = "hyperclixd",
+        version = env!("CARGO_PKG_VERSION"),
+        pid = std::process::id(),
+        "HyperClix started"
+    );
 
     let bus = Connection::session()
         .await
@@ -154,7 +163,7 @@ async fn main() -> Result<()> {
     tracing::info!(
         "[hyperclixd] online on Session D-Bus name={DAEMON_BUS_NAME} path={DAEMON_OBJECT_PATH}"
     );
-    boot_reconnect::spawn(daemon.clone());
+    daemon.spawn_startup_reconnect();
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -175,6 +184,10 @@ async fn main() -> Result<()> {
         tray.shutdown().await;
     }
     daemon.cleanup_login().await;
-    daemon.teardown_session_if(None).await;
+    daemon.teardown_all_sessions().await;
+    let hub = daemon.state.lock().await.clipboard_hub.take();
+    if let Some(hub) = hub {
+        hub.shutdown().await;
+    }
     Ok(())
 }

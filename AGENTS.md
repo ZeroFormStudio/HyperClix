@@ -18,10 +18,11 @@
 - Shared XDG paths (`hyperclix_ipc::paths`), daemon-facing settings (`hyperclix_ipc::DaemonSettings`), and tracing initialization (`hyperclix_ipc::logging`) live **once** in `hyperclix-ipc` and are reused by `hyperclix-core`, `hyperclixd`, and `hyperclix-ui`. Never copy-paste infrastructure across crates.
 - Sync daemon settings atomically via a single typed DTO (`ApplySettings`), not per-field D-Bus setters or ad-hoc `serde_json::Value` parsing.
 - Keep functions flat and concise (avoid deeply nested monolithic functions, dead wrappers, and `#[allow(...)]` lint suppressions).
+- **No speculative defensive hardening**: Do NOT add defensive code, extra guards, fallback layers, or complex mitigations for rare or extremely low-probability edge cases. Validate once at entry/privileged boundaries rather than repeatedly inside internal call chains.
 - Keep all Rust backend logs/errors in English; put all user-facing strings in `ui/src/locales/*.json` with full key parity.
 
 ## 4. Network Interface Binding (`SO_BINDTODEVICE`) & Persistence
-- **Mandatory**: Every LAN or Wi-Fi Direct UDP/TCP socket in `hyperclix-core` and `hyperclix-media` MUST go through `hyperclix_media::net` (`bind_udp`, `bind_tcp_listener`, `connect_tcp`, `bind_device_for_ip`) so Linux `SO_BINDTODEVICE` pins traffic to the physical/P2P interface and bypasses TUN proxy policy routing (`ip rule` / `tun0`).
+- **Mandatory**: Every LAN or Wi-Fi Direct UDP/TCP socket in `hyperclix-core` and `hyperclix-media` MUST go through `hyperclix_media::net` (`bind_udp`, `bind_tcp_listener`, `connect_tcp`, `bind_device`) so Linux `SO_BINDTODEVICE` pins traffic to the physical/P2P interface and bypasses TUN proxy policy routing (`ip rule` / `tun0`).
 - **Forbidden**: Calling raw `tokio::net::UdpSocket::bind((local_ip, ..))`, `tokio::net::TcpListener::bind((local_ip, ..))`, or `TcpSocket::connect` for LAN/P2P peers without `hyperclix_media::net`. (Only localhost `127.0.0.1` sockets and receive-only wildcard sockets are exempt.)
 - Persist the user's chosen LAN NIC by interface name (`preferred_lan_iface`) and resolve its current IPv4 dynamically so DHCP IP rotation never breaks connectivity.
 

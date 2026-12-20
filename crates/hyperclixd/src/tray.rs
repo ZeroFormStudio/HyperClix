@@ -4,23 +4,23 @@ use crate::{i18n, state::HyperClixDaemon};
 use hyperclix_ipc::{SessionSummary, actions, process};
 use ksni::{
     Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods,
-    menu::{CheckmarkItem, StandardItem},
+    menu::{CheckmarkItem, StandardItem, SubMenu},
 };
 
 pub(crate) struct HyperClixTray {
     daemon: HyperClixDaemon,
-    summary: SessionSummary,
+    sessions: Vec<SessionSummary>,
     locale: String,
     runtime: tokio::runtime::Handle,
 }
 
 impl HyperClixTray {
     pub(crate) async fn spawn(daemon: HyperClixDaemon) -> Option<ksni::Handle<Self>> {
-        let summary = daemon.build_session_summary().await;
+        let sessions = daemon.build_sessions_summary().await;
         let locale = daemon.state.lock().await.language.clone();
         let tray = Self {
             daemon,
-            summary,
+            sessions,
             locale,
             runtime: tokio::runtime::Handle::current(),
         };
@@ -48,8 +48,8 @@ impl HyperClixTray {
         }
     }
 
-    pub(crate) fn update_summary(&mut self, summary: SessionSummary) {
-        self.summary = summary;
+    pub(crate) fn update_sessions(&mut self, sessions: Vec<SessionSummary>) {
+        self.sessions = sessions;
     }
 
     pub(crate) fn set_language(&mut self, pref: &str) {
@@ -60,10 +60,27 @@ impl HyperClixTray {
         i18n::translate(&self.locale, key)
     }
 
-    fn spawn_ui(&self, action: &'static str) {
+    fn link_label(&self, link_kind: Option<&str>) -> &str {
+        match link_kind {
+            Some("Direct") => "Wi-Fi Direct",
+            Some("Lan") => self.t("tray.lan"),
+            Some("Ble") => self.t("tray.bluetooth"),
+            _ => self.t("tray.connected"),
+        }
+    }
+
+    fn peer_label<'a>(&'a self, session: &'a SessionSummary) -> &'a str {
+        if session.display_name.trim().is_empty() {
+            self.t("tray.phone")
+        } else {
+            session.display_name.as_str()
+        }
+    }
+
+    fn spawn_ui(&self, action: String) {
         let daemon = self.daemon.clone();
         self.runtime.spawn(async move {
-            launch_or_activate_ui(&daemon, action).await;
+            launch_or_activate_ui(&daemon, &action).await;
         });
     }
 }
@@ -86,25 +103,25 @@ impl Tray for HyperClixTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![render_tray_icon(self.summary.connected)]
+        vec![render_tray_icon(!self.sessions.is_empty())]
     }
 
     fn tool_tip(&self) -> ToolTip {
-        let description = if self.summary.connected {
-            let link = match self.summary.link_kind.as_deref() {
-                Some("Direct") => "Wi-Fi Direct",
-                Some("Lan") => self.t("tray.lan"),
-                Some("Ble") => self.t("tray.bluetooth"),
-                _ => self.t("tray.connected"),
-            };
-            let peer = if self.summary.peer_name.is_empty() {
-                self.t("tray.phone")
-            } else {
-                &self.summary.peer_name
-            };
-            format!("{} · {peer} ({link})", self.t("tray.connected"))
-        } else {
+        let description = if self.sessions.is_empty() {
             self.t("tray.notConnected").into()
+        } else {
+            let names: Vec<String> = self
+                .sessions
+                .iter()
+                .map(|s| {
+                    format!(
+                        "{} ({})",
+                        self.peer_label(s),
+                        self.link_label(s.link_kind.as_deref())
+                    )
+                })
+                .collect();
+            format!("{} · {}", self.t("tray.connected"), names.join(", "))
         };
         ToolTip {
             title: "HyperClix".into(),
@@ -114,99 +131,147 @@ impl Tray for HyperClixTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        self.spawn_ui(actions::SHOW);
+        self.spawn_ui(actions::SHOW.to_owned());
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
-        let connected = self.summary.connected;
+        let connected = !self.sessions.is_empty();
+        let count_str = self.sessions.len().to_string();
         let status_label = if connected {
-            let link = match self.summary.link_kind.as_deref() {
-                Some("Direct") => "Wi-Fi Direct",
-                Some("Lan") => self.t("tray.lan"),
-                Some("Ble") => self.t("tray.bluetooth"),
-                _ => self.t("tray.connected"),
-            };
-            let peer = if self.summary.peer_name.is_empty() {
-                self.t("tray.phone")
-            } else {
-                &self.summary.peer_name
-            };
-            format!("● {peer} · {link}")
+            format!(
+                "● {}",
+                i18n::format(
+                    &self.locale,
+                    "tray.connectedCount",
+                    &[("count", &count_str)]
+                )
+            )
         } else {
             format!("○ {}", self.t("tray.notConnected"))
         };
 
-        let clip_checked = self.summary.clipboard_enabled;
-        let relay_checked = self.summary.relay_enabled;
-        let calling_checked = self.summary.calling_enabled;
-
-        vec![
+        let mut items: Vec<MenuItem<Self>> = vec![
             MenuItem::Standard(StandardItem {
                 label: status_label,
                 enabled: false,
                 ..Default::default()
             }),
             MenuItem::Separator,
+        ];
+
+        for session in &self.sessions {
+            let dev_id = session.device_id.clone();
+            let peer = self.peer_label(session);
+            let link = self.link_label(session.link_kind.as_deref());
+            let clip_checked = session.clipboard_enabled;
+            let relay_checked = session.relay_enabled;
+            let calling_checked = session.calling_enabled;
+            let supports_calling = session.supports_calling;
+
+            let open_id = dev_id.clone();
+            let clip_id = dev_id.clone();
+            let relay_id = dev_id.clone();
+            let call_id = dev_id.clone();
+            let disc_id = dev_id;
+
+            items.push(MenuItem::SubMenu(SubMenu {
+                label: format!("● {peer} · {link}"),
+                submenu: vec![
+                    MenuItem::Standard(StandardItem {
+                        label: self.t("tray.mirrorScreen").into(),
+                        activate: Box::new(move |this: &mut Self| {
+                            this.spawn_ui(actions::open_desktop(&open_id));
+                        }),
+                        ..Default::default()
+                    }),
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: self.t("tray.clipboardSync").into(),
+                        checked: clip_checked,
+                        activate: Box::new(move |this: &mut Self| {
+                            let target = !clip_checked;
+                            let daemon = this.daemon.clone();
+                            let id = clip_id.clone();
+                            this.runtime.spawn(async move {
+                                if let Err(err) = daemon.apply_clipboard_enabled(&id, target).await
+                                {
+                                    daemon
+                                        .emit_error(
+                                            Some(&id),
+                                            &format!("failed to toggle clipboard: {err:#}"),
+                                        )
+                                        .await;
+                                }
+                            });
+                        }),
+                        ..Default::default()
+                    }),
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: self.t("tray.appRelay").into(),
+                        checked: relay_checked,
+                        activate: Box::new(move |this: &mut Self| {
+                            let target = !relay_checked;
+                            let daemon = this.daemon.clone();
+                            let id = relay_id.clone();
+                            this.runtime.spawn(async move {
+                                if let Err(err) = daemon.apply_relay_enabled(&id, target).await {
+                                    daemon
+                                        .emit_error(
+                                            Some(&id),
+                                            &format!("failed to toggle app relay: {err:#}"),
+                                        )
+                                        .await;
+                                }
+                            });
+                        }),
+                        ..Default::default()
+                    }),
+                    MenuItem::Checkmark(CheckmarkItem {
+                        label: self.t("tray.calling").into(),
+                        enabled: supports_calling,
+                        checked: calling_checked,
+                        activate: Box::new(move |this: &mut Self| {
+                            let target = !calling_checked;
+                            let daemon = this.daemon.clone();
+                            let id = call_id.clone();
+                            this.runtime.spawn(async move {
+                                if let Err(err) = daemon.apply_calling_enabled(&id, target).await {
+                                    daemon
+                                        .emit_error(
+                                            Some(&id),
+                                            &format!("failed to toggle calling: {err:#}"),
+                                        )
+                                        .await;
+                                }
+                            });
+                        }),
+                        ..Default::default()
+                    }),
+                    MenuItem::Separator,
+                    MenuItem::Standard(StandardItem {
+                        label: self.t("tray.disconnect").into(),
+                        activate: Box::new(move |this: &mut Self| {
+                            let daemon = this.daemon.clone();
+                            let id = disc_id.clone();
+                            this.runtime.spawn(async move {
+                                daemon.cancel_connect_attempt(&id).await;
+                                daemon.teardown_session_if(&id, None).await;
+                            });
+                        }),
+                        ..Default::default()
+                    }),
+                ],
+                ..Default::default()
+            }));
+        }
+
+        if connected {
+            items.push(MenuItem::Separator);
+        }
+
+        items.extend([
             MenuItem::Standard(StandardItem {
                 label: self.t("tray.openApp").into(),
-                activate: Box::new(|this: &mut Self| this.spawn_ui(actions::SHOW)),
-                ..Default::default()
-            }),
-            MenuItem::Standard(StandardItem {
-                label: self.t("tray.mirrorScreen").into(),
-                enabled: connected,
-                activate: Box::new(|this: &mut Self| this.spawn_ui(actions::OPEN_DESKTOP)),
-                ..Default::default()
-            }),
-            MenuItem::Checkmark(CheckmarkItem {
-                label: self.t("tray.clipboardSync").into(),
-                enabled: connected,
-                checked: clip_checked,
-                activate: Box::new(|this: &mut Self| {
-                    let target = !this.summary.clipboard_enabled;
-                    let daemon = this.daemon.clone();
-                    this.runtime.spawn(async move {
-                        if let Err(err) = daemon.apply_clipboard_enabled(target).await {
-                            daemon
-                                .emit_error(&format!("failed to toggle clipboard: {err:#}"))
-                                .await;
-                        }
-                    });
-                }),
-                ..Default::default()
-            }),
-            MenuItem::Checkmark(CheckmarkItem {
-                label: self.t("tray.appRelay").into(),
-                enabled: connected,
-                checked: relay_checked,
-                activate: Box::new(|this: &mut Self| {
-                    let target = !this.summary.relay_enabled;
-                    let daemon = this.daemon.clone();
-                    this.runtime.spawn(async move {
-                        if let Err(err) = daemon.apply_relay_enabled(target).await {
-                            daemon
-                                .emit_error(&format!("failed to toggle app relay: {err:#}"))
-                                .await;
-                        }
-                    });
-                }),
-                ..Default::default()
-            }),
-            MenuItem::Checkmark(CheckmarkItem {
-                label: self.t("tray.calling").into(),
-                enabled: connected,
-                checked: calling_checked,
-                activate: Box::new(|this: &mut Self| {
-                    let target = !this.summary.calling_enabled;
-                    let daemon = this.daemon.clone();
-                    this.runtime.spawn(async move {
-                        if let Err(err) = daemon.apply_calling_enabled(target).await {
-                            daemon
-                                .emit_error(&format!("failed to toggle calling: {err:#}"))
-                                .await;
-                        }
-                    });
-                }),
+                activate: Box::new(|this: &mut Self| this.spawn_ui(actions::SHOW.to_owned())),
                 ..Default::default()
             }),
             MenuItem::Standard(StandardItem {
@@ -240,13 +305,13 @@ impl Tray for HyperClixTray {
             }),
             MenuItem::Separator,
             MenuItem::Standard(StandardItem {
-                label: self.t("tray.disconnect").into(),
+                label: self.t("tray.disconnectAll").into(),
                 enabled: connected,
                 activate: Box::new(|this: &mut Self| {
                     let daemon = this.daemon.clone();
                     this.runtime.spawn(async move {
-                        daemon.cancel_connect_attempt().await;
-                        daemon.teardown_session_if(None).await;
+                        daemon.cancel_connect_attempt("").await;
+                        daemon.teardown_all_sessions().await;
                     });
                 }),
                 ..Default::default()
@@ -261,7 +326,9 @@ impl Tray for HyperClixTray {
                 }),
                 ..Default::default()
             }),
-        ]
+        ]);
+
+        items
     }
 }
 

@@ -1,18 +1,20 @@
 import { useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, Trash2 } from 'lucide-react';
-import type { AppConfig, PhoneAppUiDto } from '../../lib/api';
+import type { AppConfig, PhoneAppUiDto, SessionSummary } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
 
 interface AppWindowMemoryRowProps {
   config: AppConfig;
-  apps: PhoneAppUiDto[];
+  sessions: Record<string, SessionSummary>;
+  appsByDevice: Record<string, PhoneAppUiDto[]>;
   onSetAppWindowSize: (pkg: string, width: number | null, height: number | null) => void;
   onResetAppWindowSizes: () => void;
 }
 
 export function AppWindowMemoryRow({
   config,
-  apps,
+  sessions,
+  appsByDevice,
   onSetAppWindowSize,
   onResetAppWindowSizes,
 }: AppWindowMemoryRowProps) {
@@ -27,13 +29,26 @@ export function AppWindowMemoryRow({
   );
   const rememberedCount = rememberedEntries.length;
 
-  const appNameByPkg = useMemo(() => {
+  const deviceNameById = useMemo(() => {
     const map = new Map<string, string>();
-    for (const app of apps) {
-      if (app.name) map.set(app.package, app.name);
+    for (const d of config.known_devices ?? []) {
+      if (d.name) map.set(d.device_id, d.name);
+    }
+    for (const s of Object.values(sessions)) {
+      if (s.display_name) map.set(s.device_id, s.display_name);
     }
     return map;
-  }, [apps]);
+  }, [config.known_devices, sessions]);
+
+  const appNameByPkg = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const list of Object.values(appsByDevice)) {
+      for (const app of list) {
+        if (app.name) map.set(app.package, app.name);
+      }
+    }
+    return map;
+  }, [appsByDevice]);
 
   const clearDraft = (pkg: string) => {
     setSizeDrafts((prev) => {
@@ -103,12 +118,17 @@ export function AppWindowMemoryRow({
                 className="rounded-[6px] divide-y divide-[var(--hc-border)] overflow-hidden"
                 style={{ background: 'var(--hc-sub)', border: '1px solid var(--hc-border)' }}
               >
-                {rememberedEntries.map(([pkg, [w, h]]) => {
-                  const draft = sizeDrafts[pkg];
+                {rememberedEntries.map(([entryKey, [w, h]]) => {
+                  const sep = entryKey.indexOf(':');
+                  const devId = sep > 0 ? entryKey.slice(0, sep) : null;
+                  const rawPkg = sep > 0 ? entryKey.slice(sep + 1) : entryKey;
+                  const devLabel = devId ? deviceNameById.get(devId) || devId : null;
+                  const draft = sizeDrafts[entryKey];
                   const wVal = draft ? draft[0] : String(w);
                   const hVal = draft ? draft[1] : String(h);
                   const dirty = draft !== undefined && (wVal !== String(w) || hVal !== String(h));
-                  const friendlyName = appNameByPkg.get(pkg);
+                  const friendlyName = appNameByPkg.get(rawPkg);
+                  const pkg = entryKey;
                   return (
                     <div
                       key={pkg}
@@ -116,14 +136,15 @@ export function AppWindowMemoryRow({
                     >
                       <div className="min-w-0 flex-1">
                         <div className="truncate font-medium text-[11.5px]">
-                          {friendlyName || pkg}
+                          {friendlyName || rawPkg}
+                          {devLabel ? ` · ${devLabel}` : ''}
                         </div>
-                        {friendlyName && (
+                        {(friendlyName || devLabel) && (
                           <div
                             className="truncate font-mono text-[10.5px]"
                             style={{ color: 'var(--hc-text-subtle)' }}
                           >
-                            {pkg}
+                            {rawPkg}
                           </div>
                         )}
                       </div>

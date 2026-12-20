@@ -245,16 +245,6 @@ pub fn audio_focus_sync(session_id: u64, screen_id: u32) -> Vec<u8> {
     )
 }
 
-pub fn volume_set(basis_points: u32) -> Vec<u8> {
-    frame_msg(
-        TYPE_VOLUME_SET,
-        &pb::VolumeSetMsg {
-            kind: Some(1),
-            basis_points: Some(basis_points),
-        },
-    )
-}
-
 pub fn simple_event(session_id: u64, event: u32, int_value: i32) -> Vec<u8> {
     frame_msg(
         TYPE_SIMPLE_EVENT,

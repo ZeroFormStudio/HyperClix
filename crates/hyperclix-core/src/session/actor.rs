@@ -228,6 +228,12 @@ impl PhysicalActor {
         self.transport.kind()
     }
 
+    pub(super) fn bind_iface_for(&self, physical: u8) -> Option<String> {
+        (self.link_kind_for(physical) == crate::session::LinkKind::Direct)
+            .then(|| self.session.p2p_iface())
+            .flatten()
+    }
+
     fn phase(&self, value: &str) {
         // The UI log pane consumes tracing directly; also keep the structured
         // event for the headless service and feature code.

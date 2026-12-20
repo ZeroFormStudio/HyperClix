@@ -27,6 +27,7 @@ const SOURCE_SESSION_ID: &str = "10001";
 pub(super) async fn run_source(
     listener: TcpListener,
     local_ip: Ipv4Addr,
+    iface: Option<&str>,
     key: [u8; 16],
     mic_muted: Arc<AtomicBool>,
 ) -> Result<()> {
@@ -36,7 +37,7 @@ pub(super) async fn run_source(
     let IpAddr::V4(peer_ip) = peer_addr.ip() else {
         return Ok(());
     };
-    let udp = bind_udp(local_ip, 0).await?;
+    let udp = bind_udp(local_ip, 0, iface).await?;
     let mut rtsp = SourceRtspState::new(local_ip, udp.local_addr()?.port());
     let mut buf = Vec::new();
     let Some(client_rtp_port) = negotiate_source_rtsp(&mut socket, &mut rtsp, &mut buf).await?
@@ -45,7 +46,16 @@ pub(super) async fn run_source(
     };
     let dst = SocketAddr::from((peer_ip, client_rtp_port));
     tracing::info!("[call-audio] mic source streaming to {dst}");
-    stream_mic_audio(&mut socket, &udp, dst, key, mic_muted, &mut rtsp.seq, &mut buf).await
+    stream_mic_audio(
+        &mut socket,
+        &udp,
+        dst,
+        key,
+        mic_muted,
+        &mut rtsp.seq,
+        &mut buf,
+    )
+    .await
 }
 
 struct SourceRtspState {
@@ -75,7 +85,11 @@ impl SourceRtspState {
 
     async fn handle(&mut self, socket: &mut TcpStream, msg: &RtspMessage) -> Result<SourceStep> {
         if msg.start.starts_with("RTSP/") {
-            let cseq: u32 = msg.headers.get("cseq").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let cseq: u32 = msg
+                .headers
+                .get("cseq")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
             match self.sent.remove(&cseq).as_deref() {
                 Some("OPTIONS") => {
                     self.send_param(
@@ -117,7 +131,11 @@ impl SourceRtspState {
         }
 
         let method = msg.start.split_whitespace().next().unwrap_or("");
-        let cseq = msg.headers.get("cseq").cloned().unwrap_or_else(|| "1".into());
+        let cseq = msg
+            .headers
+            .get("cseq")
+            .cloned()
+            .unwrap_or_else(|| "1".into());
         match method {
             "OPTIONS" => {
                 rtsp_ok(
@@ -305,7 +323,11 @@ fn parse_m3_rtp_ports<'a>(body: &'a str, client_rtp_port: &mut u16) -> &'a str {
     for line in body.lines() {
         if let Some(rest) = line.trim().strip_prefix("wfd_client_rtp_ports:") {
             let raw = rest.trim();
-            if let Some(p) = raw.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()) {
+            if let Some(p) = raw
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+            {
                 *client_rtp_port = p;
             }
             return raw;
@@ -349,8 +371,17 @@ mod tests {
 
     #[test]
     fn picks_raw_or_lpcm_16khz_mono_from_m3_bitmasks() {
-        assert_eq!(pick_source_audio_v2("wfd_audio_codecs_v2: 0 0 0 0 16\r\n"), "4 4");
-        assert_eq!(pick_source_audio_v2("wfd_audio_codecs_v2: 16 0 0 0 0\r\n"), "0 4");
-        assert_eq!(pick_source_audio_v2("wfd_audio_codecs_v2: 63 2 0 0 63\r\n"), "4 4");
+        assert_eq!(
+            pick_source_audio_v2("wfd_audio_codecs_v2: 0 0 0 0 16\r\n"),
+            "4 4"
+        );
+        assert_eq!(
+            pick_source_audio_v2("wfd_audio_codecs_v2: 16 0 0 0 0\r\n"),
+            "0 4"
+        );
+        assert_eq!(
+            pick_source_audio_v2("wfd_audio_codecs_v2: 63 2 0 0 63\r\n"),
+            "4 4"
+        );
     }
 }

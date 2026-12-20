@@ -2,4 +2,4 @@
 import type { RelayApp } from "./RelayApp";
 import type { RelayContent } from "./RelayContent";
 
-export type RelayStateDto = { enabled: boolean, app: RelayApp | null, content: RelayContent | null, channel_id: number | null, link_kind: 'Direct' | 'Lan' | 'Ble' | null, };
+export type RelayStateDto = { device_id: string, enabled: boolean, app: RelayApp | null, content: RelayContent | null, channel_id: number | null, link_kind: 'Direct' | 'Lan' | 'Ble' | null, };

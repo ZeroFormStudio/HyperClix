@@ -2,14 +2,16 @@
 
 mod account;
 mod connect;
-pub(crate) use connect::resolve_preferred_lan_ip;
+#[cfg(test)]
+pub(crate) use connect::{collect_startup_targets, find_matching_lan_endpoint};
 mod features;
 
-use crate::{
-    account::dbus_err,
-    state::{ConnectOrigin, HyperClixDaemon},
-};
+use crate::state::{ConnectOrigin, HyperClixDaemon};
 use zbus::{fdo, object_server::SignalEmitter, zvariant::OwnedFd};
+
+pub(crate) fn dbus_err(err: impl std::fmt::Display) -> fdo::Error {
+    fdo::Error::Failed(format!("{err:#}"))
+}
 
 #[zbus::interface(name = "xyz.zeroform.HyperClix.Daemon")]
 impl HyperClixDaemon {
@@ -27,11 +29,11 @@ impl HyperClixDaemon {
     }
 
     async fn get_log_level(&self) -> String {
-        hyperclix_core::logging::current_level()
+        hyperclix_ipc::logging::current_level()
     }
 
     async fn set_log_level(&self, level: &str) -> fdo::Result<String> {
-        hyperclix_core::logging::set_level(level).map_err(dbus_err)
+        hyperclix_ipc::logging::set_level(level).map_err(dbus_err)
     }
 
     async fn apply_settings(&self, settings_json: &str) -> fdo::Result<()> {
@@ -93,8 +95,17 @@ impl HyperClixDaemon {
         self.handle_discover_lan(local_ip, timeout_secs).await
     }
 
-    async fn session_info(&self) -> fdo::Result<String> {
-        let summary = self.build_session_summary().await;
+    async fn list_sessions(&self) -> fdo::Result<String> {
+        let sessions = self.build_sessions_summary().await;
+        serde_json::to_string(&sessions).map_err(dbus_err)
+    }
+
+    async fn connect_device(&self, req_json: &str) -> fdo::Result<String> {
+        let req: hyperclix_ipc::ConnectDeviceRequest = serde_json::from_str(req_json)
+            .map_err(|e| fdo::Error::InvalidArgs(format!("invalid connect_device request: {e}")))?;
+        let summary = self
+            .handle_connect_device(req, ConnectOrigin::Manual)
+            .await?;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
 
@@ -106,15 +117,17 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.handle_connect_lan(
-            local_ip,
-            peer_ip,
-            port,
-            device_name,
-            wifi_iface,
-            ConnectOrigin::Manual,
-        )
-        .await
+        let summary = self
+            .handle_connect_lan(
+                local_ip,
+                peer_ip,
+                port,
+                device_name,
+                wifi_iface,
+                ConnectOrigin::Manual,
+            )
+            .await?;
+        serde_json::to_string(&summary).map_err(dbus_err)
     }
 
     async fn connect_ble_to_lan(
@@ -124,8 +137,10 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.handle_connect_ble_to_lan(ble_address, local_ip, device_name, wifi_iface)
-            .await
+        let summary = self
+            .handle_connect_ble_to_lan(ble_address, local_ip, device_name, wifi_iface)
+            .await?;
+        serde_json::to_string(&summary).map_err(dbus_err)
     }
 
     async fn connect_ble_to_p2p(
@@ -134,8 +149,10 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.handle_connect_ble_to_p2p(ble_address, device_name, wifi_iface)
-            .await
+        let summary = self
+            .handle_connect_ble_to_p2p(ble_address, device_name, wifi_iface)
+            .await?;
+        serde_json::to_string(&summary).map_err(dbus_err)
     }
 
     async fn connect_ble_smart(
@@ -145,39 +162,47 @@ impl HyperClixDaemon {
         device_name: &str,
         wifi_iface: &str,
     ) -> fdo::Result<String> {
-        self.handle_connect_ble_smart(
-            ble_address,
-            local_ip,
-            device_name,
-            wifi_iface,
-            ConnectOrigin::Manual,
-        )
-        .await
+        let summary = self
+            .handle_connect_ble_smart(
+                ble_address,
+                local_ip,
+                device_name,
+                wifi_iface,
+                ConnectOrigin::Manual,
+            )
+            .await?;
+        serde_json::to_string(&summary).map_err(dbus_err)
     }
 
-    async fn cancel_connect(&self) -> fdo::Result<()> {
-        self.cancel_connect_attempt().await;
+    async fn cancel_connect(&self, target: &str) -> fdo::Result<()> {
+        self.cancel_connect_attempt(target).await;
         Ok(())
     }
 
-    async fn upgrade_to_p2p(&self, wifi_iface: &str) -> fdo::Result<String> {
-        self.handle_upgrade_to_p2p(wifi_iface).await
+    async fn upgrade_to_p2p(&self, device_id: &str, wifi_iface: &str) -> fdo::Result<String> {
+        self.handle_upgrade_to_p2p(device_id, wifi_iface).await
     }
 
-    async fn disconnect(&self) -> fdo::Result<()> {
-        self.cancel_connect_attempt().await;
-        self.teardown_session_if(None).await;
+    async fn disconnect(&self, device_id: &str) -> fdo::Result<()> {
+        self.cancel_connect_attempt(device_id).await;
+        self.teardown_session_if(device_id, None).await;
         Ok(())
     }
 
-    async fn set_clipboard_enabled(&self, enabled: bool) -> fdo::Result<()> {
-        self.apply_clipboard_enabled(enabled)
+    async fn disconnect_all(&self) -> fdo::Result<()> {
+        self.cancel_connect_attempt("").await;
+        self.teardown_all_sessions().await;
+        Ok(())
+    }
+
+    async fn set_clipboard_enabled(&self, device_id: &str, enabled: bool) -> fdo::Result<()> {
+        self.apply_clipboard_enabled(device_id, enabled)
             .await
             .map_err(dbus_err)
     }
 
-    async fn send_clipboard_text(&self, text: &str) -> fdo::Result<()> {
-        self.handle_send_clipboard_text(text).await
+    async fn send_clipboard_text(&self, device_id: &str, text: &str) -> fdo::Result<()> {
+        self.handle_send_clipboard_text(device_id, text).await
     }
 
     async fn get_clipboard_history(&self) -> fdo::Result<String> {
@@ -198,46 +223,50 @@ impl HyperClixDaemon {
         Ok(dir.display().to_string())
     }
 
-    async fn list_apps(&self) -> fdo::Result<String> {
-        self.handle_list_apps().await
+    async fn list_apps(&self, device_id: &str) -> fdo::Result<String> {
+        self.handle_list_apps(device_id).await
     }
 
-    async fn send_files(&self, paths: Vec<String>) -> fdo::Result<String> {
-        self.handle_send_files(paths).await
+    async fn send_files(&self, device_id: &str, paths: Vec<String>) -> fdo::Result<String> {
+        self.handle_send_files(device_id, paths).await
     }
 
     async fn cancel_transfer(&self, transfer_id: &str) -> fdo::Result<()> {
         self.handle_cancel_transfer(transfer_id).await
     }
 
-    async fn set_relay_enabled(&self, enabled: bool) -> fdo::Result<()> {
-        self.apply_relay_enabled(enabled).await.map_err(dbus_err)
+    async fn set_relay_enabled(&self, device_id: &str, enabled: bool) -> fdo::Result<()> {
+        self.apply_relay_enabled(device_id, enabled)
+            .await
+            .map_err(dbus_err)
     }
 
-    async fn get_relay_state(&self) -> fdo::Result<String> {
-        self.handle_get_relay_state().await
+    async fn get_relay_state(&self, device_id: &str) -> fdo::Result<String> {
+        self.handle_get_relay_state(device_id).await
     }
 
-    async fn open_relay(&self) -> fdo::Result<String> {
-        self.handle_open_relay().await
+    async fn open_relay(&self, device_id: &str) -> fdo::Result<String> {
+        self.handle_open_relay(device_id).await
     }
 
-    async fn open_desktop(&self) -> fdo::Result<(String, OwnedFd)> {
-        self.handle_open_desktop().await
+    async fn open_desktop(&self, device_id: &str) -> fdo::Result<(String, OwnedFd)> {
+        self.handle_open_desktop(device_id).await
     }
 
-    async fn attach_screen(&self) -> fdo::Result<(String, OwnedFd)> {
-        self.handle_attach_screen().await
+    async fn attach_screen(&self, device_id: &str) -> fdo::Result<(String, OwnedFd)> {
+        self.handle_attach_screen(device_id).await
     }
 
     async fn open_app(
         &self,
+        device_id: &str,
         package: &str,
         width: u32,
         height: u32,
         density: u32,
     ) -> fdo::Result<(String, OwnedFd)> {
-        self.handle_open_app(package, width, height, density).await
+        self.handle_open_app(device_id, package, width, height, density)
+            .await
     }
 
     async fn send_screen_input(&self, stream_id: &str, input_json: &str) -> fdo::Result<()> {
@@ -271,11 +300,13 @@ impl HyperClixDaemon {
 
     async fn open_camera(
         &self,
+        device_id: &str,
         camera_id: u32,
         width: u32,
         height: u32,
     ) -> fdo::Result<(String, OwnedFd)> {
-        self.handle_open_camera(camera_id, width, height).await
+        self.handle_open_camera(device_id, camera_id, width, height)
+            .await
     }
 
     async fn close_camera(&self, stream_id: &str) -> fdo::Result<()> {
@@ -283,65 +314,78 @@ impl HyperClixDaemon {
         Ok(())
     }
 
-    async fn set_calling_enabled(&self, enabled: bool) -> fdo::Result<()> {
-        self.apply_calling_enabled(enabled).await.map_err(dbus_err)
+    async fn set_calling_enabled(&self, device_id: &str, enabled: bool) -> fdo::Result<()> {
+        self.apply_calling_enabled(device_id, enabled)
+            .await
+            .map_err(dbus_err)
     }
 
-    async fn get_active_call(&self) -> fdo::Result<String> {
-        self.handle_get_active_call().await
+    async fn get_active_calls(&self) -> fdo::Result<String> {
+        self.handle_get_active_calls().await
     }
 
-    async fn answer_call(&self) -> fdo::Result<()> {
-        self.require_calling().await?.answer().await.map_err(dbus_err)
+    async fn answer_call(&self, device_id: &str) -> fdo::Result<()> {
+        self.answer_call_for(device_id).await.map_err(dbus_err)
     }
 
-    async fn reject_call(&self) -> fdo::Result<()> {
-        self.require_calling().await?.reject().await.map_err(dbus_err)
+    async fn reject_call(&self, device_id: &str) -> fdo::Result<()> {
+        self.require_calling(device_id)
+            .await?
+            .reject()
+            .await
+            .map_err(dbus_err)
     }
 
-    async fn hangup_call(&self) -> fdo::Result<()> {
-        self.require_calling().await?.hangup().await.map_err(dbus_err)
+    async fn hangup_call(&self, device_id: &str) -> fdo::Result<()> {
+        self.require_calling(device_id)
+            .await?
+            .hangup()
+            .await
+            .map_err(dbus_err)
     }
 
-    async fn hold_call(&self, hold: bool) -> fdo::Result<()> {
-        let ctrl = self.require_calling().await?;
+    async fn hold_call(&self, device_id: &str, hold: bool) -> fdo::Result<()> {
+        let ctrl = self.require_calling(device_id).await?;
         if hold {
             ctrl.hold().await
         } else {
+            self.hold_other_active_calls(device_id).await;
             ctrl.unhold().await
         }
         .map_err(dbus_err)
     }
 
-    async fn silence_call(&self) -> fdo::Result<()> {
-        self.require_calling().await?.silence().await.map_err(dbus_err)
+    async fn silence_call(&self, device_id: &str) -> fdo::Result<()> {
+        self.require_calling(device_id)
+            .await?
+            .silence()
+            .await
+            .map_err(dbus_err)
     }
 
-    async fn set_call_mic_muted(&self, muted: bool) -> fdo::Result<()> {
-        self.require_calling().await?.set_mic_muted(muted);
+    async fn set_call_mic_muted(&self, device_id: &str, muted: bool) -> fdo::Result<()> {
+        self.require_calling(device_id).await?.set_mic_muted(muted);
         Ok(())
     }
 
-    async fn transfer_call_to_phone(&self) -> fdo::Result<()> {
-        self.require_calling()
+    async fn transfer_call_to_phone(&self, device_id: &str) -> fdo::Result<()> {
+        self.require_calling(device_id)
             .await?
             .transfer_to_phone()
             .await
             .map_err(dbus_err)
     }
 
-    async fn dial_number(&self, number: &str) -> fdo::Result<()> {
-        self.require_calling()
-            .await?
-            .dial(number)
-            .await
-            .map_err(dbus_err)
+    async fn dial_number(&self, device_id: &str, number: &str) -> fdo::Result<()> {
+        let ctrl = self.require_calling(device_id).await?;
+        self.hold_other_active_calls(device_id).await;
+        ctrl.dial(number).await.map_err(dbus_err)
     }
 
     #[zbus(signal)]
-    pub(crate) async fn session_state_changed(
+    pub(crate) async fn sessions_changed(
         em: &SignalEmitter<'_>,
-        state_json: &str,
+        sessions_json: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -355,12 +399,6 @@ impl HyperClixDaemon {
         em: &SignalEmitter<'_>,
         ok: bool,
         message: &str,
-    ) -> zbus::Result<()>;
-
-    #[zbus(signal)]
-    pub(crate) async fn clipboard_content_received(
-        em: &SignalEmitter<'_>,
-        content_json: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
@@ -405,7 +443,10 @@ impl HyperClixDaemon {
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]
-    pub(crate) async fn error_occurred(em: &SignalEmitter<'_>, message: &str) -> zbus::Result<()>;
+    pub(crate) async fn error_occurred(
+        em: &SignalEmitter<'_>,
+        error_json: &str,
+    ) -> zbus::Result<()>;
 }
 
 #[cfg(test)]

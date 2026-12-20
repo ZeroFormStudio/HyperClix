@@ -18,7 +18,7 @@ use std::{
     net::Ipv4Addr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -26,16 +26,8 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 
 impl Session {
     /// Succeeds only after authenticated Networking Reply.status=0.
-    pub async fn connect(
-        account: &Account,
-        endpoint: &DeviceEndpoint,
-        options: ConnectOptions,
-    ) -> Result<Self> {
-        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
-        Self::connect_cancellable(account, endpoint, options, cancelled).await
-    }
     /// Cancellation runs the normal Logical/Physical close before returning.
-    pub async fn connect_cancellable(
+    pub async fn connect(
         account: &Account,
         endpoint: &DeviceEndpoint,
         options: ConnectOptions,
@@ -47,10 +39,6 @@ impl Session {
             _ = wait_cancelled(&mut cancelled) => anyhow::bail!("connection cancelled"),
             result = link::open_lan(endpoint) => result.context("bind local LAN interface")?,
         };
-        if *cancelled.borrow() {
-            let _ = link.close().await;
-            anyhow::bail!("connection cancelled");
-        }
         let timeout = options.timeout;
         let (session, waiting) = Self::start_link(account, endpoint, options, Box::new(link))?;
         tokio::select! {
@@ -62,10 +50,6 @@ impl Session {
             result = tokio::time::timeout(timeout, waiting) => match result {
                 Ok(Ok(result)) => {
                     result?;
-                    if *cancelled.borrow() {
-                        let _ = session.close().await;
-                        anyhow::bail!("connection cancelled");
-                    }
                     if let Err(error) = session.publish_camera_services().await {
                         tracing::warn!(
                             target: "session",
@@ -123,6 +107,8 @@ impl Session {
                 commands,
                 events,
                 peer_short: Mutex::new(String::new()),
+                peer_name: Mutex::new(endpoint.name.trim().to_owned()),
+                peer_device_type: AtomicU32::new(endpoint.device_type),
                 peer_lan: Mutex::new(None),
                 peer_lan_port: Mutex::new(None),
                 peer_services: Mutex::new(BTreeMap::new()),
@@ -151,7 +137,7 @@ impl Session {
 
     /// Authenticates Networking over the phone's actual Lyra BLE GATT transport.
     /// Wi-Fi routes remain unset until an authenticated link upgrade supplies them.
-    pub async fn connect_ble_cancellable(
+    pub async fn connect_ble(
         account: &Account,
         device: &BleDevice,
         options: ConnectOptions,
@@ -257,7 +243,7 @@ impl Session {
             ..options.clone()
         };
         let ble_session =
-            Self::connect_ble_cancellable(account, device, ble_options, cancelled.clone()).await?;
+            Self::connect_ble(account, device, ble_options, cancelled.clone()).await?;
         let (lan_info, _) = Self::wait_ble_lan_info(&ble_session, &mut cancelled).await?;
         let endpoint_name = ble_session.inner.endpoint.name.clone();
         let endpoint_device_type = ble_session.inner.endpoint.device_type;
@@ -323,7 +309,7 @@ impl Session {
             endpoint.port,
             info.ssid.as_deref(),
         );
-        Self::connect_cancellable(account, &endpoint, options, cancelled).await
+        Self::connect(account, &endpoint, options, cancelled).await
     }
 
     /// Smart BLE connection: performs a single unencrypted BLE handshake and inspects
@@ -360,7 +346,7 @@ impl Session {
         };
 
         let ble_session =
-            Self::connect_ble_cancellable(account, device, ble_options, cancelled.clone()).await?;
+            Self::connect_ble(account, device, ble_options, cancelled.clone()).await?;
         let (lan_info, disconnected_reason) =
             Self::wait_ble_lan_info(&ble_session, &mut cancelled).await?;
 
@@ -420,7 +406,7 @@ impl Session {
                 endpoint.port,
                 info.ssid.as_deref(),
             );
-            return Self::connect_cancellable(account, &endpoint, lan_options, cancelled).await;
+            return Self::connect(account, &endpoint, lan_options, cancelled).await;
         }
 
         if lan_info.is_none()
@@ -469,7 +455,7 @@ impl Session {
             ble_session.log_id(),
         );
         if let Err(error) = upgrader
-            .upgrade_to_cancellable(
+            .upgrade_to(
                 &ble_session,
                 UpgradeTarget::P2p,
                 Duration::from_secs(30),
@@ -515,7 +501,7 @@ impl Session {
         );
         // Cancel the LAN actor explicitly without shortening subsequent channel timeouts.
         let (stop, rx) = tokio::sync::watch::channel(false);
-        let probe = Self::connect_cancellable(account, endpoint, options, rx);
+        let probe = Self::connect(account, endpoint, options, rx);
         tokio::pin!(probe);
         tokio::select! {
             biased;
@@ -606,6 +592,80 @@ impl Session {
     }
     pub fn peer_short_id(&self) -> String {
         self.inner.peer_short.lock().unwrap().clone()
+    }
+    /// Stable unique peer device identifier across LAN / BLE / P2P reconnects.
+    pub fn peer_device_id(&self) -> String {
+        let short = self.peer_short_id();
+        if !short.is_empty() {
+            return short;
+        }
+        let instance = self.inner.endpoint.instance.trim();
+        if !instance.is_empty() {
+            return instance.to_owned();
+        }
+        let ip = self.peer_ip();
+        if !ip.is_unspecified() {
+            return ip.to_string();
+        }
+        self.log_id().to_owned()
+    }
+    /// Human-readable peer device name learned from protocol handshake or discovery.
+    pub fn peer_display_name(&self) -> String {
+        let learned = self.inner.peer_name.lock().unwrap().clone();
+        if !learned.trim().is_empty() {
+            return learned;
+        }
+        let endpoint = self.inner.endpoint.name.trim();
+        if !endpoint.is_empty() {
+            return endpoint.to_owned();
+        }
+        self.peer_device_id()
+    }
+    /// Peer device type code (e.g. `1` = phone, `3` = tablet, `0` = unknown).
+    pub fn peer_device_type(&self) -> u32 {
+        self.inner.peer_device_type.load(Ordering::Acquire)
+    }
+    /// Whether the peer advertises cross-device calling support (phones default to supported;
+    /// non-phone devices like Wi-Fi tablets only if they publish calling services).
+    pub fn peer_supports_calling(&self) -> bool {
+        let services = self.inner.peer_services.lock().unwrap();
+        let has_service = services
+            .keys()
+            .any(|k| k.ends_with(":relayCall") || k.ends_with(":DistAudioService"));
+        if has_service {
+            return true;
+        }
+        let dtype = self.peer_device_type();
+        dtype == 0 || dtype == 1
+    }
+    /// Explicit Linux network interface name for the active P2P link (e.g. `hcp2p0`),
+    /// avoiding subnet collisions when multiple concurrent P2P groups share `192.168.49.0/24`.
+    pub fn bind_iface(&self) -> Option<String> {
+        if self.link_kind() == Some(crate::session::LinkKind::Direct) {
+            return self.p2p_iface();
+        }
+        None
+    }
+    pub(crate) fn p2p_iface(&self) -> Option<String> {
+        self.inner
+            .p2p_link
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|g| g.interface().to_owned())
+    }
+    pub(crate) fn update_peer_identity(&self, name: Option<&str>, device_type: Option<u32>) {
+        if let Some(raw) = name {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                *self.inner.peer_name.lock().unwrap() = trimmed.to_owned();
+            }
+        }
+        if let Some(dtype) = device_type
+            && dtype != 0
+        {
+            self.inner.peer_device_type.store(dtype, Ordering::Release);
+        }
     }
     fn peer_lan_info(&self) -> Option<crate::session::PeerLanInfo> {
         self.inner.peer_lan.lock().unwrap().clone()
@@ -874,8 +934,12 @@ impl Session {
         self.set_service("com.miui.audiomonitor", "DistAudioService", empty)
             .await?;
         let meta_ver = if enabled { [1u8, 0u8] } else { [0u8, 0u8] };
-        self.set_service("com.milink.service", "publicMetadataVersion", Some(&meta_ver))
-            .await?;
+        self.set_service(
+            "com.milink.service",
+            "publicMetadataVersion",
+            Some(&meta_ver),
+        )
+        .await?;
         Ok(())
     }
     pub async fn close(&self) -> Result<()> {

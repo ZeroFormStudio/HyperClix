@@ -7,6 +7,7 @@ import type {
   AutostartStatus,
   BleDeviceDto,
   ClipboardHistoryEntry,
+  ConnectDeviceRequest,
   DeviceEndpointDto,
   FullEnvCheck,
   InterfaceDto,
@@ -22,7 +23,7 @@ import type {
 
 export type * from './generated';
 
-export type LinkKind = 'Direct' | 'Lan' | 'Ble';
+type LinkKind = 'Direct' | 'Lan' | 'Ble';
 export type DeviceProfileId = 'pc' | 'other-pc';
 export type ServiceRegion = 'cn' | 'sg' | 'de' | 'ru' | 'i2' | 'us';
 
@@ -50,6 +51,7 @@ export const api = {
     invoke<void>('set_background_blur', { enabled }),
   backgroundBlurSupported: () => invoke<boolean>('background_blur_supported'),
   resetAppWindowSizes: () => invoke<AppConfig>('reset_app_window_sizes'),
+  resetViewerPositions: () => invoke<AppConfig>('reset_viewer_positions'),
   setAppWindowSize: (pkg: string, width: number | null, height: number | null) =>
     invoke<AppConfig>('set_app_window_size', { package: pkg, width, height }),
   getAutostartStatus: () => invoke<AutostartStatus>('get_autostart_status'),
@@ -79,7 +81,9 @@ export const api = {
   scanBle: (timeoutSecs = 6) => invoke<BleDeviceDto[]>('scan_ble', { timeoutSecs }),
   discoverLan: (localIp: string, timeoutSecs = 4) =>
     invoke<DeviceEndpointDto[]>('discover_lan', { localIp, timeoutSecs }),
-  sessionInfo: () => invoke<SessionSummary>('session_info'),
+  listSessions: () => invoke<SessionSummary[]>('list_sessions'),
+  connectDevice: (req: ConnectDeviceRequest) =>
+    invoke<SessionSummary>('connect_device', { req }),
   connectLan: (
     localIp: string,
     peerIp: string,
@@ -120,37 +124,52 @@ export const api = {
       deviceName,
       wifiIface,
     }),
-  cancelConnect: () => invoke<void>('cancel_connect'),
-  upgradeToP2p: (wifiIface: string) => invoke<SessionSummary>('upgrade_to_p2p', { wifiIface }),
-  disconnect: () => invoke<void>('disconnect'),
+  cancelConnect: (target?: string) => invoke<void>('cancel_connect', { target: target ?? null }),
+  upgradeToP2p: (deviceId: string, wifiIface: string) =>
+    invoke<SessionSummary>('upgrade_to_p2p', { deviceId, wifiIface }),
+  disconnect: (deviceId: string) => invoke<void>('disconnect', { deviceId }),
+  disconnectAll: () => invoke<void>('disconnect_all'),
 
-  setClipboardEnabled: (enabled: boolean) => invoke<void>('set_clipboard_enabled', { enabled }),
-  sendClipboardText: (text: string) => invoke<void>('send_clipboard_text', { text }),
+  setClipboardEnabled: (deviceId: string, enabled: boolean) =>
+    invoke<void>('set_clipboard_enabled', { deviceId, enabled }),
+  sendClipboardText: (deviceId: string, text: string) =>
+    invoke<void>('send_clipboard_text', { deviceId, text }),
   getClipboardHistory: () => invoke<ClipboardHistoryEntry[]>('get_clipboard_history'),
 
   getReceivedDir: () => invoke<string>('get_received_dir'),
-  sendFiles: (paths: string[]) => invoke<string>('send_files', { paths }),
+  sendFiles: (deviceId: string, paths: string[]) =>
+    invoke<string>('send_files', { deviceId, paths }),
   cancelTransfer: (transferId: string) => invoke<void>('cancel_transfer', { transferId }),
 
-  getRelayState: () => invoke<RelayStateDto>('get_relay_state'),
-  openRelay: () => invoke<RelayOpenResult>('open_relay'),
-  listApps: () => invoke<PhoneAppUiDto[]>('list_apps'),
+  setRelayEnabled: (deviceId: string, enabled: boolean) =>
+    invoke<void>('set_relay_enabled', { deviceId, enabled }),
+  getRelayState: (deviceId: string) => invoke<RelayStateDto>('get_relay_state', { deviceId }),
+  openRelay: (deviceId: string) => invoke<RelayOpenResult>('open_relay', { deviceId }),
+  listApps: (deviceId: string) => invoke<PhoneAppUiDto[]>('list_apps', { deviceId }),
 
-  setCallingEnabled: (enabled: boolean) => invoke<void>('set_calling_enabled', { enabled }),
-  getActiveCall: () => invoke<ActiveCallDto | null>('get_active_call'),
-  answerCall: () => invoke<void>('answer_call'),
-  rejectCall: () => invoke<void>('reject_call'),
-  hangupCall: () => invoke<void>('hangup_call'),
-  holdCall: (hold: boolean) => invoke<void>('hold_call', { hold }),
-  silenceCall: () => invoke<void>('silence_call'),
-  setCallMicMuted: (muted: boolean) => invoke<void>('set_call_mic_muted', { muted }),
-  transferCallToPhone: () => invoke<void>('transfer_call_to_phone'),
-  dialNumber: (number: string) => invoke<void>('dial_number', { number }),
+  setCallingEnabled: (deviceId: string, enabled: boolean) =>
+    invoke<void>('set_calling_enabled', { deviceId, enabled }),
+  getActiveCalls: () => invoke<ActiveCallDto[]>('get_active_calls'),
+  answerCall: (deviceId: string) => invoke<void>('answer_call', { deviceId }),
+  rejectCall: (deviceId: string) => invoke<void>('reject_call', { deviceId }),
+  hangupCall: (deviceId: string) => invoke<void>('hangup_call', { deviceId }),
+  holdCall: (deviceId: string, hold: boolean) => invoke<void>('hold_call', { deviceId, hold }),
+  silenceCall: (deviceId: string) => invoke<void>('silence_call', { deviceId }),
+  setCallMicMuted: (deviceId: string, muted: boolean) =>
+    invoke<void>('set_call_mic_muted', { deviceId, muted }),
+  transferCallToPhone: (deviceId: string) =>
+    invoke<void>('transfer_call_to_phone', { deviceId }),
+  dialNumber: (deviceId: string, number: string) =>
+    invoke<void>('dial_number', { deviceId, number }),
 
-  openDesktopViewer: () => invoke<ViewerBootstrap>('open_desktop_viewer'),
-  attachScreenViewer: () => invoke<ViewerBootstrap>('attach_screen_viewer'),
-  openAppViewer: (pkg: string) => invoke<ViewerBootstrap>('open_app_viewer', { package: pkg }),
+  openDesktopViewer: (deviceId: string) =>
+    invoke<ViewerBootstrap>('open_desktop_viewer', { deviceId }),
+  attachScreenViewer: (deviceId: string) =>
+    invoke<ViewerBootstrap>('attach_screen_viewer', { deviceId }),
+  openAppViewer: (deviceId: string, pkg: string) =>
+    invoke<ViewerBootstrap>('open_app_viewer', { deviceId, package: pkg }),
   openCameraViewer: (
+    deviceId: string,
     cameraId: number,
     width: number,
     height: number,
@@ -158,6 +177,7 @@ export const api = {
     virtualCameraName: string,
   ) =>
     invoke<ViewerBootstrap>('open_camera_viewer', {
+      deviceId,
       cameraId,
       width,
       height,
@@ -210,8 +230,20 @@ export const api = {
     invoke<void>('set_screen_audio_active', { streamId, active }),
   setViewerVolume: (streamId: string, basisPoints: number) =>
     invoke<number>('set_viewer_volume', { streamId, basisPoints }),
-  resizeAppScreen: (streamId: string, pkg: string, width: number, height: number) =>
-    invoke<void>('resize_app_screen', { streamId, package: pkg, width, height }),
+  resizeAppScreen: (
+    streamId: string,
+    deviceId: string,
+    pkg: string,
+    width: number,
+    height: number,
+  ) =>
+    invoke<void>('resize_app_screen', {
+      streamId,
+      deviceId,
+      package: pkg,
+      width,
+      height,
+    }),
   fitViewerAspect: (
     streamId: string,
     width: number,
@@ -228,6 +260,15 @@ export function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatRelayTarget(relayState: RelayStateDto): string | null {
+  if (relayState.content && 'Browser' in relayState.content) return relayState.content.Browser.url;
+  if (relayState.content && 'Office' in relayState.content) {
+    return relayState.content.Office.path || relayState.content.Office.url;
+  }
+  if (relayState.content && 'Intent' in relayState.content) return relayState.content.Intent.uri;
+  return relayState.app?.name || null;
 }
 
 export function formatLinkKind(

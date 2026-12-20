@@ -1,6 +1,6 @@
-//! Session lifecycle, MiShare receive loop, and resource teardown.
+//! Per-device session lifecycle, MiShare receive loop, and resource teardown.
 
-use super::{ActiveSession, DaemonState, HyperClixDaemon, ReceiveSettings};
+use super::{ActiveSession, ActiveSessionInit, DaemonState, HyperClixDaemon, ReceiveSettings};
 use hyperclix_core::{
     Session, SessionEvent,
     mishare::{FileInfo, MiShare, TransferEvent, TransferTask, TransferredFile},
@@ -14,42 +14,68 @@ use tokio::{
     task::AbortHandle,
 };
 
+struct ReceiveTarget<'a> {
+    session: &'a Session,
+    device_id: &'a str,
+    device_name: &'a str,
+    local_device_name: &'a str,
+}
+
 impl HyperClixDaemon {
     pub(crate) async fn attach_session(
         &self,
         session: Session,
-        device_name: String,
+        local_device_name: String,
+        ble_address: Option<String>,
         cancelled: Option<&watch::Receiver<bool>>,
+        target_key: Option<&str>,
         connect_seq: Option<u64>,
     ) -> anyhow::Result<SessionSummary> {
-        let prev_session = {
+        let device_id = session.peer_device_id();
+        let (prev_session, hub) = {
             let mut st = self.state.lock().await;
-            if is_connect_cancelled(cancelled, connect_seq, st.connect_seq) {
+            if is_connect_cancelled(cancelled, target_key, connect_seq, &st) {
                 drop(st);
                 let _ = session.close().await;
                 return Err(anyhow::anyhow!("connection cancelled"));
             }
-            st.take_session_if(None)
+            // Deduplicate: replace only an existing session for the same physical device_id.
+            let prev = st.take_session_if(&device_id, None);
+            (prev, st.clipboard_hub.clone())
         };
         if let Some(prev) = prev_session {
-            prev.close().await;
+            prev.close(hub.as_ref()).await;
         }
 
         let rejected = {
             let mut st = self.state.lock().await;
-            if is_connect_cancelled(cancelled, connect_seq, st.connect_seq) {
+            if is_connect_cancelled(cancelled, target_key, connect_seq, &st) {
                 Some(session)
             } else {
-                st.session_id = st.session_id.wrapping_add(1);
-                let watcher = self.spawn_session_watcher(&session, st.session_id);
+                let generation = st.alloc_generation();
+                let watcher = self.spawn_session_watcher(&session, device_id.clone(), generation);
                 let (recv_stop, recv_stopped) = watch::channel(false);
+                let display_name = session.peer_display_name();
                 self.spawn_mishare_receiver(
                     session.clone(),
-                    device_name.clone(),
+                    device_id.clone(),
+                    display_name,
+                    local_device_name.clone(),
                     st.receive.subscribe(),
                     recv_stopped,
                 );
-                st.active = Some(ActiveSession::new(session, device_name, recv_stop, watcher));
+                st.sessions.insert(
+                    device_id.clone(),
+                    ActiveSession::new(ActiveSessionInit {
+                        device_id: device_id.clone(),
+                        generation,
+                        session,
+                        local_device_name,
+                        ble_address,
+                        receiver_stop: recv_stop,
+                        session_watcher: watcher,
+                    }),
+                );
                 None
             }
         };
@@ -57,27 +83,48 @@ impl HyperClixDaemon {
             let _ = session.close().await;
             return Err(anyhow::anyhow!("connection cancelled"));
         }
-        let summary = self.build_session_summary().await;
-        self.emit_session_state().await;
-        Ok(summary)
+        self.emit_sessions_state().await;
+        self.state
+            .lock()
+            .await
+            .sessions
+            .get(&device_id)
+            .and_then(ActiveSession::summary)
+            .ok_or_else(|| anyhow::anyhow!("session detached immediately after attach"))
     }
 
-    fn spawn_session_watcher(&self, session: &Session, my_session_id: u64) -> AbortHandle {
+    fn spawn_session_watcher(
+        &self,
+        session: &Session,
+        device_id: String,
+        my_generation: u64,
+    ) -> AbortHandle {
         let daemon = self.clone();
         let mut events = session.events();
         tokio::spawn(async move {
             loop {
                 match events.recv().await {
-                    Ok(SessionEvent::State(_)) => daemon.emit_session_state().await,
+                    Ok(SessionEvent::State(_)) => daemon.emit_sessions_state().await,
                     Ok(SessionEvent::Phase(phase)) => daemon.emit_phase(&phase).await,
                     Ok(SessionEvent::Disconnected(reason)) => {
-                        if daemon.state.lock().await.session_id == my_session_id {
+                        let still_current = daemon
+                            .state
+                            .lock()
+                            .await
+                            .sessions
+                            .get(&device_id)
+                            .is_some_and(|a| a.generation == my_generation);
+                        if still_current {
                             daemon
-                                .emit_error(&format!("session disconnected: {reason}"))
+                                .emit_error(
+                                    Some(&device_id),
+                                    &format!("session disconnected: {reason}"),
+                                )
                                 .await;
                             let d = daemon.clone();
+                            let dev = device_id.clone();
                             tokio::spawn(async move {
-                                d.teardown_session_if(Some(my_session_id)).await;
+                                d.teardown_session_if(&dev, Some(my_generation)).await;
                             });
                         }
                         break;
@@ -93,22 +140,24 @@ impl HyperClixDaemon {
     fn spawn_mishare_receiver(
         &self,
         session: Session,
+        device_id: String,
         device_name: String,
+        local_device_name: String,
         mut receive_rx: watch::Receiver<ReceiveSettings>,
         mut stop_rx: watch::Receiver<bool>,
     ) {
         let daemon = self.clone();
         tokio::spawn(async move {
             let mut events = session.events();
+            let target = ReceiveTarget {
+                session: &session,
+                device_id: &device_id,
+                device_name: &device_name,
+                local_device_name: &local_device_name,
+            };
             while !*stop_rx.borrow()
                 && daemon
-                    .run_one_receive(
-                        &session,
-                        &device_name,
-                        &mut receive_rx,
-                        &mut stop_rx,
-                        &mut events,
-                    )
+                    .run_one_receive(&target, &mut receive_rx, &mut stop_rx, &mut events)
                     .await
             {}
         });
@@ -116,18 +165,36 @@ impl HyperClixDaemon {
 
     async fn run_one_receive(
         &self,
-        session: &Session,
-        device_name: &str,
+        target: &ReceiveTarget<'_>,
         receive_rx: &mut watch::Receiver<ReceiveSettings>,
         stop_rx: &mut watch::Receiver<bool>,
         events: &mut tokio::sync::broadcast::Receiver<SessionEvent>,
     ) -> bool {
+        let session = target.session;
+        let device_id = target.device_id;
+        let device_name = target.device_name;
+        let local_device_name = target.local_device_name;
         let settings = receive_rx.borrow_and_update().clone();
         let received_base_dir = settings.dir.clone();
         let _ = tokio::fs::create_dir_all(&settings.dir).await;
-        let transfer = MiShare::new(session.clone(), device_name.to_owned())
-            .receive_files_with_mode(settings.dir, settings.flat);
-        let mut fwd = self.spawn_transfer_forwarder(&transfer);
+        let transfer_id = uuid::Uuid::new_v4().simple().to_string();
+        let transfer = MiShare::new(session.clone(), local_device_name.to_owned())
+            .receive_files(settings.dir, settings.flat);
+        let live_name = {
+            let n = session.peer_display_name();
+            if n.is_empty() {
+                device_name.to_owned()
+            } else {
+                n
+            }
+        };
+        let mut fwd = self.spawn_transfer_forwarder(
+            &transfer,
+            device_id.to_owned(),
+            live_name.clone(),
+            transfer_id.clone(),
+            "incoming",
+        );
 
         let final_state = loop {
             tokio::select! {
@@ -166,12 +233,15 @@ impl HyperClixDaemon {
                     false
                 }
             };
-        if !emitted_terminal
-            && is_terminal_transfer(&final_state)
-            && let Ok(json) = serde_json::to_string(&transfer_event_to_dto(&final_state))
-            && let Some(em) = self.emitter()
-        {
-            let _ = HyperClixDaemon::transfer_event(&em, &json).await;
+        if !emitted_terminal && is_terminal_transfer(&final_state) {
+            self.emit_transfer_signal(
+                device_id,
+                &live_name,
+                &transfer_id,
+                "incoming",
+                &final_state,
+            )
+            .await;
         }
         if let TransferEvent::Complete(summary) = final_state {
             let (enabled, locale) = {
@@ -182,6 +252,7 @@ impl HyperClixDaemon {
                 crate::notify::spawn_files_received(
                     self.bus.clone(),
                     locale,
+                    live_name,
                     summary,
                     received_base_dir,
                 );
@@ -192,7 +263,14 @@ impl HyperClixDaemon {
         true
     }
 
-    fn spawn_transfer_forwarder(&self, transfer: &TransferTask) -> tokio::task::JoinHandle<bool> {
+    pub(crate) fn spawn_transfer_forwarder(
+        &self,
+        transfer: &TransferTask,
+        device_id: String,
+        device_name: String,
+        transfer_id: String,
+        direction: &'static str,
+    ) -> tokio::task::JoinHandle<bool> {
         let mut t_events = transfer.subscribe();
         let daemon = self.clone();
         tokio::spawn(async move {
@@ -200,11 +278,15 @@ impl HyperClixDaemon {
                 match t_events.recv().await {
                     Ok(ev) => {
                         let terminal = is_terminal_transfer(&ev);
-                        if let Ok(json) = serde_json::to_string(&transfer_event_to_dto(&ev))
-                            && let Some(em) = daemon.emitter()
-                        {
-                            let _ = HyperClixDaemon::transfer_event(&em, &json).await;
-                        }
+                        daemon
+                            .emit_transfer_signal(
+                                &device_id,
+                                &device_name,
+                                &transfer_id,
+                                direction,
+                                &ev,
+                            )
+                            .await;
                         if terminal {
                             return true;
                         }
@@ -218,28 +300,62 @@ impl HyperClixDaemon {
 
     pub(crate) async fn teardown_state_if(
         state: &Mutex<DaemonState>,
-        expected_id: Option<u64>,
+        device_id: &str,
+        expected_gen: Option<u64>,
     ) -> bool {
-        let Some(active) = state.lock().await.take_session_if(expected_id) else {
-            return false;
+        let (active, hub) = {
+            let mut st = state.lock().await;
+            let Some(active) = st.take_session_if(device_id, expected_gen) else {
+                return false;
+            };
+            (active, st.clipboard_hub.clone())
         };
-        active.close().await;
+        active.close(hub.as_ref()).await;
         true
     }
 
-    pub(crate) async fn teardown_session_if(&self, expected_id: Option<u64>) {
-        if Self::teardown_state_if(&self.state, expected_id).await {
-            self.emit_session_state().await;
+    pub(crate) async fn teardown_session_if(&self, device_id: &str, expected_gen: Option<u64>) {
+        if Self::teardown_state_if(&self.state, device_id, expected_gen).await {
+            self.emit_call_state(device_id, None).await;
+            self.emit_sessions_state().await;
         }
+    }
+
+    pub(crate) async fn teardown_all_sessions(&self) {
+        let (sessions, hub) = {
+            let mut st = self.state.lock().await;
+            (st.take_all_sessions(), st.clipboard_hub.clone())
+        };
+        if sessions.is_empty() {
+            return;
+        }
+        let device_ids: Vec<String> = sessions.iter().map(|s| s.device_id.clone()).collect();
+        for active in sessions {
+            active.close(hub.as_ref()).await;
+        }
+        for device_id in device_ids {
+            self.emit_call_state(&device_id, None).await;
+        }
+        self.emit_sessions_state().await;
     }
 }
 
 fn is_connect_cancelled(
     cancelled: Option<&watch::Receiver<bool>>,
+    target_key: Option<&str>,
     connect_seq: Option<u64>,
-    current_seq: u64,
+    state: &DaemonState,
 ) -> bool {
-    cancelled.is_some_and(|c| *c.borrow()) || connect_seq.is_some_and(|seq| current_seq != seq)
+    if cancelled.is_some_and(|c| *c.borrow()) {
+        return true;
+    }
+    if let (Some(key), Some(seq)) = (target_key, connect_seq) {
+        return !state
+            .pending_connects
+            .get(key)
+            .is_some_and(|pending| pending.seq == seq);
+    }
+    false
 }
 
 pub(crate) fn transfer_event_to_dto(ev: &TransferEvent) -> TransferEventDto {

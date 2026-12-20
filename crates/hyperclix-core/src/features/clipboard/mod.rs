@@ -1,4 +1,5 @@
 //! UniversalClipboard metadata on MessageCenter topic 2, content on its SDK channel.
+mod channel_file;
 mod fetch;
 mod mime;
 mod serve;
@@ -155,7 +156,7 @@ pub struct Clipboard {
     inner: Arc<ClipboardInner>,
 }
 impl Clipboard {
-    pub async fn open_with_cache(session: &Session, cache: impl AsRef<Path>) -> Result<Self> {
+    pub async fn open(session: &Session, cache: impl AsRef<Path>) -> Result<Self> {
         let capability = session.peer_service_data(PHONE_SERVICE).context(
             "phone has not advertised the universalClipboard service; enable cross-device clipboard on the phone and reconnect",
         )?;

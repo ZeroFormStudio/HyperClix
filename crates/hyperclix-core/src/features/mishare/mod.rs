@@ -132,7 +132,7 @@ impl MiShare {
     /// When `flat` is `true`, files are saved directly inside `destination`
     /// without overwriting existing files (e.g. `photo (1).jpg`). When `flat`
     /// is `false`, each transfer is placed in its own timestamped subdirectory.
-    pub fn receive_files_with_mode(&self, destination: PathBuf, flat: bool) -> TransferTask {
+    pub fn receive_files(&self, destination: PathBuf, flat: bool) -> TransferTask {
         let this = self.clone();
         Self::spawn(move |context| async move { this.receive(destination, flat, &context).await })
     }

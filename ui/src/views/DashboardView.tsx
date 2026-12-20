@@ -1,11 +1,12 @@
-import { useState } from 'react';
-import { X } from 'lucide-react';
+import { useMemo, useState } from 'react';
+import { Plus, X } from 'lucide-react';
 import { useShallow } from 'zustand/react/shallow';
 import { formatLinkKind } from '../lib/api';
 import { mergeDiscoveredDevices } from '../lib/deviceDiscovery';
 import { useI18n } from '../lib/i18n';
 import { WindowControls } from '../components/WindowControls';
-import { useAppStore } from '../store/appStore';
+import { DeviceIcon } from '../components/DevicePicker';
+import { emptyRelayState, useAppStore } from '../store/appStore';
 import { ConnectionSetupCards } from './dashboard/ConnectionSetupCards';
 import { NearbyDiscoveryCard } from './dashboard/NearbyDiscoveryCard';
 import { ConnectedSessionCard } from './dashboard/ConnectedSessionCard';
@@ -19,7 +20,9 @@ export function DashboardView() {
     config,
     debugMode,
     activeAccount,
-    session,
+    sessions,
+    selectedDeviceId,
+    dashboardMode,
     interfaces,
     wifiInterfaces,
     selectedWifi,
@@ -27,17 +30,19 @@ export function DashboardView() {
     bleDevices,
     lanDevices,
     scanning,
-    connecting,
+    connectingTargets,
     receivedDir,
-    relayState,
-    activeCall,
+    relayByDevice,
+    callsByDevice,
     clipboardHistory,
   } = useAppStore(
     useShallow((s) => ({
       config: s.config,
       debugMode: s.debugMode,
       activeAccount: s.activeAccount,
-      session: s.session,
+      sessions: s.sessions,
+      selectedDeviceId: s.selectedDeviceId,
+      dashboardMode: s.dashboardMode,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
       selectedWifi: s.selectedWifi,
@@ -45,14 +50,16 @@ export function DashboardView() {
       bleDevices: s.bleDevices,
       lanDevices: s.lanDevices,
       scanning: s.scanning,
-      connecting: s.connecting,
+      connectingTargets: s.connectingTargets,
       receivedDir: s.receivedDir,
-      relayState: s.relayState,
-      activeCall: s.activeCall,
+      relayByDevice: s.relayByDevice,
+      callsByDevice: s.callsByDevice,
       clipboardHistory: s.clipboardHistory,
     })),
   );
   const {
+    setDashboardMode,
+    selectDevice,
     selectWifi,
     selectLanIp,
     scan,
@@ -61,11 +68,13 @@ export function DashboardView() {
     connectBleLan,
     connectLan,
     cancelConnect,
-    reconnectLast,
-    forgetLastDevice,
+    connectSavedDevice,
+    toggleSavedDeviceAutoConnect,
+    forgetSavedDevice,
     upgradeP2p,
     disconnect,
     openDesktop,
+    toggleRelay,
     openRelay,
     toggleClipboard,
     toggleCalling,
@@ -75,18 +84,19 @@ export function DashboardView() {
     setQrModalOpen,
   } = useAppStore.getState();
 
+  const sessionList = useMemo(() => Object.values(sessions), [sessions]);
+  const activeSession = selectedDeviceId ? sessions[selectedDeviceId] ?? null : null;
+
   if (!config) return null;
 
-  // Disconnected state: clean discovery & network options
-  if (!session.connected) {
+  const isPcProfile = activeAccount?.device_type === 4;
+
+  // Discovery & Saved Devices view (always reachable to connect additional devices)
+  if (dashboardMode === 'connect' || !activeSession) {
     const discovered = mergeDiscoveredDevices(lanDevices, bleDevices);
-    const lastDevice =
-      activeAccount &&
-      config.last_device &&
-      config.last_device.account_id === activeAccount.id
-        ? config.last_device
-        : null;
-    const isPcProfile = activeAccount?.device_type === 4;
+    const savedDevices = activeAccount
+      ? (config.known_devices ?? []).filter((d) => d.account_id === activeAccount.id)
+      : [];
 
     return (
       <section className="ln-inset flex-1 flex flex-col min-w-0">
@@ -95,8 +105,10 @@ export function DashboardView() {
           className="h-[42px] px-5 flex items-center justify-between shrink-0"
           style={{ borderBottom: '1px solid var(--hc-border)' }}
         >
-          <div className="flex items-center gap-2">
-            <span className="text-[13px] font-medium tracking-[-0.015em]">{t('dashboard.title')}</span>
+          <div className="flex items-center gap-2 min-w-0">
+            <span className="text-[13px] font-medium tracking-[-0.015em]">
+              {t('dashboard.connectTitle')}
+            </span>
             {debugMode && (
               <span
                 className="text-[10px] font-mono px-1.5 py-0.5 rounded"
@@ -109,7 +121,7 @@ export function DashboardView() {
               </span>
             )}
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setNetworkOpen((v) => !v)}
@@ -127,48 +139,66 @@ export function DashboardView() {
           <ConnectionSetupCards
             debugMode={debugMode}
             activeAccount={activeAccount}
-            lastDevice={lastDevice}
+            savedDevices={savedDevices}
+            sessions={sessions}
             isPcProfile={isPcProfile}
             networkOpen={networkOpen}
             interfaces={interfaces}
             wifiInterfaces={wifiInterfaces}
             selectedWifi={selectedWifi}
             selectedLanIp={selectedLanIp}
-            connecting={connecting}
+            connectingTargets={connectingTargets}
             onSelectWifi={selectWifi}
             onSelectLanIp={selectLanIp}
-            onConnectBleP2p={(address, name) => void connectBleP2p(address, name)}
-            onConnectBleLan={(address, name) => void connectBleLan(address, name)}
-            onConnectLan={(ip, port, name, localIp) => void connectLan(ip, port, name, localIp)}
-            onReconnectLast={() => void reconnectLast()}
-            onForgetLastDevice={forgetLastDevice}
+            onSelectConnectedDevice={(id) => {
+              selectDevice(id);
+              setDashboardMode('device');
+            }}
+            onConnectBleP2p={(address) => void connectBleP2p(address)}
+            onConnectBleLan={(address) => void connectBleLan(address)}
+            onConnectLan={(ip, port, _name, localIp) => void connectLan(ip, port, localIp)}
+            onConnectSavedDevice={(dev) => void connectSavedDevice(dev)}
+            onToggleAutoConnect={toggleSavedDeviceAutoConnect}
+            onForgetSavedDevice={forgetSavedDevice}
+            onCancelConnect={(key) => void cancelConnect(key)}
             onOpenQrLogin={() => setQrModalOpen(true)}
           />
 
           <NearbyDiscoveryCard
             discovered={discovered}
+            sessions={sessionList}
             scanning={scanning}
-            connecting={connecting}
+            connectingTargets={connectingTargets}
             hasActiveAccount={Boolean(activeAccount)}
             debugMode={debugMode}
             isPcProfile={isPcProfile}
             selectedWifi={selectedWifi}
             onScan={() => void scan()}
-            onCancelConnect={() => void cancelConnect()}
+            onCancelConnect={(key) => void cancelConnect(key)}
+            onSelectConnectedDevice={(id) => {
+              selectDevice(id);
+              setDashboardMode('device');
+            }}
             onConnectDevice={(dev) => void connectDevice(dev)}
-            onConnectBleLan={(address, name) => void connectBleLan(address, name)}
-            onConnectBleP2p={(address, name) => void connectBleP2p(address, name)}
+            onConnectBleLan={(address) => void connectBleLan(address)}
+            onConnectBleP2p={(address) => void connectBleP2p(address)}
           />
         </div>
       </section>
     );
   }
 
-  // Connected state: crisp, zero-fluff Linear overview
+  // Focused device overview
+  const devId = activeSession.device_id;
+  const relayState = relayByDevice[devId] ?? emptyRelayState(devId);
+  const activeCall = callsByDevice[devId] ?? null;
+  const upgrading = Boolean(connectingTargets[`upgrade:${devId}`]);
   const canUpgradeP2p =
-    session.link_kind === 'Lan' &&
-    activeAccount?.device_type === 4 &&
-    Boolean(selectedWifi);
+    activeSession.link_kind === 'Lan' && isPcProfile && Boolean(selectedWifi);
+  const latestDeviceClipboard =
+    clipboardHistory.find(
+      (entry) => entry.device_id === devId || entry.device_id === null,
+    ) ?? null;
 
   return (
     <section className="ln-inset flex-1 flex flex-col min-w-0">
@@ -177,13 +207,14 @@ export function DashboardView() {
         className="h-[42px] px-5 flex items-center justify-between shrink-0"
         style={{ borderBottom: '1px solid var(--hc-border)' }}
       >
-        <div className="flex items-center gap-2.5 text-xs min-w-0">
+        <div className="flex items-center gap-2 text-xs min-w-0">
           <span
             className="w-2 h-2 rounded-full shrink-0"
             style={{ background: 'var(--hc-success)' }}
           />
+          <DeviceIcon deviceType={activeSession.device_type} size={14} className="opacity-70 shrink-0" />
           <span className="text-[13px] font-medium truncate">
-            {session.peer_name || t('common.connectedPhone')}
+            {activeSession.display_name || activeSession.device_id}
           </span>
           <span
             className="px-2 py-0.5 rounded-full text-[11px] tabular shrink-0"
@@ -193,17 +224,25 @@ export function DashboardView() {
               border: '1px solid var(--hc-success-border)',
             }}
           >
-            {formatLinkKind(session.link_kind, t)}
-            {session.peer_ip ? ` · ${session.peer_ip}` : ''}
+            {formatLinkKind(activeSession.link_kind, t)}
+            {activeSession.peer_ip ? ` · ${activeSession.peer_ip}` : ''}
           </span>
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => setDashboardMode('connect')}
+            className="ln-btn-sec px-2.5 py-1 text-xs flex items-center gap-1"
+          >
+            <Plus size={12} />
+            <span>{t('sidebar.addDevice')}</span>
+          </button>
           {canUpgradeP2p &&
-            (connecting ? (
+            (upgrading ? (
               <button
                 type="button"
-                onClick={() => void cancelConnect()}
+                onClick={() => void cancelConnect(`upgrade:${devId}`)}
                 className="ln-btn-sec px-2.5 py-1 text-xs flex items-center gap-1"
               >
                 <X size={11} />
@@ -212,8 +251,8 @@ export function DashboardView() {
             ) : (
               <button
                 type="button"
-                disabled={connecting}
-                onClick={() => void upgradeP2p()}
+                disabled={upgrading}
+                onClick={() => void upgradeP2p(devId)}
                 className="ln-btn-sec px-2.5 py-1 text-xs"
               >
                 {t('dashboard.upgradeP2p')}
@@ -221,7 +260,7 @@ export function DashboardView() {
             ))}
           <button
             type="button"
-            onClick={disconnect}
+            onClick={() => disconnect(devId)}
             className="ln-btn-sec px-2.5 py-1 text-xs"
           >
             {t('common.disconnect')}
@@ -232,27 +271,30 @@ export function DashboardView() {
 
       <div className="p-6 flex-1 overflow-y-auto flex flex-col gap-4">
         <ConnectedSessionCard
-          session={session}
+          session={activeSession}
           activeAccount={activeAccount}
           relayState={relayState}
-          onOpenDesktop={() => void openDesktop()}
-          onOpenRelay={() => void openRelay()}
+          onOpenDesktop={() => void openDesktop(devId)}
+          onToggleRelay={(enabled) => toggleRelay(devId, enabled)}
+          onOpenRelay={() => void openRelay(devId)}
         />
 
-        <CallQuickCard
-          callingEnabled={session.calling_enabled}
-          hasActiveCall={Boolean(activeCall)}
-          onToggleCalling={toggleCalling}
-          onDial={dialNumber}
-        />
+        {activeSession.supports_calling && (
+          <CallQuickCard
+            callingEnabled={activeSession.calling_enabled}
+            hasActiveCall={Boolean(activeCall)}
+            onToggleCalling={(enabled) => toggleCalling(devId, enabled)}
+            onDial={(num) => dialNumber(devId, num)}
+          />
+        )}
 
         <QuickFeatureCards
           receivedDir={receivedDir}
-          clipboardEnabled={session.clipboard_enabled}
-          latestClipboard={clipboardHistory[0] ?? null}
-          onSendFiles={(paths) => void sendFiles(paths)}
+          clipboardEnabled={activeSession.clipboard_enabled}
+          latestClipboard={latestDeviceClipboard}
+          onSendFiles={(paths) => void sendFiles(devId, paths)}
           onOpenReceivedDir={openReceivedDir}
-          onToggleClipboard={toggleClipboard}
+          onToggleClipboard={(enabled) => toggleClipboard(devId, enabled)}
         />
       </div>
     </section>

@@ -13,25 +13,9 @@ use tokio::sync::{broadcast, watch};
 
 impl UpgradeClient {
     /// Upgrade an authenticated session (over BLE or LAN) to the requested target medium.
-    pub async fn upgrade(&self, session: &Session, timeout: Duration) -> Result<()> {
-        self.upgrade_to(session, UpgradeTarget::P2p, timeout).await
-    }
-
-    /// Upgrade an authenticated session (over BLE or LAN) to the requested target medium.
+    /// Cancels link negotiation and tears down any in-progress P2P group immediately when
+    /// `cancelled` becomes `true`.
     pub async fn upgrade_to(
-        &self,
-        session: &Session,
-        target: UpgradeTarget,
-        timeout: Duration,
-    ) -> Result<()> {
-        let (_cancel, cancelled) = watch::channel(false);
-        self.upgrade_to_cancellable(session, target, timeout, cancelled)
-            .await
-    }
-
-    /// Cancellable variant of [`Self::upgrade_to`]. Cancels link negotiation and tears
-    /// down any in-progress P2P group immediately when `cancelled` becomes `true`.
-    pub async fn upgrade_to_cancellable(
         &self,
         session: &Session,
         target: UpgradeTarget,
@@ -266,7 +250,8 @@ impl UpgradeClient {
             bail!("connection cancelled");
         }
 
-        let socket = match hyperclix_media::net::bind_udp(local_ip, 0)
+        let bind_iface = direct_group.as_ref().map(|g| g.interface());
+        let socket = match hyperclix_media::net::bind_udp(local_ip, 0, bind_iface)
             .await
             .context("bind secondary KCP local port")
         {

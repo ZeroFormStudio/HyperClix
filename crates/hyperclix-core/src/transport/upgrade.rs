@@ -65,6 +65,10 @@ pub(crate) struct DirectGroup {
 }
 
 impl DirectGroup {
+    pub(crate) fn interface(&self) -> &str {
+        &self.interface
+    }
+
     pub(crate) async fn close(mut self) -> Result<()> {
         match self.backend.take() {
             Some(DirectBackend::Daemon {
@@ -211,13 +215,11 @@ impl UpgradeClient {
             .strip_prefix("p2p-dev-")
             .unwrap_or(interface)
             .to_owned();
-        ensure!(
-            is_valid_iface_name(&station),
-            "invalid wireless interface name: {station:?}"
-        );
         let phy_path = format!("/sys/class/net/{station}/phy80211");
         ensure!(
-            tokio::fs::try_exists(&phy_path).await.unwrap_or(false),
+            !station.is_empty()
+                && !station.contains('/')
+                && tokio::fs::try_exists(&phy_path).await.unwrap_or(false),
             "wireless interface {station} does not exist or is not an 802.11 device"
         );
         let address = p2p_device_address(&station).await?;
@@ -561,45 +563,4 @@ async fn p2p_device_address(station: &str) -> Result<String> {
         }
     }
     anyhow::bail!("failed to read MAC address of wireless interface {station} from sysfs")
-}
-
-fn is_valid_iface_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes.len() > 15 {
-        return false;
-    }
-    if name == "." || name == ".." || name.contains('/') {
-        return false;
-    }
-    bytes[0].is_ascii_alphanumeric()
-        && bytes[1..]
-            .iter()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::is_valid_iface_name;
-
-    #[test]
-    fn validates_linux_interface_names_strictly() {
-        assert!(is_valid_iface_name("wlan0"));
-        assert!(is_valid_iface_name("wlp0s20f3"));
-        assert!(is_valid_iface_name("enp3s0.100"));
-        assert!(is_valid_iface_name("eth_0-1"));
-        assert!(is_valid_iface_name("a12345678901234")); // 15 bytes
-
-        assert!(!is_valid_iface_name(""));
-        assert!(!is_valid_iface_name("a123456789012345")); // 16 bytes
-        assert!(!is_valid_iface_name("."));
-        assert!(!is_valid_iface_name(".."));
-        assert!(!is_valid_iface_name("../eth0"));
-        assert!(!is_valid_iface_name("wlan0/phy"));
-        assert!(!is_valid_iface_name("/wlan0"));
-        assert!(!is_valid_iface_name("-wlan0"));
-        assert!(!is_valid_iface_name("_wlan0"));
-        assert!(!is_valid_iface_name(".wlan0"));
-        assert!(!is_valid_iface_name("wlan 0"));
-        assert!(!is_valid_iface_name("wlan0\n"));
-    }
 }

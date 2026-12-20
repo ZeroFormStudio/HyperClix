@@ -2,10 +2,7 @@
 use super::{ConnectOptions, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P, random_key};
 use crate::common::epoch_ms;
 use crate::protocol::messages::{
-    camera::{
-        CameraEnvelope, dist_audio_hardware, hardware_association_reply,
-        metadata_response_with_hardware,
-    },
+    camera::{CameraEnvelope, dist_audio_hardware, hardware_association_reply, metadata_response},
     device::{DeviceCredential, NetworkDevice, PhysicalDevice, device_group, device_service},
     lyra::PhysicalFrame,
 };
@@ -148,7 +145,7 @@ pub(super) fn hardware_metadata_reply(
             } else {
                 Vec::new()
             };
-            Some(metadata_response_with_hardware(
+            Some(metadata_response(
                 &own_id,
                 request.seq_id(),
                 device_type,

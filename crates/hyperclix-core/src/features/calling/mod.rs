@@ -7,8 +7,8 @@ use crate::{
     protocol::{
         messages::calling::{
             CallOperate, RelayCallInfoRequest, RelayCallStateIdleRequest, RelayCallStateRequest,
-            RelayDialRequest, RelayFrame, RelayOperateRequest, RelayReleaseRequest,
-            RelayResponse, RelayRingRequest, RelayTransferRequest, release_reason, telecom_state,
+            RelayDialRequest, RelayFrame, RelayOperateRequest, RelayReleaseRequest, RelayResponse,
+            RelayRingRequest, RelayTransferRequest, release_reason, telecom_state,
         },
         service::{CALL_RELAY_PC, CALL_RELAY_PHONE, TRUST_PAIR},
     },
@@ -159,7 +159,10 @@ impl CallController {
             .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#'))
             .collect();
         ensure!(!number.is_empty(), "phone number is empty");
-        ensure!(self.current().is_none(), "a cross-device call is already active");
+        ensure!(
+            self.current().is_none(),
+            "a cross-device call is already active"
+        );
 
         let req = RelayDialRequest {
             address: number.clone(),
@@ -323,8 +326,9 @@ async fn handle_relay_channel(inner: &Arc<Inner>, channel: &Channel) {
     loop {
         let data = match rx.recv().await {
             Ok(ChannelEvent::Data(data)) => data,
-            Ok(ChannelEvent::Closed(_))
-            | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            Ok(ChannelEvent::Closed(_)) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                break;
+            }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
         };
         let Ok(text) = std::str::from_utf8(&data) else {

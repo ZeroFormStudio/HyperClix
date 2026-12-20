@@ -7,6 +7,7 @@ import {
   type AppVersionInfo,
   type AutostartStatus,
   type PhoneAppUiDto,
+  type SessionSummary,
   type UpdateCheckResult,
 } from '../../lib/api';
 import { useI18n } from '../../lib/i18n';
@@ -15,7 +16,8 @@ import { AppWindowMemoryRow } from './AppWindowMemoryRow';
 
 interface SystemSettingsSectionProps {
   config: AppConfig;
-  apps: PhoneAppUiDto[];
+  sessions: Record<string, SessionSummary>;
+  appsByDevice: Record<string, PhoneAppUiDto[]>;
   versionInfo: AppVersionInfo | null;
   restartingDaemon: boolean;
   onRestartDaemon: () => void;
@@ -27,7 +29,8 @@ interface SystemSettingsSectionProps {
 
 export function SystemSettingsSection({
   config,
-  apps,
+  sessions,
+  appsByDevice,
   versionInfo,
   restartingDaemon,
   onRestartDaemon,
@@ -79,7 +82,8 @@ export function SystemSettingsSection({
     <div className="ln-card divide-y divide-[var(--hc-border)]">
       <AppWindowMemoryRow
         config={config}
-        apps={apps}
+        sessions={sessions}
+        appsByDevice={appsByDevice}
         onSetAppWindowSize={onSetAppWindowSize}
         onResetAppWindowSizes={onResetAppWindowSizes}
       />
@@ -135,16 +139,14 @@ export function SystemSettingsSection({
             )}
           </div>
           <div className="flex items-center gap-1.5 shrink-0">
-            {versionInfo?.version_mismatch && (
-              <button
-                type="button"
-                disabled={restartingDaemon}
-                onClick={onRestartDaemon}
-                className="ln-btn-sec px-2.5 py-1.5 text-xs"
-              >
-                {restartingDaemon ? t('app.restartingDaemon') : t('app.restartDaemon')}
-              </button>
-            )}
+            <button
+              type="button"
+              disabled={restartingDaemon}
+              onClick={onRestartDaemon}
+              className="ln-btn-sec px-2.5 py-1.5 text-xs"
+            >
+              {restartingDaemon ? t('app.restartingDaemon') : t('app.restartDaemon')}
+            </button>
             <button
               type="button"
               disabled={updateChecking}
@@ -159,30 +161,40 @@ export function SystemSettingsSection({
           </div>
         </div>
         {updateResult && (
-          <div
-            className="ln-sub px-3 py-2 flex items-center justify-between gap-3 text-[11px]"
-            style={{
-              color: updateResult.has_update
-                ? 'var(--hc-text)'
-                : 'var(--hc-text-muted)',
-            }}
-          >
-            <span>
-              {updateResult.has_update && updateResult.latest_version
-                ? t('settings.updateAvailable', { version: updateResult.latest_version })
-                : updateResult.latest_version
-                  ? t('settings.upToDate', { version: updateResult.current_version })
-                  : t('settings.noReleaseYet', { version: updateResult.current_version })}
-            </span>
-            {updateResult.has_update && (
-              <button
-                type="button"
-                onClick={() => void openUrl(updateResult.release_url)}
-                className="ln-btn-primary px-2.5 py-1 text-[11px] flex items-center gap-1 shrink-0"
+          <div className="ln-sub px-3 py-2 space-y-1.5 text-[11px]">
+            <div
+              className="flex items-center justify-between gap-3"
+              style={{
+                color: updateResult.has_update
+                  ? 'var(--hc-text)'
+                  : 'var(--hc-text-muted)',
+              }}
+            >
+              <span>
+                {updateResult.has_update && updateResult.latest_version
+                  ? t('settings.updateAvailable', { version: updateResult.latest_version })
+                  : updateResult.latest_version
+                    ? t('settings.upToDate', { version: updateResult.current_version })
+                    : t('settings.noReleaseYet', { version: updateResult.current_version })}
+              </span>
+              {updateResult.has_update && (
+                <button
+                  type="button"
+                  onClick={() => void openUrl(updateResult.release_url)}
+                  className="ln-btn-primary px-2.5 py-1 text-[11px] flex items-center gap-1 shrink-0"
+                >
+                  <span>{t('settings.openRelease')}</span>
+                  <ExternalLink size={11} />
+                </button>
+              )}
+            </div>
+            {updateResult.has_update && updateResult.notes.trim() && (
+              <div
+                className="text-[10.5px] whitespace-pre-wrap line-clamp-4"
+                style={{ color: 'var(--hc-text-subtle)' }}
               >
-                <span>{t('settings.openRelease')}</span>
-                <ExternalLink size={11} />
-              </button>
+                {updateResult.notes.trim()}
+              </div>
             )}
           </div>
         )}

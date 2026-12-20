@@ -42,7 +42,11 @@ pub struct RelayFrame {
 }
 
 impl RelayFrame {
-    pub fn request(method: impl Into<String>, method_id: u32, payload: &impl Serialize) -> Result<Self> {
+    pub fn request(
+        method: impl Into<String>,
+        method_id: u32,
+        payload: &impl Serialize,
+    ) -> Result<Self> {
         Ok(Self {
             method: method.into(),
             method_id,
@@ -51,7 +55,11 @@ impl RelayFrame {
         })
     }
 
-    pub fn response(method: impl Into<String>, method_id: u32, payload: &impl Serialize) -> Result<Self> {
+    pub fn response(
+        method: impl Into<String>,
+        method_id: u32,
+        payload: &impl Serialize,
+    ) -> Result<Self> {
         Ok(Self {
             method: method.into(),
             method_id,
@@ -61,8 +69,15 @@ impl RelayFrame {
     }
 
     pub fn encode(&self) -> String {
-        let kind = if self.is_response { "response" } else { "request" };
-        format!("relay://{}:{}/{kind}?{}", self.method, self.method_id, self.payload_json)
+        let kind = if self.is_response {
+            "response"
+        } else {
+            "request"
+        };
+        format!(
+            "relay://{}:{}/{kind}?{}",
+            self.method, self.method_id, self.payload_json
+        )
     }
 
     pub fn decode(raw: &str) -> Result<Self> {
@@ -256,8 +271,7 @@ pub fn parse_dist_audio_param(params: &serde_json::Value) -> Result<DistAudioObj
 mod tests {
     use super::*;
     use crate::messages::camera::{
-        CameraEnvelope, dist_audio_hardware, hardware_association_reply,
-        metadata_response_with_hardware,
+        CameraEnvelope, dist_audio_hardware, hardware_association_reply, metadata_response,
     };
     use prost::Message as _;
 
@@ -268,7 +282,9 @@ mod tests {
             request_device_id: "ABCD1234".into(),
             operate_type: CallOperate::Answer as i32,
         };
-        let encoded = RelayFrame::request("operate", 10421, &req).unwrap().encode();
+        let encoded = RelayFrame::request("operate", 10421, &req)
+            .unwrap()
+            .encode();
         assert!(encoded.starts_with("relay://operate:10421/request?{"));
         let decoded = RelayFrame::decode(&encoded).unwrap();
         assert_eq!(decoded.method, "operate");
@@ -310,7 +326,7 @@ mod tests {
     fn dist_audio_hardware_encodes_mic_and_speaker() {
         let hw = dist_audio_hardware("DEV1", "Linux PC", 4);
         assert_eq!(hw.len(), 2);
-        let bytes = metadata_response_with_hardware("DEV1", 9, 4, 4, 0, hw.clone());
+        let bytes = metadata_response("DEV1", 9, 4, 4, 0, hw.clone());
         let env = CameraEnvelope::decode(bytes.as_slice()).unwrap();
         let body = env.body.unwrap();
         assert_eq!(body.flag, Some(2));

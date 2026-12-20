@@ -1,34 +1,50 @@
 import { useEffect } from 'react';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { api } from '../lib/api';
 import type {
-  ActiveCallDto,
   AppConfig,
+  CallStateSignalDto,
   ClipboardHistoryEntry,
+  DaemonErrorDto,
   LogEntryDto,
   LoginFinishedPayload,
-  RelayEventDto,
+  RelaySignalDto,
   SessionSummary,
-  TransferEventDto,
+  TransferSignalDto,
 } from '../lib/api';
 import { translate } from '../lib/i18n';
 import { useAppStore } from '../store/appStore';
 import { useLiveStore } from '../store/liveStore';
 
 export function useDaemonEvents() {
-  // Subscribe once to all hyperclixd D-Bus events forwarded by Tauri
   useEffect(() => {
     const subs = [
-      listen<SessionSummary>('daemon://session-state', (e) => {
-        useAppStore.getState().applySessionUpdate(e.payload);
+      listen<SessionSummary[]>('daemon://sessions', (e) => {
+        if (Array.isArray(e.payload)) {
+          useAppStore.getState().applySessionsUpdate(e.payload);
+        }
+      }),
+      listen<void>('daemon://reconnected', () => {
+        const app = useAppStore.getState();
+        void app.refreshAccounts().catch(() => {});
+        void app.refreshLiveState().catch(() => {});
+        void api
+          .appVersionInfo()
+          .then((info) => app.setVersionInfo(info))
+          .catch(() => {});
       }),
       listen<LogEntryDto[]>('log://entries', (e) => {
         if (Array.isArray(e.payload)) {
           useLiveStore.getState().appendLogs(e.payload);
         }
       }),
-      listen<string>('daemon://error', (e) => {
-        useLiveStore.getState().notify('error', e.payload);
+      listen<DaemonErrorDto>('daemon://error', (e) => {
+        const { device_id, message } = e.payload;
+        const devName = device_id
+          ? useAppStore.getState().sessions[device_id]?.display_name || device_id
+          : null;
+        useLiveStore.getState().notify('error', devName ? `${devName}: ${message}` : message);
       }),
       listen<LoginFinishedPayload>('daemon://login-finished', (e) => {
         useLiveStore.getState().notify(
@@ -45,13 +61,13 @@ export function useDaemonEvents() {
       listen<ClipboardHistoryEntry>('daemon://clipboard-history', (e) => {
         useAppStore.getState().pushClipboardEntry(e.payload);
       }),
-      listen<RelayEventDto>('daemon://relay', (e) => {
-        useAppStore.getState().applyRelayEvent(e.payload);
+      listen<RelaySignalDto>('daemon://relay', (e) => {
+        useAppStore.getState().applyRelaySignal(e.payload);
       }),
-      listen<ActiveCallDto | null>('daemon://call-state', (e) => {
-        useAppStore.getState().setActiveCall(e.payload);
+      listen<CallStateSignalDto>('daemon://call-state', (e) => {
+        useAppStore.getState().applyCallSignal(e.payload);
       }),
-      listen<TransferEventDto>('daemon://transfer', (e) => {
+      listen<TransferSignalDto>('daemon://transfer', (e) => {
         useLiveStore.getState().handleTransferEvent(e.payload);
       }),
       listen<AppConfig>('config://updated', (e) => {
@@ -66,18 +82,20 @@ export function useDaemonEvents() {
     };
   }, []);
 
-  // Native file drag-and-drop on main window (sends files when connected)
+  // Native file drag-and-drop on main window sends to the currently selected connected device.
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
     void getCurrentWindow()
       .onDragDropEvent((event) => {
+        const { selectedDeviceId, sessions, sendFiles } = useAppStore.getState();
         if (
           event.payload.type === 'drop' &&
           event.payload.paths.length > 0 &&
-          useAppStore.getState().session.connected
+          selectedDeviceId &&
+          sessions[selectedDeviceId]
         ) {
-          void useAppStore.getState().sendFiles(event.payload.paths);
+          void sendFiles(selectedDeviceId, event.payload.paths);
         }
       })
       .then((fn) => {

@@ -227,7 +227,15 @@ async fn resolve_saved_viewer_position(
         if !cfg.remember_viewer_position {
             return None;
         }
-        cfg.viewer_window_positions.get(window_key).copied()?
+        cfg.viewer_window_positions
+            .get(window_key)
+            .copied()
+            .or_else(|| {
+                // One-way read fallback for legacy unprefixed keys (`desktop`, `camera`, `app:<pkg>`).
+                window_key
+                    .split_once(':')
+                    .and_then(|(_, suffix)| cfg.viewer_window_positions.get(suffix).copied())
+            })?
     };
     let monitors = available_monitor_rects(app);
     resolve_restored_position(saved, width, height, &monitors)
@@ -282,7 +290,10 @@ fn resolve_restored_position(
         let db = (cx - (b.x + b.width * 0.5)).hypot(cy - (b.y + b.height * 0.5));
         da.total_cmp(&db)
     })?;
-    let clamped_x = x.clamp(nearest.x, (nearest.x + nearest.width - win_w).max(nearest.x));
+    let clamped_x = x.clamp(
+        nearest.x,
+        (nearest.x + nearest.width - win_w).max(nearest.x),
+    );
     let clamped_y = y.clamp(
         nearest.y,
         (nearest.y + nearest.height - win_h).max(nearest.y),
@@ -308,7 +319,8 @@ async fn persist_viewer_position(app: AppHandle, window_key: String, pos: (i32, 
     };
     let updated = {
         let mut cfg = state.config.lock().await;
-        if !cfg.remember_viewer_position || cfg.viewer_window_positions.get(&window_key) == Some(&pos)
+        if !cfg.remember_viewer_position
+            || cfg.viewer_window_positions.get(&window_key) == Some(&pos)
         {
             return;
         }
@@ -633,6 +645,9 @@ mod tests {
             resolve_restored_position((2100, 80), 400.0, 800.0, &[primary]),
             Some((1520.0, 80.0))
         );
-        assert_eq!(resolve_restored_position((240, 120), 400.0, 800.0, &[]), None);
+        assert_eq!(
+            resolve_restored_position((240, 120), 400.0, 800.0, &[]),
+            None
+        );
     }
 }

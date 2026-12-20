@@ -98,10 +98,13 @@ fn load_config_from(path: &Path) -> AppConfig {
     };
     match serde_json::from_str::<AppConfig>(&raw) {
         Ok(mut cfg) => {
-            if migrate_preferred_lan_iface(&mut cfg)
-                && let Err(err) = save_config_to(path, &cfg)
-            {
-                tracing::debug!("[ui] silent LAN interface migration save skipped: {err:#}");
+            let mut migrated = migrate_preferred_lan_iface(&mut cfg);
+            if cfg.daemon.legacy_last_device.is_some() {
+                cfg.daemon = cfg.daemon.normalized();
+                migrated = true;
+            }
+            if migrated && let Err(err) = save_config_to(path, &cfg) {
+                tracing::debug!("[ui] silent config migration save skipped: {err:#}");
             }
             cfg
         }
@@ -146,7 +149,12 @@ fn migrate_preferred_lan_iface(cfg: &mut AppConfig) -> bool {
     if !cfg.daemon.preferred_lan_iface.trim().is_empty() {
         return false;
     }
-    let Ok(ip) = cfg.daemon.preferred_lan_ip.trim().parse::<std::net::Ipv4Addr>() else {
+    let Ok(ip) = cfg
+        .daemon
+        .preferred_lan_ip
+        .trim()
+        .parse::<std::net::Ipv4Addr>()
+    else {
         return false;
     };
     let Some(iface) = hyperclix_media::net::iface_for_ip(ip) else {
@@ -159,7 +167,7 @@ fn migrate_preferred_lan_iface(cfg: &mut AppConfig) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperclix_ipc::LastDeviceConfig;
+    use hyperclix_ipc::SavedDeviceConfig;
 
     #[test]
     fn config_round_trip_persists_fields() {
@@ -171,26 +179,31 @@ mod tests {
             theme: "dark".into(),
             daemon: DaemonSettings {
                 device_name: "Linux Workstation".into(),
-                auto_connect_on_boot: true,
-                last_device: Some(LastDeviceConfig {
+                auto_connect_on_startup: true,
+                known_devices: vec![SavedDeviceConfig {
+                    device_id: "dev12345".into(),
                     name: "Xiaomi 14".into(),
+                    device_type: 1,
                     ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
                     lan_ip: Some("192.168.1.20".into()),
                     lan_port: Some(34886),
                     account_id: "pc-123".into(),
-                }),
+                    auto_connect: true,
+                    last_connected_ms: 1_700_000_000_000,
+                }],
                 ..Default::default()
             },
             hw_decode_enabled: false,
             viewer_right_click_back: true,
             remember_viewer_position: false,
+            floating_viewer_window: false,
             viewer_volume_bp: 7000,
             ..Default::default()
         };
         cfg.app_window_sizes
-            .insert("com.tencent.mm".into(), (540, 960));
+            .insert("dev12345:com.tencent.mm".into(), (540, 960));
         cfg.viewer_window_positions
-            .insert("desktop".into(), (180, 120));
+            .insert("dev12345:desktop".into(), (180, 120));
         save_config_to(&path, &cfg).unwrap();
         let loaded = load_config_from(&path);
         assert_eq!(loaded, cfg);
@@ -218,7 +231,7 @@ mod tests {
         assert!(!cfg.daemon.notify_on_receive);
         assert!(!cfg.daemon.auto_enable_clipboard);
         assert!(cfg.daemon.auto_enable_relay);
-        assert!(cfg.daemon.auto_connect_on_boot);
+        assert!(cfg.daemon.auto_connect_on_startup);
         assert_eq!(
             cfg.daemon_settings(),
             DaemonSettings {
@@ -233,8 +246,9 @@ mod tests {
                 auto_enable_clipboard: false,
                 auto_enable_relay: true,
                 auto_enable_calling: true,
-                auto_connect_on_boot: true,
-                last_device: None,
+                auto_connect_on_startup: true,
+                known_devices: Vec::new(),
+                legacy_last_device: None,
             }
         );
 
@@ -246,7 +260,7 @@ mod tests {
         assert_eq!(serialized["language"], "  zh-CN  ");
         assert_eq!(serialized["received_flat"], false);
         assert_eq!(serialized["notify_on_receive"], false);
-        assert_eq!(serialized["auto_connect_on_boot"], true);
+        assert_eq!(serialized["auto_connect_on_startup"], true);
     }
 
     #[test]

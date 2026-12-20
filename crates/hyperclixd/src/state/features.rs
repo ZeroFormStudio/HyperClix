@@ -1,7 +1,6 @@
-//! BLE resolution, clipboard sync, and app relay state transitions.
+//! BLE resolution, singleton ClipboardHub wiring, per-device App Relay and Calling state.
 
 use super::{HyperClixDaemon, wait_cancelled};
-use crate::clipboard_bridge::ClipboardBridge;
 use hyperclix_core::{
     Account,
     calling::{CallController, CallDirection, CallPhase, CallSnapshot},
@@ -10,7 +9,7 @@ use hyperclix_core::{
     proximity::{BleDevice, NearbyOptions, NearbyScanner},
     relay::RelayEvent,
 };
-use hyperclix_ipc::{ActiveCallDto, ClipboardHistoryEntry, RelayEventDto};
+use hyperclix_ipc::{ActiveCallDto, ClipboardHistoryEntry, RelayEventDto, RelaySignalDto};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::watch;
 
@@ -45,10 +44,6 @@ impl HyperClixDaemon {
                 return Ok(device);
             }
         }
-        if *cancelled.borrow() {
-            return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
-        }
-
         let lookup = tokio::select! {
             biased;
             _ = wait_cancelled(cancelled) => {
@@ -56,26 +51,15 @@ impl HyperClixDaemon {
             }
             res = NearbyScanner::lookup_bluez_device(account, target) => res,
         };
-        match lookup {
-            Ok(Some(device)) => {
-                self.state
-                    .lock()
-                    .await
-                    .ble_cache
-                    .insert(device.address.clone(), device.clone());
-                return Ok(device);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                tracing::debug!("[hyperclixd] BlueZ cache lookup for {target} failed: {err:#}");
-            }
-        }
-        if *cancelled.borrow() {
-            return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
+        if let Ok(Some(device)) = lookup {
+            self.state
+                .lock()
+                .await
+                .ble_cache
+                .insert(device.address.clone(), device.clone());
+            return Ok(device);
         }
 
-        // Short cancellable scan fallback so BlueZ discovers `AddressType` if the phone
-        // is currently advertising (e.g. after reboot or BlueZ restart).
         let opts = NearbyOptions {
             adapter: None,
             duration: Duration::from_secs(4),
@@ -96,13 +80,12 @@ impl HyperClixDaemon {
                 .cloned();
             let wait = tokio::time::sleep(Duration::from_secs(4));
             tokio::pin!(wait);
-            let mut was_cancelled = false;
             while matched.is_none() {
                 tokio::select! {
                     biased;
                     _ = wait_cancelled(cancelled) => {
-                        was_cancelled = true;
-                        break;
+                        let _ = scanner.close().await;
+                        return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
                     }
                     _ = &mut wait => break,
                     changed = rx.changed() => {
@@ -119,9 +102,6 @@ impl HyperClixDaemon {
             }
             let live_devices = scanner.devices();
             let _ = scanner.close().await;
-            if was_cancelled || *cancelled.borrow() {
-                return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
-            }
             if !live_devices.is_empty() {
                 let mut st = self.state.lock().await;
                 for d in live_devices {
@@ -131,20 +111,8 @@ impl HyperClixDaemon {
             if let Some(device) = matched {
                 return Ok(device);
             }
-            // Check BlueZ cache once more right after stopping discovery.
-            if let Ok(Some(device)) = NearbyScanner::lookup_bluez_device(account, target).await {
-                self.state
-                    .lock()
-                    .await
-                    .ble_cache
-                    .insert(device.address.clone(), device.clone());
-                return Ok(device);
-            }
         }
 
-        if *cancelled.borrow() {
-            return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
-        }
         tracing::info!(
             "[hyperclixd] BLE device {target} not in cache/BlueZ; using minimal MAC record for direct L2CAP connect"
         );
@@ -166,71 +134,91 @@ impl HyperClixDaemon {
         }
     }
 
-    pub(crate) async fn apply_clipboard_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+    pub(crate) async fn clear_stale_clipboard(&self, device_id: &str, expected_gen: u64) {
+        let clip = {
+            let mut st = self.state.lock().await;
+            match st.sessions.get_mut(device_id) {
+                Some(active) if active.generation == expected_gen => active.clipboard.take(),
+                _ => None,
+            }
+        };
+        if let Some(clip) = clip {
+            let _ = clip.close().await;
+            self.emit_sessions_state().await;
+        }
+    }
+
+    pub(crate) async fn apply_clipboard_enabled(
+        &self,
+        device_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
         if !enabled {
-            let (clip, bridge) = {
+            let (clip, hub) = {
                 let mut st = self.state.lock().await;
-                match st.active.as_mut() {
-                    Some(active) => (active.clipboard.take(), active.clipboard_bridge.take()),
-                    None => (None, None),
-                }
+                let clip = st
+                    .sessions
+                    .get_mut(device_id)
+                    .and_then(|active| active.clipboard.take());
+                (clip, st.clipboard_hub.clone())
             };
-            if let Some(bridge) = bridge {
-                bridge.stop().await;
+            if let Some(hub) = hub {
+                hub.detach(device_id).await;
             }
             if let Some(clip) = clip {
                 let _ = clip.close().await;
             }
-            self.emit_session_state().await;
+            self.emit_sessions_state().await;
             return Ok(());
         }
-        let (session, expected_session_id) = {
+
+        let (session, expected_gen, display_name) = {
             let st = self.state.lock().await;
             let active = st
-                .active
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
+                .sessions
+                .get(device_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
             if active.clipboard.is_some() {
                 return Ok(());
             }
             let session = active
                 .session
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
-            (session, st.session_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
+            (session, active.generation, active.live_display_name())
         };
         let cache = paths::clipboard_cache_dir();
-        let clip = Clipboard::open_with_cache(&session, &cache).await?;
-        let native = ClipboardBridge::prepare_native(self).await;
+        let clip = Clipboard::open(&session, &cache).await?;
+        let hub = self.clipboard_hub().await;
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active) if session_id == expected_session_id && active.clipboard.is_none() => {
-                    let bridge = ClipboardBridge::spawn(clip.clone(), native, self.clone(), cache);
-                    active.clipboard = Some(clip);
-                    active.clipboard_bridge = Some(bridge);
+            match st.sessions.get_mut(device_id) {
+                Some(active) if active.generation == expected_gen && active.clipboard.is_none() => {
+                    active.clipboard = Some(clip.clone());
                     None
                 }
-                _ => Some((clip, native)),
+                _ => Some(clip.clone()),
             }
         };
-        if let Some((clip, native)) = stale {
-            if let Some(mon) = native {
-                let _ = mon.stop().await;
-            }
+        if let Some(clip) = stale {
             let _ = clip.close().await;
             return Ok(());
         }
-        self.emit_session_state().await;
+        hub.attach(device_id.to_owned(), display_name, expected_gen, clip)
+            .await;
+        self.emit_sessions_state().await;
         Ok(())
     }
 
-    pub(crate) async fn apply_relay_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+    pub(crate) async fn apply_relay_enabled(
+        &self,
+        device_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
         if !enabled {
             let (relay, task) = {
                 let mut st = self.state.lock().await;
-                match st.active.as_mut() {
+                match st.sessions.get_mut(device_id) {
                     Some(active) => (active.relay.take(), active.relay_task.take()),
                     None => (None, None),
                 }
@@ -241,32 +229,33 @@ impl HyperClixDaemon {
             if let Some(relay) = relay {
                 relay.close().await;
             }
-            self.emit_session_state().await;
+            self.emit_sessions_state().await;
             return Ok(());
         }
-        let (session, expected_session_id) = {
+
+        let (session, expected_gen) = {
             let st = self.state.lock().await;
             let active = st
-                .active
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
+                .sessions
+                .get(device_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
             if active.relay.is_some() {
                 return Ok(());
             }
             let session = active
                 .session
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
-            (session, st.session_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
+            (session, active.generation)
         };
         let monitor = session.relay_monitor().await?;
         let mut rx = monitor.subscribe();
         let daemon = self.clone();
+        let dev_id = device_id.to_owned();
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active) if session_id == expected_session_id && active.relay.is_none() => {
+            match st.sessions.get_mut(device_id) {
+                Some(active) if active.generation == expected_gen && active.relay.is_none() => {
                     let relay_tag = Arc::new(());
                     let task_tag = relay_tag.clone();
                     let task = tokio::spawn(async move {
@@ -279,7 +268,7 @@ impl HyperClixDaemon {
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             };
                             let closed = matches!(ev, RelayEvent::Closed(_));
-                            let dto = match ev {
+                            let event = match ev {
                                 RelayEvent::AppChanged(app) => RelayEventDto::AppChanged { app },
                                 RelayEvent::Content(content) => RelayEventDto::Content { content },
                                 RelayEvent::MirrorRequested { session_id } => {
@@ -291,7 +280,11 @@ impl HyperClixDaemon {
                                 RelayEvent::Closed(reason) => RelayEventDto::Closed { reason },
                                 RelayEvent::Error(error) => RelayEventDto::Error { error },
                             };
-                            if let Ok(json) = serde_json::to_string(&dto)
+                            let signal = RelaySignalDto {
+                                device_id: dev_id.clone(),
+                                event,
+                            };
+                            if let Ok(json) = serde_json::to_string(&signal)
                                 && let Some(em) = daemon.emitter()
                             {
                                 let _ = HyperClixDaemon::relay_event(&em, &json).await;
@@ -302,7 +295,7 @@ impl HyperClixDaemon {
                         }
                         let cleared = {
                             let mut st = daemon.state.lock().await;
-                            st.active.as_mut().and_then(|active| {
+                            st.sessions.get_mut(&dev_id).and_then(|active| {
                                 active
                                     .relay_task
                                     .as_ref()
@@ -317,7 +310,7 @@ impl HyperClixDaemon {
                             if let Some(relay) = relay {
                                 relay.close().await;
                             }
-                            daemon.emit_session_state().await;
+                            daemon.emit_sessions_state().await;
                         }
                     });
                     active.relay = Some(monitor);
@@ -331,15 +324,19 @@ impl HyperClixDaemon {
             monitor.close().await;
             return Ok(());
         }
-        self.emit_session_state().await;
+        self.emit_sessions_state().await;
         Ok(())
     }
 
-    pub(crate) async fn apply_calling_enabled(&self, enabled: bool) -> anyhow::Result<()> {
+    pub(crate) async fn apply_calling_enabled(
+        &self,
+        device_id: &str,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
         if !enabled {
             let (calling, task) = {
                 let mut st = self.state.lock().await;
-                match st.active.as_mut() {
+                match st.sessions.get_mut(device_id) {
                     Some(active) => (active.calling.take(), active.calling_task.take()),
                     None => (None, None),
                 }
@@ -350,39 +347,37 @@ impl HyperClixDaemon {
             if let Some(ctrl) = calling {
                 ctrl.stop().await;
             }
-            if let Some(em) = self.emitter() {
-                let _ = HyperClixDaemon::call_state_changed(&em, "null").await;
-            }
-            self.emit_session_state().await;
+            self.emit_call_state(device_id, None).await;
+            self.emit_sessions_state().await;
             return Ok(());
         }
 
-        let (session, expected_session_id) = {
+        let (session, expected_gen) = {
             let st = self.state.lock().await;
             let active = st
-                .active
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
+                .sessions
+                .get(device_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
             if active.calling.is_some() {
                 return Ok(());
             }
             let session = active
                 .session
                 .clone()
-                .ok_or_else(|| anyhow::anyhow!("not connected to phone"))?;
-            (session, st.session_id)
+                .ok_or_else(|| anyhow::anyhow!("device `{device_id}` is not connected"))?;
+            (session, active.generation)
         };
 
         let controller = CallController::start(&session).await?;
         let rx = controller.subscribe();
         let daemon = self.clone();
+        let dev_id = device_id.to_owned();
         let ctrl_for_task = controller.clone();
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active) if session_id == expected_session_id && active.calling.is_none() => {
-                    let task = tokio::spawn(watch_call_state(daemon, ctrl_for_task, rx));
+            match st.sessions.get_mut(device_id) {
+                Some(active) if active.generation == expected_gen && active.calling.is_none() => {
+                    let task = tokio::spawn(watch_call_state(daemon, dev_id, ctrl_for_task, rx));
                     active.calling = Some(controller);
                     active.calling_task = Some(task.abort_handle());
                     None
@@ -394,25 +389,61 @@ impl HyperClixDaemon {
             ctrl.stop().await;
             return Ok(());
         }
-        self.emit_session_state().await;
+        self.emit_sessions_state().await;
         Ok(())
+    }
+
+    /// Hold any active voice calls on devices other than `except_device_id` so PipeWire
+    /// voice streams never overlap when answering, unholding, or dialing on another device.
+    pub(crate) async fn hold_other_active_calls(&self, except_device_id: &str) {
+        let others: Vec<(String, CallController)> = {
+            let st = self.state.lock().await;
+            st.sessions
+                .iter()
+                .filter(|(id, _)| id.as_str() != except_device_id)
+                .filter_map(|(id, a)| {
+                    let ctrl = a.calling.as_ref()?;
+                    let is_active = ctrl.current().is_some_and(|c| c.phase == CallPhase::Active);
+                    is_active.then(|| (id.clone(), ctrl.clone()))
+                })
+                .collect()
+        };
+        for (other_id, ctrl) in others {
+            if let Err(err) = ctrl.hold().await {
+                tracing::warn!(
+                    "[hyperclixd] failed to hold active call on `{other_id}` before switching to `{except_device_id}`: {err:#}"
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn answer_call_for(&self, device_id: &str) -> anyhow::Result<()> {
+        let target = self
+            .state
+            .lock()
+            .await
+            .sessions
+            .get(device_id)
+            .and_then(|a| a.calling.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!("cross-device calling is not enabled for `{device_id}`")
+            })?;
+        self.hold_other_active_calls(device_id).await;
+        target.answer().await
     }
 }
 
 async fn watch_call_state(
     daemon: HyperClixDaemon,
+    device_id: String,
     controller: CallController,
     mut rx: tokio::sync::watch::Receiver<Option<CallSnapshot>>,
 ) {
     let mut last_ring_key: Option<String> = None;
     while rx.changed().await.is_ok() {
         let snap = rx.borrow_and_update().clone();
-        let dto = snap.as_ref().map(call_snapshot_to_dto);
-        if let Ok(json) = serde_json::to_string(&dto)
-            && let Some(em) = daemon.emitter()
-        {
-            let _ = HyperClixDaemon::call_state_changed(&em, &json).await;
-        }
+        let dto = snap.as_ref().map(|c| call_snapshot_to_dto(&device_id, c));
+        daemon.emit_call_state(&device_id, dto).await;
         if let Some(call) = snap.as_ref()
             && call.phase == CallPhase::Ringing
         {
@@ -431,6 +462,7 @@ async fn watch_call_state(
                     .unwrap_or_else(|| call.number.clone());
                 crate::notify::spawn_incoming_call(
                     locale,
+                    device_id.clone(),
                     caller,
                     call.host_device_name.clone(),
                     controller.clone(),
@@ -443,8 +475,9 @@ async fn watch_call_state(
     }
 }
 
-pub(crate) fn call_snapshot_to_dto(call: &CallSnapshot) -> ActiveCallDto {
+pub(crate) fn call_snapshot_to_dto(device_id: &str, call: &CallSnapshot) -> ActiveCallDto {
     ActiveCallDto {
+        device_id: device_id.to_owned(),
         number: call.number.clone(),
         contact_name: call.contact_name.clone(),
         host_device_name: call.host_device_name.clone(),

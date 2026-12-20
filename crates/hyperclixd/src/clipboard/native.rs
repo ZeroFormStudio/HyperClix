@@ -3,7 +3,7 @@
 //! 2. X11 / XWayland `XFixes` fallback (pure X11 desktops & Ubuntu GNOME Wayland via XWayland)
 use std::{collections::BTreeMap, io::Read};
 
-use crate::x11_clipboard::{self, X11Handle};
+use super::x11::{self, X11Handle};
 use anyhow::{Context, Result};
 use tokio::{
     sync::{mpsc, oneshot},
@@ -55,7 +55,7 @@ impl NativeMonitor {
         } else {
             None
         };
-        match x11_clipboard::probe_available() {
+        match x11::probe_available() {
             Ok(desc) => Ok(desc),
             Err(x11_err) => match wl_err {
                 Some(wl) => anyhow::bail!(
@@ -75,7 +75,7 @@ impl NativeMonitor {
         } else {
             None
         };
-        match x11_clipboard::start().await {
+        match x11::start().await {
             Ok((handle, events, task)) => {
                 if let Some(err) = wl_err {
                     tracing::info!(

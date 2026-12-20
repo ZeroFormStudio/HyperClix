@@ -1,6 +1,6 @@
-//! Screen & camera WFD `OwnedFd` stream lifecycle and input dispatch.
+//! Screen & camera WFD `OwnedFd` stream lifecycle and input dispatch across sessions.
 use crate::{
-    account::dbus_err,
+    dbus::dbus_err,
     state::{ActiveCamera, ActiveScreen, HyperClixDaemon},
 };
 use anyhow::{Context, Result};
@@ -22,7 +22,12 @@ fn to_dbus_fd(reader: StdUnixStream) -> OwnedFd {
 }
 
 impl HyperClixDaemon {
-    fn spawn_screen_event_task(&self, screen: Screen, stream_id: String) -> AbortHandle {
+    fn spawn_screen_event_task(
+        &self,
+        device_id: String,
+        screen: Screen,
+        stream_id: String,
+    ) -> AbortHandle {
         let mut screen_events = screen.subscribe();
         let daemon = self.clone();
         tokio::spawn(async move {
@@ -34,8 +39,8 @@ impl HyperClixDaemon {
                                 .state
                                 .lock()
                                 .await
-                                .active
-                                .as_ref()
+                                .sessions
+                                .get(&device_id)
                                 .and_then(|s| s.screens.get(&stream_id))
                             && let Some(bridge) = &active.bridge
                         {
@@ -112,27 +117,30 @@ impl HyperClixDaemon {
 
     pub(crate) async fn open_screen_stream(
         &self,
+        device_id: &str,
+        device_name: &str,
         screen: Screen,
         package: Option<&str>,
-        expected_session_id: u64,
+        expected_gen: u64,
     ) -> Result<(String, OwnedFd)> {
-        let session_valid = {
-            let st = self.state.lock().await;
-            st.active.is_some() && st.session_id == expected_session_id
-        };
-        if !session_valid {
-            let _ = screen.close().await;
-            anyhow::bail!("session disconnected or replaced; screen stream cancelled");
-        }
         let cfg = screen.configuration();
+        let bind_iface = screen.bind_iface();
         let setup: Result<(StdUnixStream, WfdBridge, String, String)> = async {
             let (reader, writer) =
                 StdUnixStream::pair().context("failed to create screen socketpair")?;
-            let bridge =
-                WfdBridge::start_screen(screen.local_ip(), cfg.phone_ip, cfg.port, writer).await?;
+            let bridge = WfdBridge::start_screen(
+                screen.local_ip(),
+                bind_iface.as_deref(),
+                cfg.phone_ip,
+                cfg.port,
+                writer,
+            )
+            .await?;
             let stream_id = uuid::Uuid::new_v4().simple().to_string();
             let meta = ScreenStreamMeta {
                 stream_id: stream_id.clone(),
+                device_id: device_id.to_owned(),
+                device_name: device_name.to_owned(),
                 session_id: cfg.session_id,
                 screen_id: cfg.screen_id,
                 width: cfg.width,
@@ -165,13 +173,13 @@ impl HyperClixDaemon {
         };
 
         let closed_rx = bridge.closed_watcher();
-        let audio_task = self.spawn_screen_event_task(screen.clone(), stream_id.clone());
+        let audio_task =
+            self.spawn_screen_event_task(device_id.to_owned(), screen.clone(), stream_id.clone());
         let watcher_task = self.spawn_bridge_watcher(closed_rx, stream_id.clone(), true);
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active_session) if session_id == expected_session_id => {
+            match st.sessions.get_mut(device_id) {
+                Some(active_session) if active_session.generation == expected_gen => {
                     active_session.screens.insert(
                         stream_id,
                         ActiveScreen {
@@ -198,11 +206,12 @@ impl HyperClixDaemon {
 
     pub(crate) async fn open_camera_stream(
         &self,
+        device_id: &str,
         camera_id: u32,
         width: u32,
         height: u32,
     ) -> fdo::Result<(String, OwnedFd)> {
-        let (session, expected_session_id) = self.require_session_with_id().await?;
+        let (session, expected_gen, device_name) = self.require_session_ctx(device_id).await?;
         let opts = CameraOptions {
             camera_id,
             width: if width == 0 { 1280 } else { width },
@@ -218,10 +227,14 @@ impl HyperClixDaemon {
         let setup: Result<(StdUnixStream, WfdBridge, String, String)> = async {
             let (reader, writer) =
                 StdUnixStream::pair().context("failed to create camera socketpair")?;
-            let bridge = WfdBridge::start_camera(preview.local_ip(), feed, writer).await?;
+            let bridge =
+                WfdBridge::start_camera(preview.local_ip(), preview.bind_iface(), feed, writer)
+                    .await?;
             let stream_id = uuid::Uuid::new_v4().simple().to_string();
             let meta = CameraStreamMeta {
                 stream_id: stream_id.clone(),
+                device_id: device_id.to_owned(),
+                device_name: device_name.clone(),
                 camera_id: camera_id.to_string(),
                 width: opts.width,
                 height: opts.height,
@@ -251,9 +264,8 @@ impl HyperClixDaemon {
             self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), false);
         let stale = {
             let mut st = self.state.lock().await;
-            let session_id = st.session_id;
-            match st.active.as_mut() {
-                Some(active_session) if session_id == expected_session_id => {
+            match st.sessions.get_mut(device_id) {
+                Some(active_session) if active_session.generation == expected_gen => {
                     active_session.cameras.insert(
                         stream_id,
                         ActiveCamera {
@@ -278,20 +290,22 @@ impl HyperClixDaemon {
         Ok((meta_json, to_dbus_fd(reader)))
     }
 
+    pub(crate) async fn find_screen(&self, stream_id: &str) -> fdo::Result<Screen> {
+        self.state
+            .lock()
+            .await
+            .sessions
+            .values()
+            .find_map(|s| s.screens.get(stream_id).map(|a| a.screen.clone()))
+            .ok_or_else(|| fdo::Error::InvalidArgs("unknown screen stream".into()))
+    }
+
     pub(crate) async fn dispatch_screen_input(
         &self,
         stream_id: &str,
         input: ScreenInputDto,
     ) -> fdo::Result<()> {
-        let screen = self
-            .state
-            .lock()
-            .await
-            .active
-            .as_ref()
-            .and_then(|a| a.screens.get(stream_id))
-            .map(|a| a.screen.clone())
-            .ok_or_else(|| fdo::Error::InvalidArgs("unknown screen stream".into()))?;
+        let screen = self.find_screen(stream_id).await?;
         match input {
             ScreenInputDto::Mouse {
                 action,
@@ -345,26 +359,29 @@ impl HyperClixDaemon {
 
     pub(crate) async fn release_screen(&self, stream_id: &str, from_watcher: bool) {
         let (done_tx, done_rx) = tokio::sync::watch::channel(false);
-        let active = {
+        let found = {
             let mut st = self.state.lock().await;
-            let Some(active_session) = st.active.as_mut() else {
-                return;
-            };
-            if let Some(active) = active_session.screens.remove(stream_id) {
-                active_session
-                    .closing_screens
-                    .insert(stream_id.to_owned(), done_rx);
-                Some(active)
-            } else {
-                let pending = active_session.closing_screens.get(stream_id).cloned();
-                drop(st);
-                if let Some(mut pending) = pending {
-                    let _ = pending.wait_for(|done| *done).await;
+            let mut active_found = None;
+            let mut pending_found = None;
+            for (dev_id, active_session) in &mut st.sessions {
+                if let Some(active) = active_session.screens.remove(stream_id) {
+                    active_session
+                        .closing_screens
+                        .insert(stream_id.to_owned(), done_rx.clone());
+                    active_found = Some((dev_id.clone(), active));
+                    break;
                 }
-                None
+                if let Some(pending) = active_session.closing_screens.get(stream_id).cloned() {
+                    pending_found = Some(pending);
+                    break;
+                }
             }
+            (active_found, pending_found)
         };
-        let Some(mut active) = active else {
+        let Some((dev_id, mut active)) = found.0 else {
+            if let Some(mut pending) = found.1 {
+                let _ = pending.wait_for(|done| *done).await;
+            }
             return;
         };
         active.audio_task.abort();
@@ -383,7 +400,7 @@ impl HyperClixDaemon {
                 let _ = screen.close().await;
             }
         );
-        if let Some(active_session) = self.state.lock().await.active.as_mut() {
+        if let Some(active_session) = self.state.lock().await.sessions.get_mut(&dev_id) {
             active_session.closing_screens.remove(stream_id);
         }
         done_tx.send_replace(true);
@@ -394,9 +411,9 @@ impl HyperClixDaemon {
             .state
             .lock()
             .await
-            .active
-            .as_mut()
-            .and_then(|a| a.cameras.remove(stream_id));
+            .sessions
+            .values_mut()
+            .find_map(|a| a.cameras.remove(stream_id));
         if let Some(mut active) = active {
             if !from_watcher {
                 active.watcher_task.abort();

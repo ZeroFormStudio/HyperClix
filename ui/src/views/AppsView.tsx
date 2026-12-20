@@ -1,11 +1,14 @@
 import { useMemo, useState } from 'react';
 import { ArrowRight, Globe, RefreshCw, Search, Smartphone } from 'lucide-react';
-import type { PhoneAppUiDto, RelayStateDto, SessionSummary } from '../lib/api';
+import { formatRelayTarget, type PhoneAppUiDto, type RelayStateDto, type SessionSummary } from '../lib/api';
 import { WindowControls } from '../components/WindowControls';
+import { DevicePicker } from '../components/DevicePicker';
 import { useI18n } from '../lib/i18n';
 
 interface AppsViewProps {
-  session: SessionSummary;
+  sessions: SessionSummary[];
+  selectedSession: SessionSummary | null;
+  onSelectDevice: (deviceId: string) => void;
   apps: PhoneAppUiDto[];
   loading: boolean;
   relayState: RelayStateDto;
@@ -35,7 +38,9 @@ function colorForPackage(pkg: string): string {
 }
 
 export function AppsView({
-  session,
+  sessions,
+  selectedSession,
+  onSelectDevice,
   apps,
   loading,
   relayState,
@@ -58,28 +63,31 @@ export function AppsView({
 
   const trimmedQuery = query.trim();
   const looksLikePackage = trimmedQuery.includes('.') && !trimmedQuery.includes(' ');
+  const connected = selectedSession !== null;
 
-  const relayLabel =
-    relayState.content && 'Browser' in relayState.content
-      ? relayState.content.Browser.url
-      : relayState.content && 'Office' in relayState.content
-        ? relayState.content.Office.path || relayState.content.Office.url
-        : relayState.content && 'Intent' in relayState.content
-          ? relayState.content.Intent.uri
-          : relayState.app?.name || null;
+  const relayLabel = formatRelayTarget(relayState);
 
   return (
     <section className="ln-inset flex-1 flex flex-col min-w-0">
       <div
         data-tauri-drag-region
-        className="h-[42px] px-5 flex items-center justify-between shrink-0"
+        className="h-[42px] px-5 flex items-center justify-between gap-3 shrink-0"
         style={{ borderBottom: '1px solid var(--hc-border)' }}
       >
-        <span className="text-[13px] font-medium tracking-[-0.015em]">{t('nav.apps')}</span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="text-[13px] font-medium tracking-[-0.015em] shrink-0">
+            {t('nav.apps')}
+          </span>
+          <DevicePicker
+            sessions={sessions}
+            selectedDeviceId={selectedSession?.device_id ?? null}
+            onSelect={onSelectDevice}
+          />
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            disabled={!session.connected || loading}
+            disabled={!connected || loading}
             onClick={onRefreshApps}
             className="ln-btn-sec px-2.5 py-1 text-xs flex items-center gap-1.5"
           >
@@ -88,7 +96,7 @@ export function AppsView({
           </button>
           <button
             type="button"
-            disabled={!session.connected}
+            disabled={!connected}
             onClick={onOpenDesktop}
             className="ln-btn-primary px-3 py-1 text-xs flex items-center gap-1.5"
           >
@@ -100,7 +108,7 @@ export function AppsView({
       </div>
 
       <div className="p-5 flex-1 overflow-y-auto space-y-4">
-        {!session.connected ? (
+        {!connected ? (
           <div
             className="ln-card p-8 text-center text-xs"
             style={{ color: 'var(--hc-text-muted)' }}
@@ -112,7 +120,11 @@ export function AppsView({
             {relayLabel && (
               <div className="ln-card px-4 py-2.5 flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2.5 min-w-0">
-                  <Globe size={13.5} style={{ color: 'var(--hc-text-muted)' }} className="shrink-0" />
+                  <Globe
+                    size={13.5}
+                    style={{ color: 'var(--hc-text-muted)' }}
+                    className="shrink-0"
+                  />
                   <span className="text-xs font-medium truncate">{relayLabel}</span>
                 </div>
                 <button
@@ -128,7 +140,11 @@ export function AppsView({
 
             {/* Clean search / direct package launch */}
             <div className="ln-sub px-3 py-1.5 flex items-center gap-2">
-              <Search size={13.5} style={{ color: 'var(--hc-text-subtle)' }} className="shrink-0" />
+              <Search
+                size={13.5}
+                style={{ color: 'var(--hc-text-subtle)' }}
+                className="shrink-0"
+              />
               <input
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}

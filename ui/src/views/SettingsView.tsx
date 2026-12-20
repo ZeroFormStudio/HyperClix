@@ -14,7 +14,8 @@ export function SettingsView() {
   const {
     config,
     backgroundBlurSupported,
-    apps,
+    sessions,
+    appsByDevice,
     receivedDir,
     interfaces,
     wifiInterfaces,
@@ -26,7 +27,8 @@ export function SettingsView() {
     useShallow((s) => ({
       config: s.config,
       backgroundBlurSupported: s.backgroundBlurSupported,
-      apps: s.apps,
+      sessions: s.sessions,
+      appsByDevice: s.appsByDevice,
       receivedDir: s.receivedDir,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
@@ -43,6 +45,7 @@ export function SettingsView() {
     saveConfig,
     setAppWindowSize,
     resetAppWindowSizes,
+    resetViewerPositions,
     setShowWizard,
   } = useAppStore.getState();
 
@@ -81,11 +84,13 @@ export function SettingsView() {
         <MediaSettingsSection
           config={config}
           onSaveConfig={(next) => void saveConfig(next)}
+          onResetViewerPositions={() => void resetViewerPositions()}
         />
 
         <SystemSettingsSection
           config={config}
-          apps={apps}
+          sessions={sessions}
+          appsByDevice={appsByDevice}
           versionInfo={versionInfo}
           restartingDaemon={restartingDaemon}
           onRestartDaemon={() => void restartDaemon()}

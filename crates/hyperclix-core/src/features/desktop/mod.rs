@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 pub mod audio;
 mod drop;
 mod input;
+mod resource;
 mod screen;
 
 pub use drop::DropReceipt;

@@ -246,7 +246,8 @@ impl PhysicalActor {
                         );
                     } else {
                         let (local_ip, peer_ip) = self.route_for(c.physical);
-                        match hyperclix_media::net::bind_udp(local_ip, 0)
+                        let iface = self.bind_iface_for(c.physical);
+                        match hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref())
                             .await
                             .map_err(anyhow::Error::from)
                             .and_then(|socket| {
@@ -324,7 +325,8 @@ impl PhysicalActor {
                         return;
                     }
                     let (local_ip, peer_ip) = self.route_for(c.physical);
-                    match hyperclix_media::net::bind_udp(local_ip, 0)
+                    let iface = self.bind_iface_for(c.physical);
+                    match hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref())
                         .await
                         .map_err(anyhow::Error::from)
                         .and_then(|socket| {

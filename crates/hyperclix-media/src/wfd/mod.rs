@@ -20,27 +20,32 @@ mod handlers;
 pub(crate) use handlers::rtp_payload;
 use handlers::{RtpState, RtspState, wfd_capabilities};
 
-/// Connect an RTSP TCP stream bound to `local_ip` (when specified) so traffic
-/// always traverses the intended P2P / station interface even with overlapping subnets.
+/// Connect an RTSP TCP stream bound to `local_ip` (when specified) and pinned to `iface`
+/// so traffic always traverses the intended P2P / station interface even with overlapping subnets.
 pub(crate) async fn connect_tcp_bound(
     local_ip: Ipv4Addr,
     peer: Ipv4Addr,
     port: u16,
+    iface: Option<&str>,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    let stream = tokio::time::timeout(timeout, crate::net::connect_tcp(local_ip, peer, port))
-        .await
-        .context("RTSP connection timed out")??;
+    let stream = tokio::time::timeout(
+        timeout,
+        crate::net::connect_tcp(local_ip, peer, port, iface),
+    )
+    .await
+    .context("RTSP connection timed out")??;
     Ok(stream)
 }
 
-/// Bind an adjacent `(RTP, RTCP = RTP + 1)` wildcard UDP socket pair, retrying
+/// Bind an adjacent `(RTP, RTCP = RTP + 1)` UDP socket pair, retrying
 /// if the companion port happens to be in use or at 65535.
 ///
-/// Wildcard binding keeps media reception working on hosts with several
-/// interfaces on the same subnet (e.g. wired docking + Wi-Fi), where the phone
-/// may target a different local address than the one picked for discovery.
-pub(super) async fn bind_rtp_rtcp_pair() -> Result<(UdpSocket, UdpSocket, u16)> {
+/// When `iface` is `Some(...)` (e.g. concurrent Wi-Fi Direct `hcp2pN`), pins both
+/// sockets with `SO_BINDTODEVICE` so RTP/RTCP never cross overlapping P2P subnets.
+/// When `iface` is `None` (LAN), wildcard binding keeps media reception working on
+/// hosts with several interfaces on the same subnet.
+pub(super) async fn bind_rtp_rtcp_pair(iface: Option<&str>) -> Result<(UdpSocket, UdpSocket, u16)> {
     let mut last_err = None;
     for _ in 0..16 {
         let rtp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -50,6 +55,8 @@ pub(super) async fn bind_rtp_rtcp_pair() -> Result<(UdpSocket, UdpSocket, u16)> 
         };
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, rtcp_port)).await {
             Ok(rtcp) => {
+                crate::net::bind_device(&rtp, iface, Ipv4Addr::UNSPECIFIED);
+                crate::net::bind_device(&rtcp, iface, Ipv4Addr::UNSPECIFIED);
                 socket2::SockRef::from(&rtp).set_recv_buffer_size(2 * 1024 * 1024)?;
                 return Ok((rtp, rtcp, rtp_port));
             }
@@ -220,6 +227,7 @@ mod tests {
             Ipv4Addr::LOCALHOST,
             Ipv4Addr::LOCALHOST,
             port,
+            None,
             Duration::from_secs(2),
         )
         .await
@@ -233,6 +241,7 @@ mod tests {
             Ipv4Addr::UNSPECIFIED,
             Ipv4Addr::LOCALHOST,
             port,
+            None,
             Duration::from_secs(2),
         )
         .await
@@ -243,7 +252,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_rtp_rtcp_pair_binds_adjacent_wildcard_ports() {
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair().await.unwrap();
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(None).await.unwrap();
         let rtp_addr = rtp.local_addr().unwrap();
         let rtcp_addr = rtcp.local_addr().unwrap();
         assert_eq!(rtp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));

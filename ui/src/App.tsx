@@ -1,6 +1,7 @@
+import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { useI18n } from './lib/i18n';
-import { useAppStore } from './store/appStore';
+import { emptyRelayState, useAppStore } from './store/appStore';
 import { useLiveStore } from './store/liveStore';
 import { useAppBootstrap } from './hooks/useAppBootstrap';
 import { useDaemonEvents } from './hooks/useDaemonEvents';
@@ -31,31 +32,41 @@ export function App() {
 }
 
 function FilesTab() {
-  const { config, session, receivedDir } = useAppStore(
+  const { config, sessions, selectedDeviceId, receivedDir } = useAppStore(
     useShallow((s) => ({
       config: s.config,
-      session: s.session,
+      sessions: s.sessions,
+      selectedDeviceId: s.selectedDeviceId,
       receivedDir: s.receivedDir,
     })),
   );
-  const { activeTransferIds, transferState } = useLiveStore(
-    useShallow((s) => ({
-      activeTransferIds: s.activeTransferIds,
-      transferState: s.transferState,
-    })),
+  const transfers = useLiveStore((s) => s.transfers);
+  const dismissTransfer = useLiveStore((s) => s.dismissTransfer);
+  const { saveConfig, sendFiles, cancelTransfer, openReceivedDir, selectDevice } =
+    useAppStore.getState();
+
+  const sessionList = useMemo(() => Object.values(sessions), [sessions]);
+  const transferList = useMemo(
+    () =>
+      Object.values(transfers).sort((a, b) => {
+        if (a.active !== b.active) return a.active ? -1 : 1;
+        return b.updatedAtMs - a.updatedAtMs;
+      }),
+    [transfers],
   );
-  const { saveConfig, sendFiles, cancelTransfers, openReceivedDir } = useAppStore.getState();
 
   if (!config) return null;
 
   return (
     <FilesView
-      session={session}
+      sessions={sessionList}
+      selectedDeviceId={selectedDeviceId}
+      onSelectDevice={selectDevice}
       receivedDir={receivedDir}
-      activeTransferIds={activeTransferIds}
-      transferState={transferState}
-      onSendFiles={(paths) => void sendFiles(paths)}
-      onCancelTransfers={cancelTransfers}
+      transfers={transferList}
+      onSendFiles={(deviceId, paths) => void sendFiles(deviceId, paths)}
+      onCancelTransfer={cancelTransfer}
+      onDismissTransfer={dismissTransfer}
       onOpenReceivedDir={openReceivedDir}
       onChangeReceivedDir={(path) => {
         void saveConfig({ ...config, received_dir: path });
@@ -83,30 +94,32 @@ function LogsTab() {
 function ToastStack() {
   const { t } = useI18n();
   const {
-    session,
-    connecting,
-    reconnectPrompt,
+    sessions,
+    connectingTargets,
+    reconnectPrompts,
     versionInfo,
     mismatchDismissed,
     restartingDaemon,
   } = useAppStore(
     useShallow((s) => ({
-      session: s.session,
-      connecting: s.connecting,
-      reconnectPrompt: s.reconnectPrompt,
+      sessions: s.sessions,
+      connectingTargets: s.connectingTargets,
+      reconnectPrompts: s.reconnectPrompts,
       versionInfo: s.versionInfo,
       mismatchDismissed: s.mismatchDismissed,
       restartingDaemon: s.restartingDaemon,
     })),
   );
-  const { setReconnectPrompt, setMismatchDismissed, reconnectLast, restartDaemon } =
+  const { dismissReconnectPrompt, setMismatchDismissed, connectSavedDevice, restartDaemon } =
     useAppStore.getState();
   const toasts = useLiveStore((s) => s.toasts);
 
   const showMismatch = Boolean(versionInfo?.version_mismatch && !mismatchDismissed);
-  const showReconnect = Boolean(reconnectPrompt && !session.connected && !connecting);
+  const prompts = Object.values(reconnectPrompts).filter(
+    (saved) => !sessions[saved.device_id] && !connectingTargets[`saved:${saved.device_id}`],
+  );
 
-  if (toasts.length === 0 && !showMismatch && !showReconnect) {
+  if (toasts.length === 0 && !showMismatch && prompts.length === 0) {
     return null;
   }
 
@@ -141,17 +154,20 @@ function ToastStack() {
           </div>
         </div>
       )}
-      {showReconnect && reconnectPrompt && (
-        <div className="ln-popover px-3 py-2 text-xs flex items-center justify-between gap-2.5">
+      {prompts.map((saved) => (
+        <div
+          key={saved.device_id}
+          className="ln-popover px-3 py-2 text-xs flex items-center justify-between gap-2.5"
+        >
           <span className="truncate" style={{ color: 'var(--hc-text)' }}>
-            {t('app.disconnectedPrompt', { name: reconnectPrompt })}
+            {t('app.disconnectedPrompt', { name: saved.name || saved.device_id })}
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
               onClick={() => {
-                setReconnectPrompt(null);
-                void reconnectLast();
+                dismissReconnectPrompt(saved.device_id);
+                void connectSavedDevice(saved);
               }}
               className="ln-btn-primary px-2.5 py-1 text-[11px]"
             >
@@ -159,14 +175,14 @@ function ToastStack() {
             </button>
             <button
               type="button"
-              onClick={() => setReconnectPrompt(null)}
+              onClick={() => dismissReconnectPrompt(saved.device_id)}
               className="ln-btn-sec px-2 py-1 text-[11px]"
             >
               {t('common.ignore')}
             </button>
           </div>
         </div>
-      )}
+      ))}
       {toasts.map((tItem) => (
         <div
           key={tItem.id}
@@ -192,14 +208,16 @@ function MainApp() {
     config,
     showWizard,
     activeTab,
+    dashboardMode,
     accounts,
     activeAccount,
-    session,
+    sessions,
+    selectedDeviceId,
     interfaces,
     wifiInterfaces,
-    apps,
-    appsLoading,
-    relayState,
+    appsByDevice,
+    appsLoadingByDevice,
+    relayByDevice,
     clipboardHistory,
     qrModalOpen,
   } = useAppStore(
@@ -207,14 +225,16 @@ function MainApp() {
       config: s.config,
       showWizard: s.showWizard,
       activeTab: s.activeTab,
+      dashboardMode: s.dashboardMode,
       accounts: s.accounts,
       activeAccount: s.activeAccount,
-      session: s.session,
+      sessions: s.sessions,
+      selectedDeviceId: s.selectedDeviceId,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
-      apps: s.apps,
-      appsLoading: s.appsLoading,
-      relayState: s.relayState,
+      appsByDevice: s.appsByDevice,
+      appsLoadingByDevice: s.appsLoadingByDevice,
+      relayByDevice: s.relayByDevice,
       clipboardHistory: s.clipboardHistory,
       qrModalOpen: s.qrModalOpen,
     })),
@@ -222,6 +242,8 @@ function MainApp() {
   const {
     setShowWizard,
     setActiveTab,
+    setDashboardMode,
+    selectDevice,
     setSelectedWifi,
     setSelectedLanIp,
     setQrModalOpen,
@@ -239,9 +261,22 @@ function MainApp() {
     removeAccount,
   } = useAppStore.getState();
 
+  const sessionList = useMemo(() => Object.values(sessions), [sessions]);
+  const activeSession = selectedDeviceId ? sessions[selectedDeviceId] ?? null : null;
+  const activeApps = selectedDeviceId ? appsByDevice[selectedDeviceId] ?? [] : [];
+  const activeAppsLoading = selectedDeviceId
+    ? Boolean(appsLoadingByDevice[selectedDeviceId])
+    : false;
+  const activeRelay = selectedDeviceId
+    ? relayByDevice[selectedDeviceId] ?? emptyRelayState(selectedDeviceId)
+    : emptyRelayState();
+
   if (!config) {
     return (
-      <div className="h-full w-full flex items-center justify-center text-xs" style={{ color: 'var(--hc-text-muted)', background: 'var(--hc-shell)' }}>
+      <div
+        className="h-full w-full flex items-center justify-center text-xs"
+        style={{ color: 'var(--hc-text-muted)', background: 'var(--hc-shell)' }}
+      >
         {t('app.connectingService')}
       </div>
     );
@@ -280,38 +315,61 @@ function MainApp() {
   }
 
   return (
-    <div className="h-full w-full flex overflow-hidden relative" style={{ background: 'var(--hc-shell-bg)' }}>
+    <div
+      className="h-full w-full flex overflow-hidden relative"
+      style={{ background: 'var(--hc-shell-bg)' }}
+    >
       <Sidebar
         activeTab={activeTab}
+        dashboardMode={dashboardMode}
         onSelectTab={setActiveTab}
-        session={session}
+        sessions={sessionList}
+        selectedDeviceId={selectedDeviceId}
         accounts={accounts}
         activeAccount={activeAccount}
-        relayState={relayState}
+        relayByDevice={relayByDevice}
+        onSelectDevice={selectDevice}
+        onAddDevice={() => {
+          setActiveTab('dashboard');
+          setDashboardMode('connect');
+        }}
         onSwitchAccount={switchAccount}
         onRefreshCert={refreshCert}
         onRemoveAccount={removeAccount}
         onOpenQrLogin={() => setQrModalOpen(true)}
         onQuickScan={() => {
           setActiveTab('dashboard');
-          if (!session.connected) void scan();
+          setDashboardMode('connect');
+          void scan();
         }}
-        onQuickMirror={() => void openDesktop()}
-        onOpenRelay={() => void openRelay()}
+        onQuickMirror={() => {
+          if (selectedDeviceId) void openDesktop(selectedDeviceId);
+        }}
+        onOpenRelay={(deviceId) => void openRelay(deviceId)}
       />
 
       {activeTab === 'dashboard' && <DashboardView />}
 
       {activeTab === 'apps' && (
         <AppsView
-          session={session}
-          apps={apps}
-          loading={appsLoading}
-          relayState={relayState}
-          onRefreshApps={() => void refreshApps()}
-          onOpenDesktop={() => void openDesktop()}
-          onOpenApp={(pkg) => void openApp(pkg)}
-          onOpenRelay={() => void openRelay()}
+          sessions={sessionList}
+          selectedSession={activeSession}
+          onSelectDevice={selectDevice}
+          apps={activeApps}
+          loading={activeAppsLoading}
+          relayState={activeRelay}
+          onRefreshApps={() => {
+            if (selectedDeviceId) void refreshApps(selectedDeviceId);
+          }}
+          onOpenDesktop={() => {
+            if (selectedDeviceId) void openDesktop(selectedDeviceId);
+          }}
+          onOpenApp={(pkg) => {
+            if (selectedDeviceId) void openApp(selectedDeviceId, pkg);
+          }}
+          onOpenRelay={() => {
+            if (selectedDeviceId) void openRelay(selectedDeviceId);
+          }}
         />
       )}
 
@@ -319,7 +377,8 @@ function MainApp() {
 
       {activeTab === 'clipboard' && (
         <ClipboardView
-          session={session}
+          sessions={sessionList}
+          selectedDeviceId={selectedDeviceId}
           history={clipboardHistory}
           onToggle={toggleClipboard}
           onSendText={sendClipboardText}
@@ -328,10 +387,14 @@ function MainApp() {
 
       {activeTab === 'camera' && (
         <CameraView
-          session={session}
+          sessions={sessionList}
+          selectedSession={activeSession}
+          onSelectDevice={selectDevice}
           config={config}
           onUpdateConfig={(next) => void saveConfig(next)}
-          onOpenCamera={openCamera}
+          onOpenCamera={(camId, w, h) => {
+            if (selectedDeviceId) openCamera(selectedDeviceId, camId, w, h);
+          }}
         />
       )}
 

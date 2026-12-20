@@ -45,7 +45,9 @@ pub fn encode_pcm_unit(
     out.push(PCM_SYNC);
     out.push(flags);
     if include_format {
-        let samples_per_frame = (CALL_FRAME_BYTES / ((channels as usize) * (bits_per_sample as usize / 8)).max(1)) as u32;
+        let samples_per_frame = (CALL_FRAME_BYTES
+            / ((channels as usize) * (bits_per_sample as usize / 8)).max(1))
+            as u32;
         out.extend_from_slice(&14u32.to_be_bytes());
         out.push(channels);
         out.push(bits_per_sample);
@@ -79,7 +81,10 @@ pub fn decode_pcm_unit(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
         return Ok(None);
     }
     let frame_len = u32::from_be_bytes(buf[off..off + 4].try_into()?) as usize;
-    ensure!(frame_len >= 16, "invalid PCM frame header length {frame_len}");
+    ensure!(
+        frame_len >= 16,
+        "invalid PCM frame header length {frame_len}"
+    );
     let data_len = u32::from_be_bytes(buf[off + 4..off + 8].try_into()?) as usize;
     off += frame_len;
     if flags & PCM_FLAG_EXTRA != 0 {
@@ -87,7 +92,10 @@ pub fn decode_pcm_unit(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
             return Ok(None);
         }
         let extra_len = u32::from_be_bytes(buf[off..off + 4].try_into()?) as usize;
-        ensure!(extra_len >= 4, "invalid PCM extra header length {extra_len}");
+        ensure!(
+            extra_len >= 4,
+            "invalid PCM extra header length {extra_len}"
+        );
         off += extra_len;
     }
     if buf.len() < off + data_len {
@@ -238,7 +246,8 @@ impl AudioTsDemuxer {
     fn flush_pes(&mut self, out: &mut Vec<Vec<u8>>) {
         if self.pes_buf.len() >= 9
             && self.pes_buf[..3] == [0, 0, 1]
-            && (self.pes_buf[3] == PES_STREAM_ID_PRIVATE1 || (0xC0..=0xDF).contains(&self.pes_buf[3]))
+            && (self.pes_buf[3] == PES_STREAM_ID_PRIVATE1
+                || (0xC0..=0xDF).contains(&self.pes_buf[3]))
         {
             let hdr_end = 9 + self.pes_buf[8] as usize;
             let declared = u16::from_be_bytes([self.pes_buf[4], self.pes_buf[5]]) as usize;
@@ -375,10 +384,15 @@ fn build_psi_packet(pid: u16, cc: &mut u8, section_no_crc: &[u8]) -> [u8; TS_PAC
 fn build_pat(cc: &mut u8) -> [u8; TS_PACKET_LEN] {
     let section = [
         0x00, // table_id = PAT
-        0xB0, 0x0D, // section_length = 13
-        0x00, 0x01, // transport_stream_id = 1
-        0xC1, 0x00, 0x00, // version=0, current=1, section=0/0
-        0x00, 0x01, // program_number = 1
+        0xB0,
+        0x0D, // section_length = 13
+        0x00,
+        0x01, // transport_stream_id = 1
+        0xC1,
+        0x00,
+        0x00, // version=0, current=1, section=0/0
+        0x00,
+        0x01, // program_number = 1
         0xE0 | ((PID_PMT >> 8) as u8),
         (PID_PMT & 0xFF) as u8,
     ];
@@ -388,16 +402,22 @@ fn build_pat(cc: &mut u8) -> [u8; TS_PACKET_LEN] {
 fn build_pmt(cc: &mut u8) -> [u8; TS_PACKET_LEN] {
     let section = [
         0x02, // table_id = PMT
-        0xB0, 0x12, // section_length = 18
-        0x00, 0x01, // program_number = 1
-        0xC1, 0x00, 0x00,
+        0xB0,
+        0x12, // section_length = 18
+        0x00,
+        0x01, // program_number = 1
+        0xC1,
+        0x00,
+        0x00,
         0xE0 | ((PID_AUDIO >> 8) as u8),
         (PID_AUDIO & 0xFF) as u8, // PCR_PID
-        0xF0, 0x00, // program_info_length = 0
+        0xF0,
+        0x00, // program_info_length = 0
         STREAM_TYPE_RAW_PCM,
         0xE0 | ((PID_AUDIO >> 8) as u8),
         (PID_AUDIO & 0xFF) as u8,
-        0xF0, 0x00, // es_info_length = 0
+        0xF0,
+        0x00, // es_info_length = 0
     ];
     build_psi_packet(PID_PMT, cc, &section)
 }

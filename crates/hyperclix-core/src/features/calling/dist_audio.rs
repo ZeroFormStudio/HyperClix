@@ -50,7 +50,10 @@ pub(super) async fn run_dist_audio_server(
                 break;
             }
         };
-        tracing::info!("[calling] DistAudioService channel connected id={}", channel.id());
+        tracing::info!(
+            "[calling] DistAudioService channel connected id={}",
+            channel.id()
+        );
         serve_channel(&session, channel, &audio, &mic_muted).await;
         tracing::info!("[calling] DistAudioService channel closed; stopping call audio");
         audio.lock().await.stop_all();
@@ -67,8 +70,9 @@ async fn serve_channel(
     loop {
         let data = match rx.recv().await {
             Ok(ChannelEvent::Data(data)) => data,
-            Ok(ChannelEvent::Closed(_))
-            | Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            Ok(ChannelEvent::Closed(_)) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                break;
+            }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
         };
         let req: Json = match serde_json::from_slice(&data) {
@@ -170,13 +174,15 @@ async fn open_speaker(
         .try_into()
         .map_err(|_| anyhow::anyhow!("openSpeaker encryptKey is not 16 bytes"))?;
     let local_ip = resolve_local_ip(session, channel, peer_ip);
+    let bind_iface = session.bind_iface();
     tracing::info!(
         "[calling] starting speaker sink {local_ip} -> {peer_ip}:{} (rate={} ch={})",
         params.port,
         params.sample_rate,
         params.channels
     );
-    let sink = CallAudioSink::start(local_ip, peer_ip, params.port, key).await?;
+    let sink =
+        CallAudioSink::start(local_ip, bind_iface.as_deref(), peer_ip, params.port, key).await?;
     let mut guard = audio.lock().await;
     if let Some(mut old) = guard.sink.replace(sink) {
         old.stop();
@@ -191,7 +197,9 @@ async fn open_microphone(
     mic_muted: &Arc<AtomicBool>,
 ) -> Result<DistAudioParams> {
     let local_ip = resolve_local_ip(session, channel, channel.peer_ip());
-    let source = CallAudioSource::start(local_ip, Arc::clone(mic_muted)).await?;
+    let bind_iface = session.bind_iface();
+    let source =
+        CallAudioSource::start(local_ip, bind_iface.as_deref(), Arc::clone(mic_muted)).await?;
     let port = source.local_port;
     let encrypt_key = STANDARD.encode(source.key);
     tracing::info!("[calling] started mic source on {local_ip}:{port}");

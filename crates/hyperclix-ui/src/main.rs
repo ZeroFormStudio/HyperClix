@@ -90,7 +90,13 @@ fn main() {
                     }
                     Err(err) => {
                         tracing::error!("[ui] failed to connect hyperclixd: {err}");
-                        let _ = handle.emit(events::ERROR, err);
+                        let _ = handle.emit(
+                            events::ERROR,
+                            hyperclix_ipc::DaemonErrorDto {
+                                device_id: None,
+                                message: err,
+                            },
+                        );
                         if handle.webview_windows().is_empty() {
                             handle.exit(1);
                         }
@@ -106,6 +112,7 @@ fn main() {
             commands::get_config,
             commands::save_config,
             commands::reset_app_window_sizes,
+            commands::reset_viewer_positions,
             commands::set_app_window_size,
             commands::get_autostart_status,
             commands::set_autostart_enabled,
@@ -131,7 +138,8 @@ fn main() {
             commands::list_wifi_interfaces,
             commands::scan_ble,
             commands::discover_lan,
-            commands::session_info,
+            commands::list_sessions,
+            commands::connect_device,
             commands::connect_lan,
             commands::connect_ble_to_lan,
             commands::connect_ble_to_p2p,
@@ -139,6 +147,7 @@ fn main() {
             commands::cancel_connect,
             commands::upgrade_to_p2p,
             commands::disconnect,
+            commands::disconnect_all,
             commands::set_clipboard_enabled,
             commands::send_clipboard_text,
             commands::get_clipboard_history,
@@ -146,10 +155,11 @@ fn main() {
             commands::list_apps,
             commands::send_files,
             commands::cancel_transfer,
+            commands::set_relay_enabled,
             commands::get_relay_state,
             commands::open_relay,
             commands::set_calling_enabled,
-            commands::get_active_call,
+            commands::get_active_calls,
             commands::answer_call,
             commands::reject_call,
             commands::hangup_call,

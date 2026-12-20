@@ -21,6 +21,7 @@ const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 pub(crate) fn spawn_files_received(
     bus: Connection,
     locale: String,
+    device_name: String,
     summary: TransferSummary,
     fallback_dir: PathBuf,
 ) {
@@ -28,13 +29,14 @@ pub(crate) fn spawn_files_received(
         return;
     }
     tokio::spawn(async move {
-        send_files_received(bus, &locale, &summary, &fallback_dir).await;
+        send_files_received(bus, &locale, &device_name, &summary, &fallback_dir).await;
     });
 }
 
 async fn send_files_received(
     bus: Connection,
     locale: &str,
+    device_name: &str,
     summary: &TransferSummary,
     fallback_dir: &Path,
 ) {
@@ -54,19 +56,33 @@ async fn send_files_received(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| fallback_dir.to_path_buf());
 
+    let (title, base_body, single_file) = if summary.files.len() == 1 {
+        (
+            i18n::translate(locale, "notify.fileReceivedTitle").to_owned(),
+            i18n::format(
+                locale,
+                "notify.fileReceivedSingle",
+                &[("name", first_name), ("size", &size)],
+            ),
+            Some(first.path.as_path()),
+        )
+    } else {
+        let count = summary.files.len().to_string();
+        (
+            i18n::format(locale, "notify.filesReceivedTitle", &[("count", &count)]),
+            i18n::format(
+                locale,
+                "notify.filesReceivedMulti",
+                &[("name", first_name), ("count", &count), ("size", &size)],
+            ),
+            None,
+        )
+    };
+    let body = format_with_device(device_name, &base_body);
+
     #[cfg(feature = "flatpak")]
     if hyperclix_ipc::flatpak::is_sandboxed() {
-        let single_file = (summary.files.len() == 1).then_some(first.path.as_path());
-        send_files_received_portal(
-            &bus,
-            locale,
-            summary.files.len(),
-            first_name,
-            &size,
-            single_file,
-            &dir,
-        )
-        .await;
+        send_files_received_portal(&bus, open_file_label, &title, &body, single_file, &dir).await;
         return;
     }
 
@@ -74,33 +90,13 @@ async fn send_files_received(
     note.appname("HyperClix")
         .icon(APP_ID)
         .hint(Hint::DesktopEntry(APP_ID.into()))
-        .hint(Hint::Category("transfer.complete".into()));
-
-    let single_file = if summary.files.len() == 1 {
-        note.summary(i18n::translate(locale, "notify.fileReceivedTitle"))
-            .body(&i18n::format(
-                locale,
-                "notify.fileReceivedSingle",
-                &[("name", first_name), ("size", &size)],
-            ))
-            .action("default", open_dir_label)
-            .action("open-file", open_file_label);
-        Some(first.path.clone())
-    } else {
-        let count = summary.files.len().to_string();
-        note.summary(&i18n::format(
-            locale,
-            "notify.filesReceivedTitle",
-            &[("count", &count)],
-        ))
-        .body(&i18n::format(
-            locale,
-            "notify.filesReceivedMulti",
-            &[("name", first_name), ("count", &count), ("size", &size)],
-        ))
+        .hint(Hint::Category("transfer.complete".into()))
+        .summary(&title)
+        .body(&body)
         .action("default", open_dir_label);
-        None
-    };
+    if single_file.is_some() {
+        note.action("open-file", open_file_label);
+    }
 
     let handle = match note.show_async().await {
         Ok(h) => h,
@@ -126,14 +122,14 @@ async fn send_files_received(
     match chosen.as_deref() {
         None => {}
         Some("open-file") => {
-            if let Some(file) = single_file.as_ref()
+            if let Some(file) = single_file
                 && let Err(err) = open::that_detached(file)
             {
                 tracing::warn!("[hyperclixd] failed to open {}: {err}", file.display());
             }
         }
         Some(_) => {
-            if let Some(file) = single_file.as_ref()
+            if let Some(file) = single_file
                 && show_item_via_file_manager(&bus, file).await.is_ok()
             {
                 return;
@@ -162,49 +158,38 @@ async fn show_item_via_file_manager(bus: &Connection, file: &Path) -> anyhow::Re
     Ok(())
 }
 
+fn format_with_device(device_name: &str, body: &str) -> String {
+    let trimmed = device_name.trim();
+    if trimmed.is_empty() {
+        body.to_owned()
+    } else {
+        format!("{trimmed} · {body}")
+    }
+}
+
 #[cfg(feature = "flatpak")]
 async fn send_files_received_portal(
     bus: &Connection,
-    locale: &str,
-    file_count: usize,
-    first_name: &str,
-    size: &str,
+    open_file_label: &str,
+    title: &str,
+    body: &str,
     single_file: Option<&Path>,
     dir: &Path,
 ) {
     use hyperclix_ipc::flatpak::{NotificationButton, open_uri_fd, show_notification_and_wait};
-
-    let open_file_label = i18n::translate(locale, "notify.openFile");
-    let (title, body, buttons) = if single_file.is_some() {
-        (
-            i18n::translate(locale, "notify.fileReceivedTitle").to_owned(),
-            i18n::format(
-                locale,
-                "notify.fileReceivedSingle",
-                &[("name", first_name), ("size", size)],
-            ),
-            vec![NotificationButton {
-                label: open_file_label,
-                action: "open-file",
-            }],
-        )
+    let buttons = if single_file.is_some() {
+        vec![NotificationButton {
+            label: open_file_label,
+            action: "open-file",
+        }]
     } else {
-        let count = file_count.to_string();
-        (
-            i18n::format(locale, "notify.filesReceivedTitle", &[("count", &count)]),
-            i18n::format(
-                locale,
-                "notify.filesReceivedMulti",
-                &[("name", first_name), ("count", &count), ("size", size)],
-            ),
-            Vec::new(),
-        )
+        Vec::new()
     };
 
     let chosen = match show_notification_and_wait(
         bus,
-        &title,
-        &body,
+        title,
+        body,
         "transfer.complete",
         &buttons,
         ACTION_WAIT_TIMEOUT,
@@ -270,6 +255,7 @@ fn format_bytes(bytes: u64) -> String {
 /// caller's D-Bus unique name always deliver button clicks reliably.
 pub(crate) fn spawn_incoming_call(
     locale: String,
+    device_id: String,
     caller: String,
     device_name: String,
     controller: CallController,
@@ -277,6 +263,7 @@ pub(crate) fn spawn_incoming_call(
 ) {
     tokio::spawn(send_incoming_call(
         locale,
+        device_id,
         caller,
         device_name,
         controller,
@@ -286,6 +273,7 @@ pub(crate) fn spawn_incoming_call(
 
 async fn send_incoming_call(
     locale: String,
+    device_id: String,
     caller: String,
     device_name: String,
     controller: CallController,
@@ -329,7 +317,16 @@ async fn send_incoming_call(
     let id: u32 = match proxy
         .call(
             "Notify",
-            &("HyperClix", 0u32, APP_ID, title, body.as_str(), actions, hints, 0i32),
+            &(
+                "HyperClix",
+                0u32,
+                APP_ID,
+                title,
+                body.as_str(),
+                actions,
+                hints,
+                0i32,
+            ),
         )
         .await
     {
@@ -340,11 +337,12 @@ async fn send_incoming_call(
         }
     };
 
-    let chosen = wait_incoming_call_action(&proxy, id, action_stream, closed_stream, &controller).await;
+    let chosen =
+        wait_incoming_call_action(&proxy, id, action_stream, closed_stream, &controller).await;
     tracing::info!("[hyperclixd] incoming call notification id={id} action={chosen:?}");
     match chosen.as_deref() {
         Some("answer") => {
-            if let Err(err) = controller.answer().await {
+            if let Err(err) = daemon.answer_call_for(&device_id).await {
                 tracing::warn!("[hyperclixd] notification answer failed: {err:#}");
             }
         }

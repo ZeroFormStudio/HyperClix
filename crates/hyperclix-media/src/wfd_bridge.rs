@@ -33,23 +33,26 @@ pub struct WfdBridge {
 impl WfdBridge {
     pub async fn start_screen(
         local_ip: Ipv4Addr,
+        iface: Option<&str>,
         peer: Ipv4Addr,
         port: u16,
         peer_writer: StdUnixStream,
     ) -> Result<Self> {
-        Self::start_inner(local_ip, peer, port, None, peer_writer).await
+        Self::start_inner(local_ip, iface, peer, port, None, peer_writer).await
     }
 
     pub async fn start_camera(
         local_ip: Ipv4Addr,
+        iface: Option<&str>,
         feed: CameraFeed,
         peer_writer: StdUnixStream,
     ) -> Result<Self> {
-        Self::start_inner(local_ip, feed.ip, feed.port, Some(feed), peer_writer).await
+        Self::start_inner(local_ip, iface, feed.ip, feed.port, Some(feed), peer_writer).await
     }
 
     async fn start_inner(
         local_ip: Ipv4Addr,
+        iface: Option<&str>,
         peer: Ipv4Addr,
         port: u16,
         camera: Option<CameraFeed>,
@@ -60,8 +63,8 @@ impl WfdBridge {
             .context("failed to set media socketpair non-blocking")?;
         let mut sink = TokioUnixStream::from_std(peer_writer)
             .context("failed to register media socketpair")?;
-        let rtsp = connect_tcp_bound(local_ip, peer, port, Duration::from_secs(5)).await?;
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair().await?;
+        let rtsp = connect_tcp_bound(local_ip, peer, port, iface, Duration::from_secs(5)).await?;
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(iface).await?;
         let control = Control::new();
         let (closed_tx, closed_rx) = watch::channel(false);
         tracing::info!(
@@ -215,10 +218,15 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
         let (peer_writer, _unread_reader) = StdUnixStream::pair().unwrap();
-        let bridge =
-            WfdBridge::start_screen(Ipv4Addr::LOCALHOST, Ipv4Addr::LOCALHOST, port, peer_writer)
-                .await
-                .unwrap();
+        let bridge = WfdBridge::start_screen(
+            Ipv4Addr::LOCALHOST,
+            None,
+            Ipv4Addr::LOCALHOST,
+            port,
+            peer_writer,
+        )
+        .await
+        .unwrap();
         tokio::time::timeout(Duration::from_secs(3), bridge.close())
             .await
             .expect("WfdBridge::close() must not deadlock")

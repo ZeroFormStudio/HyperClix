@@ -3,17 +3,22 @@ import { Camera } from 'lucide-react';
 import type { AppConfig, SessionSummary } from '../lib/api';
 import { WindowControls } from '../components/WindowControls';
 import { SettingToggleRow } from '../components/SettingToggleRow';
+import { DevicePicker } from '../components/DevicePicker';
 import { useI18n } from '../lib/i18n';
 
 interface CameraViewProps {
-  session: SessionSummary;
+  sessions: SessionSummary[];
+  selectedSession: SessionSummary | null;
+  onSelectDevice: (deviceId: string) => void;
   config: AppConfig;
   onUpdateConfig: (next: AppConfig) => void;
   onOpenCamera: (cameraId: number, width: number, height: number) => void;
 }
 
 export function CameraView({
-  session,
+  sessions,
+  selectedSession,
+  onSelectDevice,
   config,
   onUpdateConfig,
   onOpenCamera,
@@ -35,19 +40,32 @@ export function CameraView({
   };
 
   const [width, height] = resolution === '1080p' ? [1920, 1080] : [1280, 720];
+  const connected = selectedSession !== null;
+  const previewNodeName = selectedSession
+    ? `${cameraNameDraft.trim() || 'HyperClix Camera'} (${selectedSession.display_name || selectedSession.device_id})`
+    : cameraNameDraft.trim() || 'HyperClix Camera';
 
   return (
     <section className="ln-inset flex-1 flex flex-col min-w-0">
       <div
         data-tauri-drag-region
-        className="h-[42px] px-5 flex items-center justify-between shrink-0"
+        className="h-[42px] px-5 flex items-center justify-between gap-3 shrink-0"
         style={{ borderBottom: '1px solid var(--hc-border)' }}
       >
-        <span className="text-[13px] font-medium tracking-[-0.015em]">{t('nav.camera')}</span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="text-[13px] font-medium tracking-[-0.015em] shrink-0">
+            {t('nav.camera')}
+          </span>
+          <DevicePicker
+            sessions={sessions}
+            selectedDeviceId={selectedSession?.device_id ?? null}
+            onSelect={onSelectDevice}
+          />
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
           <button
             type="button"
-            disabled={!session.connected}
+            disabled={!connected}
             onClick={() => onOpenCamera(cameraId, width, height)}
             className="ln-btn-primary px-3 py-1 text-xs flex items-center gap-1.5"
           >
@@ -123,23 +141,28 @@ export function CameraView({
             }
           />
           {config.virtual_camera_enabled && (
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] shrink-0" style={{ color: 'var(--hc-text-subtle)' }}>
-                {t('camera.virtualCameraName')}
-              </span>
-              <input
-                value={cameraNameDraft}
-                onChange={(e) => setCameraNameDraft(e.target.value)}
-                onBlur={commitCameraName}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.currentTarget.blur();
-                  }
-                }}
-                placeholder="HyperClix Camera"
-                className="ln-sub flex-1 px-2.5 py-1.5 text-xs outline-none"
-                style={{ color: 'var(--hc-text)' }}
-              />
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] shrink-0" style={{ color: 'var(--hc-text-subtle)' }}>
+                  {t('camera.virtualCameraName')}
+                </span>
+                <input
+                  value={cameraNameDraft}
+                  onChange={(e) => setCameraNameDraft(e.target.value)}
+                  onBlur={commitCameraName}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  placeholder="HyperClix Camera"
+                  className="ln-sub flex-1 px-2.5 py-1.5 text-xs outline-none"
+                  style={{ color: 'var(--hc-text)' }}
+                />
+              </div>
+              <div className="text-[11px] font-mono truncate" style={{ color: 'var(--hc-text-subtle)' }}>
+                PipeWire: {previewNodeName}
+              </div>
             </div>
           )}
         </div>

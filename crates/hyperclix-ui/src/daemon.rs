@@ -3,12 +3,12 @@ use crate::video_server::VideoServer;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use hyperclix_ipc::{
-    ActiveCallDto, ClipboardContentDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
-    DAEMON_OBJECT_PATH, DaemonClient, LogEntryDto, RelayEventDto, ScreenConfigDto, SessionSummary,
-    TransferEventDto, actions, events, process, signals,
+    CallStateSignalDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
+    DAEMON_OBJECT_PATH, DaemonClient, DaemonErrorDto, LogEntryDto, RelaySignalDto, ScreenConfigDto,
+    SessionSummary, TransferSignalDto, actions, events, process, signals,
 };
 use serde::{Serialize, de::DeserializeOwned};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 use tauri::{AppHandle, Emitter, Manager};
 use zbus::Proxy;
 
@@ -29,7 +29,7 @@ pub(crate) struct ScreenConfigEventPayload {
 /// Connect to `hyperclixd`, auto-spawning the user daemon if not yet online.
 pub(crate) async fn ensure_daemon() -> Result<DaemonClient> {
     let client = DaemonClient::connect().await?;
-    if client.session_info().await.is_ok() {
+    if client.list_sessions().await.is_ok() {
         return Ok(client);
     }
 
@@ -39,7 +39,7 @@ pub(crate) async fn ensure_daemon() -> Result<DaemonClient> {
 
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(120)).await;
-        if client.session_info().await.is_ok() {
+        if client.list_sessions().await.is_ok() {
             tracing::info!("[ui] hyperclixd is online");
             return Ok(client);
         }
@@ -107,11 +107,13 @@ pub(crate) fn spawn_signal_forwarder(
                         Some(None) => {
                             tracing::warn!("[ui] hyperclixd left Session D-Bus; invalidating cached client");
                             *daemon_slot.lock().await = None;
-                            video.close_all().await;
-                            let _ = app.emit(events::SESSION_STATE, SessionSummary::disconnected());
-                            let _ = app.emit(events::CALL_STATE, Option::<ActiveCallDto>::None);
+                            let closed = video.close_all().await;
+                            close_viewer_windows(&app, &closed);
+                            let _ = app.emit(events::SESSIONS, Vec::<SessionSummary>::new());
                         }
-                        Some(Some(_)) => {}
+                        Some(Some(_)) => {
+                            let _ = app.emit(events::DAEMON_RECONNECTED, ());
+                        }
                         None => break,
                     },
                     maybe_signal = stream.next() => {
@@ -133,28 +135,31 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &z
         return;
     };
     match member {
-        signals::SESSION_STATE_CHANGED => {
-            forward_json_signal::<SessionSummary>(app, signal, events::SESSION_STATE);
-        }
-        signals::CLIPBOARD_CONTENT_RECEIVED => {
-            forward_json_signal::<ClipboardContentDto>(app, signal, events::CLIPBOARD_CONTENT);
+        signals::SESSIONS_CHANGED => {
+            if let Ok(json) = signal.body().deserialize::<String>()
+                && let Ok(sessions) = serde_json::from_str::<Vec<SessionSummary>>(&json)
+            {
+                let active_ids: HashSet<&str> =
+                    sessions.iter().map(|s| s.device_id.as_str()).collect();
+                let closed = video.close_inactive_device_streams(&active_ids).await;
+                close_viewer_windows(app, &closed);
+                let _ = app.emit(events::SESSIONS, sessions);
+            }
         }
         signals::CLIPBOARD_HISTORY_UPDATED => {
             forward_json_signal::<ClipboardHistoryEntry>(app, signal, events::CLIPBOARD_HISTORY);
         }
         signals::TRANSFER_EVENT => {
-            forward_json_signal::<TransferEventDto>(app, signal, events::TRANSFER);
+            forward_json_signal::<TransferSignalDto>(app, signal, events::TRANSFER);
         }
         signals::RELAY_EVENT => {
-            forward_json_signal::<RelayEventDto>(app, signal, events::RELAY);
+            forward_json_signal::<RelaySignalDto>(app, signal, events::RELAY);
         }
         signals::CALL_STATE_CHANGED => {
-            forward_json_signal::<Option<ActiveCallDto>>(app, signal, events::CALL_STATE);
+            forward_json_signal::<CallStateSignalDto>(app, signal, events::CALL_STATE);
         }
         signals::ERROR_OCCURRED => {
-            if let Ok(message) = signal.body().deserialize::<String>() {
-                let _ = app.emit(events::ERROR, message);
-            }
+            forward_json_signal::<DaemonErrorDto>(app, signal, events::ERROR);
         }
         signals::LOGS_EMITTED => {
             forward_json_signal::<Vec<LogEntryDto>>(app, signal, events::LOG_ENTRIES);
@@ -212,20 +217,33 @@ pub(crate) fn show_main_window(app: &AppHandle) -> bool {
     }
 }
 
-/// Route a UI action without opening or raising the main window unless explicitly requested.
-pub(crate) async fn dispatch_ui_action(app: &AppHandle, action: &str) {
-    match action {
-        actions::SHOW => {
-            show_main_window(app);
-        }
-        actions::OPEN_DESKTOP => {
-            if let Err(err) = crate::commands::open_desktop_for_app(app).await {
-                tracing::warn!("[ui] tray open_desktop failed: {err}");
-                let _ = app.emit(events::ERROR, err);
-            }
-        }
-        other => {
-            tracing::debug!("[ui] ignoring unhandled background UI action: {other}");
+pub(crate) fn close_viewer_windows(app: &AppHandle, stream_ids: &[String]) {
+    for stream_id in stream_ids {
+        let label = format!("viewer-{stream_id}");
+        if let Some(win) = app.get_webview_window(&label) {
+            let _ = win.close();
         }
     }
+}
+
+/// Route a UI action without opening or raising the main window unless explicitly requested.
+pub(crate) async fn dispatch_ui_action(app: &AppHandle, action: &str) {
+    if action == actions::SHOW {
+        show_main_window(app);
+        return;
+    }
+    if let Some(device_id) = actions::parse_open_desktop(action) {
+        if let Err(err) = crate::commands::open_desktop(app, device_id).await {
+            tracing::warn!("[ui] tray open_desktop({device_id}) failed: {err}");
+            let _ = app.emit(
+                events::ERROR,
+                DaemonErrorDto {
+                    device_id: Some(device_id.to_owned()),
+                    message: err,
+                },
+            );
+        }
+        return;
+    }
+    tracing::debug!("[ui] ignoring unhandled background UI action: {action}");
 }

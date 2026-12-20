@@ -11,7 +11,7 @@ export function AutomationStep({ config, onConfigChange }: AutomationStepProps) 
   const { t } = useI18n();
   const toggle = (
     key:
-      | 'auto_connect_on_boot'
+      | 'auto_connect_on_startup'
       | 'auto_enable_relay'
       | 'auto_enable_clipboard'
       | 'auto_enable_calling'
@@ -24,8 +24,8 @@ export function AutomationStep({ config, onConfigChange }: AutomationStepProps) 
         className="ln-card p-3.5"
         title={t('settings.autoConnectOnBoot')}
         description={t('settings.autoConnectOnBootHint')}
-        checked={config.auto_connect_on_boot}
-        onToggle={() => toggle('auto_connect_on_boot')}
+        checked={config.auto_connect_on_startup}
+        onToggle={() => toggle('auto_connect_on_startup')}
       />
       <SettingToggleRow
         className="ln-card p-3.5"

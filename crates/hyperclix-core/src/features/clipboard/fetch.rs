@@ -8,10 +8,9 @@ use tokio::sync::{broadcast, watch};
 
 use super::{
     BOTH, ClipboardContent, ClipboardFile, ContextData, HTML, TEXT, TIMEOUT, TopicAdvertisement,
-    mime, release, with_channel,
+    channel_file, mime, release, with_channel,
 };
 use crate::{
-    features::files::channel as channel_file,
     protocol::messages::clipboard::{
         ClipboardEnvelope, ClipboardFileContentRequest, ClipboardFileInfoRequest,
         ClipboardTextRequest, KIND_FILE_CONTENT_REQUEST, KIND_FILE_FAILURE, KIND_FILE_INFO_REQUEST,

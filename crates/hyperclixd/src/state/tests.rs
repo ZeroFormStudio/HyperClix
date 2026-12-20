@@ -12,86 +12,85 @@ fn mac_address_validation_accepts_hex_and_rejects_invalid() {
 }
 
 #[tokio::test]
-async fn connect_guard_cancels_stale_without_clobbering_new_attempt() {
+async fn connect_guard_isolates_targets_and_preempts_same_target() {
     let (state, _shutdown) = DaemonState::new(None);
     let state = Arc::new(Mutex::new(state));
 
-    // Simulate attempt 1
-    let (tx1, rx1) = watch::channel(false);
-    let seq1 = {
-        let mut st = state.lock().await;
-        st.connect_cancel = Some(tx1);
-        st.connect_seq = 1;
-        1
-    };
-    let guard1 = ConnectGuard {
-        state: state.clone(),
-        seq: seq1,
-        cleared: false,
-    };
+    let (guard_a1, rx_a1) =
+        begin_connect_attempt(&state, "lan:192.168.1.10:9001", ConnectOrigin::Manual)
+            .await
+            .unwrap();
+    let (guard_b, rx_b) =
+        begin_connect_attempt(&state, "lan:192.168.1.20:9001", ConnectOrigin::Manual)
+            .await
+            .unwrap();
 
-    // Attempt 2 replaces attempt 1 and cancels attempt 1
-    let (tx2, rx2) = watch::channel(false);
-    let seq2 = {
-        let mut st = state.lock().await;
-        if let Some(prev) = st.connect_cancel.replace(tx2) {
-            prev.send_replace(true);
-        }
-        st.connect_seq = 2;
-        2
-    };
-    let guard2 = ConnectGuard {
-        state: state.clone(),
-        seq: seq2,
-        cleared: false,
-    };
+    // Connecting target B must NOT cancel target A.
+    assert!(!*rx_a1.borrow());
+    assert!(!*rx_b.borrow());
 
-    assert!(*rx1.borrow(), "attempt 1 must be cancelled by attempt 2");
-    assert!(!*rx2.borrow(), "attempt 2 must still be active");
-
-    // Dropping guard1 must NOT clear attempt 2's cancel handle
-    drop(guard1);
+    // Connecting target A again preempts only A1, leaving B untouched.
+    let (guard_a2, rx_a2) =
+        begin_connect_attempt(&state, "lan:192.168.1.10:9001", ConnectOrigin::Manual)
+            .await
+            .unwrap();
     assert!(
-        state.lock().await.connect_cancel.is_some(),
-        "stale guard1 drop must not clobber attempt 2"
+        *rx_a1.borrow(),
+        "stale attempt on same target must be cancelled"
+    );
+    assert!(!*rx_a2.borrow());
+    assert!(!*rx_b.borrow(), "unrelated target must remain active");
+
+    // Dropping stale guard_a1 must not clobber guard_a2.
+    drop(guard_a1);
+    assert!(
+        state
+            .lock()
+            .await
+            .pending_connects
+            .contains_key("lan:192.168.1.10:9001")
     );
 
-    // Finishing guard2 clears connect_cancel cleanly
-    guard2.finish().await;
-    assert!(state.lock().await.connect_cancel.is_none());
+    guard_a2.finish().await;
+    guard_b.finish().await;
+    assert!(state.lock().await.pending_connects.is_empty());
 }
 
 #[tokio::test]
-async fn boot_reconnect_yields_to_manual_connect_and_manual_preempts_boot() {
+async fn startup_reconnect_yields_when_same_target_is_in_flight() {
     let (state, _shutdown) = DaemonState::new(None);
     let state = Arc::new(Mutex::new(state));
 
-    // Boot auto-reconnect acquires the connect slot when idle.
-    let (boot_guard, boot_rx) = begin_connect_attempt(&state, ConnectOrigin::BootReconnect)
-        .await
-        .expect("boot reconnect should start while idle");
-    assert!(!*boot_rx.borrow());
+    let (startup_guard, startup_rx) = begin_connect_attempt(
+        &state,
+        "ble:AA:BB:CC:DD:EE:FF",
+        ConnectOrigin::StartupReconnect,
+    )
+    .await
+    .expect("startup reconnect should acquire idle target");
+    assert!(!*startup_rx.borrow());
 
-    // A concurrent manual connect atomically stops boot_reconnect and cancels the in-flight boot attempt.
-    let (manual_guard, manual_rx) = begin_connect_attempt(&state, ConnectOrigin::Manual)
-        .await
-        .expect("manual connect must preempt boot reconnect");
+    // Second startup attempt on same target yields without cancelling.
     assert!(
-        *boot_rx.borrow(),
-        "in-flight boot attempt must be cancelled"
+        begin_connect_attempt(
+            &state,
+            "ble:AA:BB:CC:DD:EE:FF",
+            ConnectOrigin::StartupReconnect
+        )
+        .await
+        .is_none()
     );
-    assert!(!*manual_rx.borrow(), "manual attempt must stay active");
-    assert!(*state.lock().await.boot_reconnect_stop.borrow());
+    assert!(!*startup_rx.borrow());
 
-    // Any subsequent boot attempt must yield without cancelling the active manual attempt.
-    assert!(
-        begin_connect_attempt(&state, ConnectOrigin::BootReconnect)
+    // Manual connect on same target preempts startup attempt cleanly.
+    let (manual_guard, manual_rx) =
+        begin_connect_attempt(&state, "ble:AA:BB:CC:DD:EE:FF", ConnectOrigin::Manual)
             .await
-            .is_none()
-    );
-    assert!(!*manual_rx.borrow(), "manual attempt must not be cancelled");
+            .expect("manual connect must preempt startup attempt");
+    assert!(*startup_rx.borrow());
+    assert!(!*manual_rx.borrow());
 
-    drop(boot_guard);
+    drop(startup_guard);
     manual_guard.finish().await;
 }
 
@@ -109,63 +108,49 @@ async fn wait_cancelled_unblocks_when_sender_fires() {
 }
 
 #[tokio::test]
-async fn stale_teardown_session_if_does_not_clobber_newer_session() {
+async fn multi_session_teardown_isolates_devices_and_generations() {
     let (state, _shutdown) = DaemonState::new(None);
     let state = Mutex::new(state);
 
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let watcher = tokio::spawn(std::future::pending::<()>());
+    let (stop_a, stop_a_rx) = watch::channel(false);
+    let watcher_a = tokio::spawn(std::future::pending::<()>());
+    let (stop_b, stop_b_rx) = watch::channel(false);
+    let watcher_b = tokio::spawn(std::future::pending::<()>());
     {
         let mut st = state.lock().await;
-        st.session_id = 2;
-        st.active = Some(ActiveSession::detached_for_test(
-            stop_tx,
-            watcher.abort_handle(),
-        ));
+        st.sessions.insert(
+            "dev-a".into(),
+            ActiveSession::detached_for_test("dev-a", 2, stop_a, watcher_a.abort_handle()),
+        );
+        st.sessions.insert(
+            "dev-b".into(),
+            ActiveSession::detached_for_test("dev-b", 3, stop_b, watcher_b.abort_handle()),
+        );
     }
 
-    // Stale disconnect from session 1 must NOT touch session 2's resources.
-    assert!(
-        !HyperClixDaemon::teardown_state_if(&state, Some(1)).await,
-        "stale session_id must be ignored"
-    );
+    // Stale generation teardown on dev-a must not touch dev-a or dev-b.
+    assert!(!HyperClixDaemon::teardown_state_if(&state, "dev-a", Some(1)).await);
+    assert_eq!(state.lock().await.sessions.len(), 2);
+    assert!(!*stop_a_rx.borrow());
+    assert!(!*stop_b_rx.borrow());
+
+    // Matching teardown on dev-a tears down only dev-a, keeping dev-b intact.
+    assert!(HyperClixDaemon::teardown_state_if(&state, "dev-a", Some(2)).await);
     {
         let st = state.lock().await;
-        assert_eq!(st.session_id, 2);
-        let active = st
-            .active
-            .as_ref()
-            .expect("stale teardown must preserve active session");
-        assert!(
-            active.receiver_stop.is_some(),
-            "stale teardown must preserve receiver_stop"
-        );
-        assert!(
-            !*stop_rx.borrow(),
-            "stale teardown must not signal receiver_stop"
-        );
-        assert!(
-            active.session_watcher.is_some(),
-            "stale teardown must preserve session_watcher"
-        );
+        assert!(!st.sessions.contains_key("dev-a"));
+        assert!(st.sessions.contains_key("dev-b"));
+        assert!(*stop_a_rx.borrow());
+        assert!(!*stop_b_rx.borrow());
     }
-    assert!(!watcher.is_finished());
+    let _ = watcher_a.await;
+    assert!(!watcher_b.is_finished());
 
-    // Matching teardown for session 2 cleanly stops and detaches resources.
-    assert!(
-        HyperClixDaemon::teardown_state_if(&state, Some(2)).await,
-        "matching session_id must tear down"
-    );
-    {
-        let st = state.lock().await;
-        assert_eq!(st.session_id, 3);
-        assert!(st.active.is_none());
-        assert!(*stop_rx.borrow());
-    }
-    let _ = watcher.await;
-
-    // Duplicate late teardown for session 2 is now ignored too.
-    assert!(!HyperClixDaemon::teardown_state_if(&state, Some(2)).await);
+    // Cleanup dev-b.
+    assert!(HyperClixDaemon::teardown_state_if(&state, "dev-b", None).await);
+    assert!(state.lock().await.sessions.is_empty());
+    assert!(*stop_b_rx.borrow());
+    let _ = watcher_b.await;
 }
 
 #[test]
@@ -174,11 +159,9 @@ fn load_daemon_settings_from_parses_temp_json() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.json");
 
-    // Missing file -> defaults
     let def = load_daemon_settings_from(&path);
     assert_eq!(def, DaemonSettings::default());
 
-    // Valid custom received_dir + extra UI-only fields ignored
     std::fs::write(
         &path,
         r#"{"theme":"dark","received_dir":"/tmp/my-mishare-inbox","language":"zh-CN"}"#,
@@ -193,25 +176,21 @@ fn load_daemon_settings_from_parses_temp_json() {
     assert!(loaded.notify_on_receive);
     assert_eq!(loaded.language, "zh-CN");
 
-    // Whitespace-padded path -> trimmed
     std::fs::write(&path, r#"{"received_dir":"  /tmp/trimmed-inbox  "}"#).unwrap();
     assert_eq!(
         resolve_received_dir(&load_daemon_settings_from(&path).received_dir).unwrap(),
         PathBuf::from("/tmp/trimmed-inbox")
     );
 
-    // Empty or whitespace-only -> default received_dir
     std::fs::write(&path, r#"{"received_dir":"   "}"#).unwrap();
     assert_eq!(
         resolve_received_dir(&load_daemon_settings_from(&path).received_dir).unwrap(),
         paths::received_dir()
     );
 
-    // Malformed JSON -> defaults
     std::fs::write(&path, "{not valid json").unwrap();
     assert_eq!(load_daemon_settings_from(&path), DaemonSettings::default());
 
-    // Tilde expansion and explicit flags
     std::fs::write(
         &path,
         r#"{"received_dir":"~/Downloads/HyperClix","received_flat":false,"notify_on_receive":false}"#,
@@ -225,4 +204,71 @@ fn load_daemon_settings_from_parses_temp_json() {
     assert!(!custom.notify_on_receive);
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_reconnect_filters_and_matches_endpoints() {
+    use crate::dbus::{collect_startup_targets, find_matching_lan_endpoint};
+    use hyperclix_core::discovery::DeviceEndpoint;
+    use hyperclix_ipc::SavedDeviceConfig;
+    use std::{collections::BTreeSet, net::Ipv4Addr};
+
+    let sample = |id: &str, name: &str, account_id: &str, auto_connect: bool| SavedDeviceConfig {
+        device_id: id.into(),
+        name: name.into(),
+        device_type: 1,
+        ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+        lan_ip: Some("192.168.1.50".into()),
+        lan_port: Some(9001),
+        account_id: account_id.into(),
+        auto_connect,
+        last_connected_ms: 0,
+    };
+    let mut settings = DaemonSettings {
+        auto_connect_on_startup: true,
+        known_devices: vec![
+            sample("dev-a", "Xiaomi 15", "acc-1", true),
+            sample("dev-b", "Xiaomi Pad 7", "acc-1", true),
+            sample("dev-c", "Disabled", "acc-1", false),
+            sample("dev-d", "Other Account", "acc-2", true),
+        ],
+        ..Default::default()
+    };
+    let targets = collect_startup_targets(
+        &settings,
+        Some("acc-1"),
+        &BTreeSet::from(["dev-a"]),
+        &BTreeSet::new(),
+    );
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].device_id, "dev-b");
+    settings.auto_connect_on_startup = false;
+    assert!(
+        collect_startup_targets(&settings, Some("acc-1"), &BTreeSet::new(), &BTreeSet::new())
+            .is_empty()
+    );
+
+    let mut ep1 = DeviceEndpoint::new(
+        Ipv4Addr::new(192, 168, 1, 10),
+        Ipv4Addr::new(192, 168, 1, 50),
+        9001,
+    );
+    ep1.name = "Other".into();
+    let mut ep2 = DeviceEndpoint::new(
+        Ipv4Addr::new(192, 168, 1, 10),
+        Ipv4Addr::new(192, 168, 1, 88),
+        9002,
+    );
+    ep2.name = "Xiaomi 15".into();
+    let saved = sample("dev-1", "Xiaomi 15", "acc-1", true);
+    let both = [ep1.clone(), ep2];
+    assert_eq!(
+        find_matching_lan_endpoint(&both, &saved).unwrap().ip,
+        Ipv4Addr::new(192, 168, 1, 88)
+    );
+    let only_first = [ep1];
+    assert_eq!(
+        find_matching_lan_endpoint(&only_first, &saved).unwrap().ip,
+        Ipv4Addr::new(192, 168, 1, 50)
+    );
 }

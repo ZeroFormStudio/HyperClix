@@ -14,7 +14,7 @@ import type { AppConfig } from './api';
 type LocaleDict = Record<string, string>;
 type LocaleFile = { _meta?: { name?: string } } & Record<string, unknown>;
 
-export interface LocaleOption {
+interface LocaleOption {
   code: string;
   name: string;
 }
@@ -26,7 +26,7 @@ const rawModules = import.meta.glob<{ default: LocaleFile }>('../locales/*.json'
 });
 
 const LOCALE_DICTS: Record<string, LocaleDict> = {};
-export const AVAILABLE_LOCALES: LocaleOption[] = [];
+const AVAILABLE_LOCALES: LocaleOption[] = [];
 
 for (const [filePath, mod] of Object.entries(rawModules)) {
   const match = filePath.match(/\/([^/]+)\.json$/);
@@ -49,7 +49,7 @@ for (const [filePath, mod] of Object.entries(rawModules)) {
 
 AVAILABLE_LOCALES.sort((a, b) => a.code.localeCompare(b.code));
 
-export function resolveLocale(pref: string | null | undefined): string {
+function resolveLocale(pref: string | null | undefined): string {
   const trimmed = (pref ?? 'auto').trim();
   if (trimmed && trimmed !== 'auto' && LOCALE_DICTS[trimmed]) {
     return trimmed;

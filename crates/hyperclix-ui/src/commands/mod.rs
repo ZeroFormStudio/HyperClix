@@ -141,9 +141,10 @@ mod ts_export_tests {
         video_server::ViewerBootstrap,
     };
     use hyperclix_ipc::{
-        AccountSummary, ActiveCallDto, BleDeviceDto, ClipboardContentDto, ClipboardHistoryEntry,
-        DeviceEndpointDto, InterfaceDto, LogEntryDto, RelayEventDto, RelayOpenResult,
-        RelayStateDto, SessionSummary, TransferEventDto,
+        AccountSummary, ActiveCallDto, BleDeviceDto, CallStateSignalDto, ClipboardContentDto,
+        ClipboardHistoryEntry, ConnectDeviceRequest, DaemonErrorDto, DeviceEndpointDto,
+        InterfaceDto, LogEntryDto, RelayEventDto, RelayOpenResult, RelaySignalDto, RelayStateDto,
+        SavedDeviceConfig, SessionSummary, TransferEventDto, TransferSignalDto,
     };
     use std::{collections::BTreeSet, path::Path};
     use ts_rs::TS;
@@ -170,7 +171,11 @@ mod ts_export_tests {
         LoginFinishedPayload::export_all(&cfg).unwrap();
         ScreenConfigEventPayload::export_all(&cfg).unwrap();
         AccountSummary::export_all(&cfg).unwrap();
+        ConnectDeviceRequest::export_all(&cfg).unwrap();
         ActiveCallDto::export_all(&cfg).unwrap();
+        CallStateSignalDto::export_all(&cfg).unwrap();
+        DaemonErrorDto::export_all(&cfg).unwrap();
+        SavedDeviceConfig::export_all(&cfg).unwrap();
         SessionSummary::export_all(&cfg).unwrap();
         InterfaceDto::export_all(&cfg).unwrap();
         DeviceEndpointDto::export_all(&cfg).unwrap();
@@ -179,8 +184,10 @@ mod ts_export_tests {
         ClipboardHistoryEntry::export_all(&cfg).unwrap();
         RelayStateDto::export_all(&cfg).unwrap();
         RelayEventDto::export_all(&cfg).unwrap();
+        RelaySignalDto::export_all(&cfg).unwrap();
         RelayOpenResult::export_all(&cfg).unwrap();
         TransferEventDto::export_all(&cfg).unwrap();
+        TransferSignalDto::export_all(&cfg).unwrap();
         LogEntryDto::export_all(&cfg).unwrap();
 
         let mut stems = BTreeSet::new();

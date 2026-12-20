@@ -31,6 +31,7 @@ const P2P_SERVICE: &str = crate::protocol::service::CAMERA_P2P;
 pub struct CameraPreview {
     command: Channel,
     local_ip: std::net::Ipv4Addr,
+    bind_iface: Option<String>,
     runtime: Arc<CameraRuntime>,
     incoming: Mutex<Option<tokio::task::JoinHandle<Result<Channel>>>>,
     command_rx: Mutex<broadcast::Receiver<ChannelEvent>>,
@@ -175,10 +176,12 @@ impl CameraPreview {
                     config.output_streams,
                     config.video_format,
                 );
+                let bind_iface = session.bind_iface();
                 std::mem::forget(claim);
                 Ok(Self {
                     command,
                     local_ip,
+                    bind_iface,
                     runtime,
                     incoming: Mutex::new(incoming),
                     command_rx: Mutex::new(command_rx),
@@ -216,6 +219,10 @@ impl CameraPreview {
 
     pub fn local_ip(&self) -> std::net::Ipv4Addr {
         self.local_ip
+    }
+
+    pub fn bind_iface(&self) -> Option<&str> {
+        self.bind_iface.as_deref()
     }
 
     /// Media-layer playback configuration for this preview.

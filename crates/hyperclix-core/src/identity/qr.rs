@@ -36,7 +36,7 @@ pub struct QrLogin {
     deadline: tokio::time::Instant,
 }
 impl QrLogin {
-    pub async fn begin_with_options(
+    pub async fn begin(
         directory: impl AsRef<Path>,
         sid: &str,
         region: ServiceRegion,

@@ -62,9 +62,15 @@ impl MiShare {
             channel.id()
         );
         let mut control = Control::new(channel.clone());
+        let bind_iface = self.session.bind_iface();
         let result = async {
             let mut data = control
-                .connect_data(channel.local_ip(), channel.peer_ip(), context)
+                .connect_data(
+                    channel.local_ip(),
+                    channel.peer_ip(),
+                    bind_iface.as_deref(),
+                    context,
+                )
                 .await?;
             send_files(&mut control, &mut data, outgoing, context).await
         }
@@ -250,6 +256,7 @@ impl Control {
         &mut self,
         local: Ipv4Addr,
         peer: Ipv4Addr,
+        iface: Option<&str>,
         context: &TaskContext,
     ) -> Result<DataSockets> {
         let Reply::Handshake { port, lanes, key } =
@@ -265,7 +272,8 @@ impl Control {
             result = tokio::time::timeout(SETUP_TIMEOUT, async {
                 let mut sockets = Vec::with_capacity(lanes.into());
                 for _ in 0..lanes {
-                    let stream = hyperclix_media::net::connect_tcp(local, peer, port).await?;
+                    let stream =
+                        hyperclix_media::net::connect_tcp(local, peer, port, iface).await?;
                     stream.set_nodelay(true)?;
                     sockets.push(stream);
                 }

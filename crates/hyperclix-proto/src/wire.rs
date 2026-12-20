@@ -148,16 +148,8 @@ mod tests {
     }
 
     #[test]
-    fn mirror_volume_zero_and_app_command() {
-        let vol = mirror_msg::volume_set(0);
+    fn mirror_app_command() {
         let mut dec = FrameDecoder::default();
-        let frames = dec.feed(&vol).unwrap();
-        assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0].message_type, mirror_msg::TYPE_VOLUME_SET);
-        let pb_vol = super::mirror::VolumeSetMsg::decode(frames[0].payload.as_slice()).unwrap();
-        assert_eq!(pb_vol.kind, Some(1));
-        assert_eq!(pb_vol.basis_points, Some(0));
-
         let app_cmd = ScreenCommand::App {
             package: "com.example.app".into(),
             width: 1200,

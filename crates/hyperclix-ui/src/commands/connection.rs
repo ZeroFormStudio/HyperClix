@@ -3,7 +3,8 @@
 use super::{QrLoginUiInfo, UiState, daemon_cmd, err_str};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use hyperclix_ipc::{
-    AccountSummary, BleDeviceDto, DeviceEndpointDto, InterfaceDto, SessionSummary,
+    AccountSummary, BleDeviceDto, ConnectDeviceRequest, DeviceEndpointDto, InterfaceDto,
+    SessionSummary,
 };
 use tauri::State;
 
@@ -18,13 +19,16 @@ daemon_cmd! {
     list_wifi_interfaces() -> Vec<String> => list_wifi_interfaces();
     scan_ble(timeout_secs: u64) -> Vec<BleDeviceDto> => scan_ble(timeout_secs);
     discover_lan(local_ip: String, timeout_secs: u64) -> Vec<DeviceEndpointDto> => discover_lan(&local_ip, timeout_secs);
-    session_info() -> SessionSummary => session_info();
+    list_sessions() -> Vec<SessionSummary> => list_sessions();
+    connect_device(req: ConnectDeviceRequest) -> SessionSummary => connect_device(&req);
     connect_lan(local_ip: String, peer_ip: String, port: u16, device_name: String, wifi_iface: String) -> SessionSummary => connect_lan(&local_ip, &peer_ip, port, &device_name, &wifi_iface);
     connect_ble_to_lan(ble_address: String, local_ip: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_to_lan(&ble_address, &local_ip, &device_name, &wifi_iface);
     connect_ble_to_p2p(ble_address: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_to_p2p(&ble_address, &device_name, &wifi_iface);
     connect_ble_smart(ble_address: String, local_ip: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_smart(&ble_address, &local_ip, &device_name, &wifi_iface);
-    cancel_connect() -> () => cancel_connect();
-    upgrade_to_p2p(wifi_iface: String) -> SessionSummary => upgrade_to_p2p(&wifi_iface);
+    cancel_connect(target: Option<String>) -> () => cancel_connect(target.as_deref().unwrap_or(""));
+    upgrade_to_p2p(device_id: String, wifi_iface: String) -> SessionSummary => upgrade_to_p2p(&device_id, &wifi_iface);
+    disconnect(device_id: String) -> () => disconnect(&device_id);
+    disconnect_all() -> () => disconnect_all();
 }
 
 #[tauri::command]
@@ -50,15 +54,4 @@ pub(crate) async fn begin_qr_login(
         image_data_url,
         expires_in_secs: info.expires_in_secs,
     })
-}
-
-#[tauri::command]
-pub(crate) async fn disconnect(state: State<'_, UiState>) -> Result<(), String> {
-    state.video.close_all().await;
-    state
-        .require_daemon()
-        .await?
-        .disconnect()
-        .await
-        .map_err(err_str)
 }
