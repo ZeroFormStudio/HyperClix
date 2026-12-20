@@ -85,6 +85,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.0" date="2026-12-20">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.3.0</url>
+      <description>
+        <ul>
+          <li>Added cross-device calling with interactive incoming-call desktop notifications, outbound dialing, hold/resume, mic mute, and switch-to-phone</li>
+          <li>Implemented full-duplex 16 kHz PipeWire call audio over encrypted Xiaomi DistAudio WFD RTSP/RTP</li>
+          <li>Pinned all LAN and Wi-Fi Direct sockets with SO_BINDTODEVICE and persisted preferred LAN interface by name so TUN proxies and DHCP IP rotation no longer break connectivity</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.2.2" date="2026-12-19">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v0.2.2</url>
       <description>

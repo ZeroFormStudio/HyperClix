@@ -1,7 +1,7 @@
 # Maintainer: ZeroFormStudio <https://github.com/ZeroFormStudio/HyperClix>
 
 pkgname=hyperclix
-pkgver=0.2.2
+pkgver=0.3.0
 pkgrel=1
 pkgdesc='Unofficial Linux cross-device interconnect client compatible with Xiaomi HyperConnect'
 arch=('x86_64' 'aarch64')
@@ -35,7 +35,7 @@ optdepends=(
   'bluez: Pairing-free Bluetooth LE device discovery'
   'libva: VA-API hardware video decoding'
   'networkmanager: Automatic unmanaged-interface rules for Wi-Fi Direct'
-  'pipewire: Virtual webcam output from phone camera'
+  'pipewire: Virtual webcam output and full-duplex cross-device call audio'
   'xdg-desktop-portal: Native desktop file picker dialogs'
 )
 options=('!lto')
