@@ -170,7 +170,7 @@ mod tests {
             height: 16,
             format: VideoPixelFormat::Nv12,
             full_range: false,
-            data: vec![0; 16 * 16 + 16 * 8],
+            packet: vec![0; crate::VIDEO_PACKET_HEADER_LEN + 16 * 16 + 16 * 8],
             pts_seconds,
             decoded_at: Instant::now(),
         }

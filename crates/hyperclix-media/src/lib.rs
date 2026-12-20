@@ -42,12 +42,17 @@ pub enum VideoPixelFormat {
     Yuv420p = 2,
 }
 
+/// Byte length of the binary WebSocket frame header preceding packed planar pixel data:
+/// `[width: u32 LE][height: u32 LE][format: u8][flags: u8][pad: u16][pts: f64 LE]`.
+pub const VIDEO_PACKET_HEADER_LEN: usize = 20;
+
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub format: VideoPixelFormat,
     pub full_range: bool,
-    pub data: Vec<u8>,
+    /// Ready-to-send binary frame packet: `VIDEO_PACKET_HEADER_LEN`-byte header + tightly packed planes.
+    pub packet: Vec<u8>,
     pub pts_seconds: f64,
     pub decoded_at: Instant,
 }

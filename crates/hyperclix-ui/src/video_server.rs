@@ -337,18 +337,10 @@ impl VideoServer {
                     _ => {}
                 },
                 _ = frame_tick.tick() => {
-                    if let Some(frame) = player.take_frame() {
-                        let mut packet = Vec::with_capacity(20 + frame.data.len());
-                        packet.extend_from_slice(&frame.width.to_le_bytes());
-                        packet.extend_from_slice(&frame.height.to_le_bytes());
-                        packet.push(frame.format as u8);
-                        packet.push(u8::from(frame.full_range));
-                        packet.extend_from_slice(&[0u8; 2]);
-                        packet.extend_from_slice(&frame.pts_seconds.to_le_bytes());
-                        packet.extend_from_slice(&frame.data);
-                        if sink.send(Message::Binary(packet.into())).await.is_err() {
-                            break;
-                        }
+                    if let Some(frame) = player.take_frame()
+                        && sink.send(Message::Binary(frame.packet.into())).await.is_err()
+                    {
+                        break;
                     }
                 }
                 _ = stats_tick.tick() => {
