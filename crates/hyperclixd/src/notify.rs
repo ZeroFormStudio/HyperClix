@@ -3,7 +3,7 @@
 use crate::{i18n, state::HyperClixDaemon};
 use futures_util::StreamExt;
 use hyperclix_core::{
-    calling::{CallController, CallPhase},
+    calling::{CallController, CallPhase, CallSnapshot},
     mishare::TransferSummary,
 };
 use hyperclix_ipc::{APP_ID, actions};
@@ -104,11 +104,16 @@ impl NotificationHub {
         reply_rx.await.ok().flatten()
     }
 
+    async fn update(&self, id: NotificationId, spec: NotifySpec) {
+        let _ = self.tx.send(HubCommand::Update { id, spec }).await;
+    }
+
     async fn close(&self, id: NotificationId) {
         let _ = self.tx.send(HubCommand::Close(id)).await;
     }
 }
 
+#[derive(Clone)]
 enum NotificationId {
     Native(u32),
     #[cfg(feature = "flatpak")]
@@ -120,6 +125,10 @@ enum HubCommand {
         spec: NotifySpec,
         action: NotificationAction,
         reply: Option<oneshot::Sender<Option<NotificationId>>>,
+    },
+    Update {
+        id: NotificationId,
+        spec: NotifySpec,
     },
     Close(NotificationId),
     Shutdown,
@@ -253,6 +262,10 @@ impl<K: Eq + Hash + Clone> NotificationRegistry<K> {
         self.file_order.retain(|id| self.entries.contains_key(id));
     }
 
+    fn contains(&self, id: &K) -> bool {
+        self.entries.contains_key(id)
+    }
+
     fn remove(&mut self, id: &K) {
         self.entries.remove(id);
         self.file_order.retain(|existing| existing != id);
@@ -342,7 +355,7 @@ async fn run_native_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
             cmd = rx.recv() => match cmd {
                 None | Some(HubCommand::Shutdown) => break,
                 Some(HubCommand::Send { spec, action, reply }) => {
-                    let id = send_native_notification(&proxy, &mut supports_markup, &spec).await;
+                    let id = send_native_notification(&proxy, &mut supports_markup, 0, &spec).await;
                     if let Some(id) = id {
                         registry.insert(id, action);
                     }
@@ -350,6 +363,13 @@ async fn run_native_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
                         let _ = tx.send(id.map(NotificationId::Native));
                     }
                 }
+                Some(HubCommand::Update { id: NotificationId::Native(id), spec }) => {
+                    if registry.contains(&id) {
+                        send_native_notification(&proxy, &mut supports_markup, id, &spec).await;
+                    }
+                }
+                #[cfg(feature = "flatpak")]
+                Some(HubCommand::Update { id: NotificationId::Portal(_), .. }) => {}
                 Some(HubCommand::Close(NotificationId::Native(id))) => {
                     registry.remove(&id);
                     close_native_notification(&proxy, id).await;
@@ -379,6 +399,7 @@ async fn run_native_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
 async fn send_native_notification(
     proxy: &Proxy<'_>,
     supports_markup: &mut Option<bool>,
+    replaces_id: u32,
     spec: &NotifySpec,
 ) -> Option<u32> {
     if supports_markup.is_none()
@@ -414,7 +435,7 @@ async fn send_native_notification(
             "Notify",
             &(
                 "HyperClix",
-                0u32,
+                replaces_id,
                 APP_ID,
                 spec.title.as_str(),
                 body.as_ref(),
@@ -429,7 +450,7 @@ async fn send_native_notification(
         Ok(Ok(id)) => {
             let keys: Vec<&str> = spec.actions.iter().map(|(k, _)| k.as_str()).collect();
             tracing::info!(
-                "[hyperclixd] desktop notification sent id={id} category={} actions={keys:?}",
+                "[hyperclixd] desktop notification sent id={id} replaces_id={replaces_id} category={} actions={keys:?}",
                 spec.category
             );
             Some(id)
@@ -491,11 +512,63 @@ fn handle_native_signal(
 }
 
 #[cfg(feature = "flatpak")]
-async fn run_portal_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
-    use hyperclix_ipc::flatpak::{
-        NotificationButton, PortalNotification, add_notification, notification_proxy,
-        remove_notification,
+async fn send_portal_notification(
+    proxy: &Proxy<'_>,
+    spec: &NotifySpec,
+    replace_id: Option<&str>,
+) -> Option<String> {
+    use hyperclix_ipc::flatpak::{NotificationButton, PortalNotification, add_notification};
+
+    let buttons: Vec<NotificationButton<'_>> = spec
+        .actions
+        .iter()
+        .filter(|(k, _)| k != "default")
+        .map(|(k, label)| NotificationButton {
+            label: label.as_str(),
+            action: k.as_str(),
+        })
+        .collect();
+    let portal_spec = PortalNotification {
+        title: &spec.title,
+        body: &spec.body,
+        category: spec.category,
+        priority: spec.portal_priority,
+        buttons: &buttons,
     };
+    match tokio::time::timeout(
+        DBUS_CALL_TIMEOUT,
+        add_notification(proxy, &portal_spec, replace_id),
+    )
+    .await
+    {
+        Ok(Ok(id)) => {
+            tracing::info!(
+                "[hyperclixd] portal notification sent id={id} replaced={} category={}",
+                replace_id.is_some(),
+                spec.category
+            );
+            Some(id)
+        }
+        Ok(Err(err)) => {
+            tracing::warn!(
+                "[hyperclixd] portal notification failed (category={}): {err:#}",
+                spec.category
+            );
+            None
+        }
+        Err(_) => {
+            tracing::warn!(
+                "[hyperclixd] portal notification timed out (category={})",
+                spec.category
+            );
+            None
+        }
+    }
+}
+
+#[cfg(feature = "flatpak")]
+async fn run_portal_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
+    use hyperclix_ipc::flatpak::{notification_proxy, remove_notification};
     use zbus::zvariant::OwnedValue;
 
     let proxy = match notification_proxy(&bus).await {
@@ -521,55 +594,20 @@ async fn run_portal_loop(bus: Connection, mut rx: mpsc::Receiver<HubCommand>) {
             cmd = rx.recv() => match cmd {
                 None | Some(HubCommand::Shutdown) => break,
                 Some(HubCommand::Send { spec, action, reply }) => {
-                    let buttons: Vec<NotificationButton<'_>> = spec
-                        .actions
-                        .iter()
-                        .filter(|(k, _)| k != "default")
-                        .map(|(k, label)| NotificationButton {
-                            label: label.as_str(),
-                            action: k.as_str(),
-                        })
-                        .collect();
-                    let portal_spec = PortalNotification {
-                        title: &spec.title,
-                        body: &spec.body,
-                        category: spec.category,
-                        priority: spec.portal_priority,
-                        buttons: &buttons,
-                    };
-                    let id = match tokio::time::timeout(
-                        DBUS_CALL_TIMEOUT,
-                        add_notification(&proxy, &portal_spec),
-                    )
-                    .await
-                    {
-                        Ok(Ok(id)) => {
-                            tracing::info!(
-                                "[hyperclixd] portal notification sent id={id} category={}",
-                                spec.category
-                            );
-                            registry.insert(id.clone(), action);
-                            Some(id)
-                        }
-                        Ok(Err(err)) => {
-                            tracing::warn!(
-                                "[hyperclixd] portal notification failed (category={}): {err:#}",
-                                spec.category
-                            );
-                            None
-                        }
-                        Err(_) => {
-                            tracing::warn!(
-                                "[hyperclixd] portal notification timed out (category={})",
-                                spec.category
-                            );
-                            None
-                        }
-                    };
+                    let id = send_portal_notification(&proxy, &spec, None).await;
+                    if let Some(ref id) = id {
+                        registry.insert(id.clone(), action);
+                    }
                     if let Some(tx) = reply {
                         let _ = tx.send(id.map(NotificationId::Portal));
                     }
                 }
+                Some(HubCommand::Update { id: NotificationId::Portal(id), spec }) => {
+                    if registry.contains(&id) {
+                        send_portal_notification(&proxy, &spec, Some(&id)).await;
+                    }
+                }
+                Some(HubCommand::Update { id: NotificationId::Native(_), .. }) => {}
                 Some(HubCommand::Close(NotificationId::Portal(id))) => {
                     registry.remove(&id);
                     let _ = tokio::time::timeout(
@@ -865,52 +903,44 @@ async fn send_files_received(
         .await;
 }
 
-/// Spawn a critical desktop notification for an incoming phone call with Answer / Decline actions.
+/// Spawn a critical desktop notification for an incoming phone call with Answer / Decline actions,
+/// replacing it in place if caller metadata updates while ringing.
 pub(crate) fn spawn_incoming_call(
     locale: String,
     device_id: String,
-    caller: String,
-    device_name: String,
     controller: CallController,
     daemon: HyperClixDaemon,
 ) {
-    tokio::spawn(send_incoming_call(
-        locale,
-        device_id,
-        caller,
-        device_name,
-        controller,
-        daemon,
-    ));
+    tokio::spawn(send_incoming_call(locale, device_id, controller, daemon));
 }
 
-async fn send_incoming_call(
-    locale: String,
-    device_id: String,
-    caller: String,
-    device_name: String,
-    controller: CallController,
-    daemon: HyperClixDaemon,
-) {
-    if !is_ringing(&controller) {
-        return;
-    }
+fn ringing_display(snap: Option<&CallSnapshot>) -> Option<(String, String)> {
+    let call = snap.filter(|c| c.phase == CallPhase::Ringing)?;
+    let caller = call
+        .contact_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&call.number)
+        .to_owned();
+    Some((caller, call.host_device_name.clone()))
+}
 
-    let title = i18n::translate(&locale, "notify.incomingCallTitle");
+fn build_incoming_call_spec(locale: &str, caller: &str, device_name: &str) -> NotifySpec {
+    let title = i18n::translate(locale, "notify.incomingCallTitle");
     let body = i18n::format(
-        &locale,
+        locale,
         "notify.incomingCallBody",
-        &[("caller", &caller), ("device", &device_name)],
+        &[("caller", caller), ("device", device_name)],
     );
-    let answer_label = i18n::translate(&locale, "notify.answerCall");
-    let reject_label = i18n::translate(&locale, "notify.rejectCall");
+    let answer_label = i18n::translate(locale, "notify.answerCall");
+    let reject_label = i18n::translate(locale, "notify.rejectCall");
     let actions = vec![
         ("default".to_owned(), title.to_owned()),
         ("answer".to_owned(), answer_label.to_owned()),
         ("reject".to_owned(), reject_label.to_owned()),
     ];
 
-    let spec = NotifySpec {
+    NotifySpec {
         title: title.to_owned(),
         body,
         category: "call.incoming",
@@ -919,9 +949,22 @@ async fn send_incoming_call(
         #[cfg(feature = "flatpak")]
         portal_priority: "urgent",
         actions,
+    }
+}
+
+async fn send_incoming_call(
+    locale: String,
+    device_id: String,
+    controller: CallController,
+    daemon: HyperClixDaemon,
+) {
+    let mut rx = controller.subscribe();
+    let Some(mut shown) = ringing_display(rx.borrow_and_update().as_ref()) else {
+        return;
     };
 
-    let (done_tx, done_rx) = oneshot::channel();
+    let spec = build_incoming_call_spec(&locale, &shown.0, &shown.1);
+    let (done_tx, mut done_rx) = oneshot::channel();
     let hub = daemon.notification_hub().await;
     let Some(id) = hub
         .send(
@@ -929,7 +972,7 @@ async fn send_incoming_call(
             NotificationAction::IncomingCall {
                 daemon,
                 device_id,
-                controller: controller.clone(),
+                controller,
                 done: Some(done_tx),
             },
         )
@@ -938,14 +981,35 @@ async fn send_incoming_call(
         return;
     };
 
-    tokio::select! {
-        biased;
-        _ = done_rx => {}
-        () = wait_ringing_ended(&controller) => {
-            hub.close(id).await;
-        }
-        () = tokio::time::sleep(INCOMING_CALL_TIMEOUT) => {
-            hub.close(id).await;
+    let timeout = tokio::time::sleep(INCOMING_CALL_TIMEOUT);
+    tokio::pin!(timeout);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut done_rx => break,
+            () = &mut timeout => {
+                hub.close(id).await;
+                break;
+            }
+            changed = rx.changed() => {
+                if changed.is_err() {
+                    hub.close(id).await;
+                    break;
+                }
+                let next = ringing_display(rx.borrow_and_update().as_ref());
+                match next {
+                    Some(next) if next != shown => {
+                        let spec = build_incoming_call_spec(&locale, &next.0, &next.1);
+                        shown = next;
+                        hub.update(id.clone(), spec).await;
+                    }
+                    Some(_) => {}
+                    None => {
+                        hub.close(id).await;
+                        break;
+                    }
+                }
+            }
         }
     }
 }
@@ -1134,5 +1198,42 @@ mod tests {
 
         reg.clear();
         assert!(reg.invoke(&20).is_none());
+        assert!(!reg.contains(&20));
+    }
+
+    #[test]
+    fn ringing_display_prefers_contact_name_and_tracks_ringing_phase() {
+        use hyperclix_core::calling::CallDirection;
+
+        let mut snap = CallSnapshot {
+            number: "13800138000".into(),
+            contact_name: None,
+            host_device_name: "LoveU".into(),
+            phase: CallPhase::Ringing,
+            direction: CallDirection::Incoming,
+            mic_muted: false,
+            connected_at_ms: None,
+        };
+        assert_eq!(
+            ringing_display(Some(&snap)),
+            Some(("13800138000".into(), "LoveU".into()))
+        );
+
+        snap.contact_name = Some("Alice".into());
+        assert_eq!(
+            ringing_display(Some(&snap)),
+            Some(("Alice".into(), "LoveU".into()))
+        );
+
+        let spec = build_incoming_call_spec("en-US", "Alice", "LoveU");
+        assert_eq!(spec.category, "call.incoming");
+        assert_eq!(spec.urgency, 2);
+        assert_eq!(spec.expire_timeout_ms, 0);
+        assert!(spec.body.contains("Alice"));
+        assert!(spec.body.contains("LoveU"));
+
+        snap.phase = CallPhase::Active;
+        assert_eq!(ringing_display(Some(&snap)), None);
+        assert_eq!(ringing_display(None), None);
     }
 }

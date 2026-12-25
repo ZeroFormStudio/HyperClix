@@ -191,10 +191,17 @@ pub async fn notification_proxy(bus: &Connection) -> Result<Proxy<'static>> {
         .context("failed to connect to Notification portal")
 }
 
-/// Publish a desktop notification via `org.freedesktop.portal.Notification.AddNotification`,
+/// Publish or replace a desktop notification via `org.freedesktop.portal.Notification.AddNotification`,
 /// returning the portal notification ID used to match `ActionInvoked` or call `RemoveNotification`.
-pub async fn add_notification(proxy: &Proxy<'_>, spec: &PortalNotification<'_>) -> Result<String> {
-    let id = next_token("hc_notify");
+/// When `replace_id` is `Some`, reuses that ID so the portal updates the notification in place.
+pub async fn add_notification(
+    proxy: &Proxy<'_>,
+    spec: &PortalNotification<'_>,
+    replace_id: Option<&str>,
+) -> Result<String> {
+    let id = replace_id
+        .map(str::to_owned)
+        .unwrap_or_else(|| next_token("hc_notify"));
     let mut payload: HashMap<&str, Value<'_>> = HashMap::new();
     payload.insert("title", Value::from(spec.title));
     payload.insert("body", Value::from(spec.body));

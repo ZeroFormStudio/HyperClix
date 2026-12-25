@@ -603,38 +603,24 @@ async fn watch_call_state(
     controller: CallController,
     mut rx: tokio::sync::watch::Receiver<Option<CallSnapshot>>,
 ) {
-    let mut last_ring_key: Option<String> = None;
+    let mut ring_notified = false;
     while rx.changed().await.is_ok() {
         let snap = rx.borrow_and_update().clone();
         let dto = snap.as_ref().map(|c| call_snapshot_to_dto(&device_id, c));
         daemon.emit_call_state(&device_id, dto).await;
-        if let Some(call) = snap.as_ref()
-            && call.phase == CallPhase::Ringing
-        {
-            let key = format!(
-                "{}:{}",
-                call.number,
-                call.contact_name.as_deref().unwrap_or("")
-            );
-            if last_ring_key.as_deref() != Some(key.as_str()) {
-                last_ring_key = Some(key);
+        if snap.as_ref().is_some_and(|c| c.phase == CallPhase::Ringing) {
+            if !ring_notified {
+                ring_notified = true;
                 let locale = daemon.state.lock().await.language.clone();
-                let caller = call
-                    .contact_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| call.number.clone());
                 crate::notify::spawn_incoming_call(
                     locale,
                     device_id.clone(),
-                    caller,
-                    call.host_device_name.clone(),
                     controller.clone(),
                     daemon.clone(),
                 );
             }
         } else {
-            last_ring_key = None;
+            ring_notified = false;
         }
     }
 }
