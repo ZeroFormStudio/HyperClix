@@ -10,7 +10,7 @@ pub(crate) use features::call_snapshot_to_dto;
 pub(crate) use features::{RotationMatchContext, find_rotated_ble_device};
 pub(crate) use session::transfer_event_to_dto;
 
-use crate::{clipboard::ClipboardHub, i18n, tray::HyperClixTray};
+use crate::{clipboard::ClipboardHub, i18n, notify::NotificationHub, tray::HyperClixTray};
 use hyperclix_core::{
     Account, Session,
     calling::CallController,
@@ -241,6 +241,7 @@ pub(crate) struct DaemonState {
     pub connect_seq: u64,
     pub ble_connect_lock: Arc<Mutex<()>>,
     pub clipboard_hub: Option<ClipboardHub>,
+    pub notification_hub: Option<NotificationHub>,
     pub receive: watch::Sender<ReceiveSettings>,
     pub settings: DaemonSettings,
     pub language: String,
@@ -319,6 +320,7 @@ impl DaemonState {
                 connect_seq: 0,
                 ble_connect_lock: Arc::new(Mutex::new(())),
                 clipboard_hub: None,
+                notification_hub: None,
                 receive,
                 settings: cfg,
                 language,
@@ -532,6 +534,18 @@ impl HyperClixDaemon {
         }
         let hub = ClipboardHub::spawn(self.clone());
         st.clipboard_hub = Some(hub.clone());
+        hub
+    }
+
+    pub(crate) async fn notification_hub(&self) -> NotificationHub {
+        let mut st = self.state.lock().await;
+        if let Some(hub) = st.notification_hub.as_ref()
+            && !hub.is_closed()
+        {
+            return hub.clone();
+        }
+        let hub = NotificationHub::spawn(self.bus.clone());
+        st.notification_hub = Some(hub.clone());
         hub
     }
 

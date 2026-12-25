@@ -5,7 +5,6 @@ use directories::{BaseDirs, UserDirs};
 use futures_util::StreamExt;
 use std::{
     collections::HashMap,
-    fs::File,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::Duration,
@@ -139,14 +138,25 @@ pub async fn request_background(
 
 /// Open a file or directory on the host via `org.freedesktop.portal.OpenURI` using a file descriptor.
 /// When `highlight_in_dir` is `true`, asks the host file manager to reveal `path` (`OpenDirectory`).
-pub async fn open_uri_fd(bus: &Connection, path: &Path, highlight_in_dir: bool) -> Result<()> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open {} for OpenURI portal", path.display()))?;
+pub async fn open_uri_fd(
+    bus: &Connection,
+    path: &Path,
+    highlight_in_dir: bool,
+    activation_token: Option<&str>,
+) -> Result<()> {
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("failed to open {} for OpenURI portal", path.display()))?
+        .into_std()
+        .await;
     let fd = Fd::from(&file);
     let proxy = Proxy::new(bus, PORTAL_BUS, PORTAL_PATH, OPEN_URI_IFACE)
         .await
         .context("failed to connect to OpenURI portal")?;
-    let options: HashMap<&str, Value<'_>> = HashMap::new();
+    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
+    if let Some(token) = activation_token.filter(|t| !t.is_empty()) {
+        options.insert("activation_token", Value::from(token));
+    }
     let method = if highlight_in_dir {
         "OpenDirectory"
     } else {
@@ -165,32 +175,37 @@ pub struct NotificationButton<'a> {
     pub action: &'a str,
 }
 
-/// Display a desktop notification via `org.freedesktop.portal.Notification` and wait up to `timeout`
-/// for the user to invoke the default click or one of `buttons`.
-pub async fn show_notification_and_wait(
-    bus: &Connection,
-    title: &str,
-    body: &str,
-    category: &str,
-    buttons: &[NotificationButton<'_>],
-    timeout: Duration,
-) -> Result<Option<String>> {
-    let proxy = Proxy::new(bus, PORTAL_BUS, PORTAL_PATH, NOTIFICATION_IFACE)
-        .await
-        .context("failed to connect to Notification portal")?;
-    let mut actions = proxy
-        .receive_signal("ActionInvoked")
-        .await
-        .context("failed to subscribe to Notification portal ActionInvoked")?;
+/// Payload for an XDG Portal desktop notification (`org.freedesktop.portal.Notification`).
+pub struct PortalNotification<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    pub category: &'a str,
+    pub priority: &'a str,
+    pub buttons: &'a [NotificationButton<'a>],
+}
 
+/// Create a D-Bus proxy for `org.freedesktop.portal.Notification`.
+pub async fn notification_proxy(bus: &Connection) -> Result<Proxy<'static>> {
+    Proxy::new(bus, PORTAL_BUS, PORTAL_PATH, NOTIFICATION_IFACE)
+        .await
+        .context("failed to connect to Notification portal")
+}
+
+/// Publish a desktop notification via `org.freedesktop.portal.Notification.AddNotification`,
+/// returning the portal notification ID used to match `ActionInvoked` or call `RemoveNotification`.
+pub async fn add_notification(proxy: &Proxy<'_>, spec: &PortalNotification<'_>) -> Result<String> {
     let id = next_token("hc_notify");
     let mut payload: HashMap<&str, Value<'_>> = HashMap::new();
-    payload.insert("title", Value::from(title));
-    payload.insert("body", Value::from(body));
-    payload.insert("category", Value::from(category));
+    payload.insert("title", Value::from(spec.title));
+    payload.insert("body", Value::from(spec.body));
+    payload.insert("category", Value::from(spec.category));
+    if !spec.priority.is_empty() {
+        payload.insert("priority", Value::from(spec.priority));
+    }
     payload.insert("default-action", Value::from("default"));
-    if !buttons.is_empty() {
-        let encoded: Vec<HashMap<&str, Value<'_>>> = buttons
+    if !spec.buttons.is_empty() {
+        let encoded: Vec<HashMap<&str, Value<'_>>> = spec
+            .buttons
             .iter()
             .map(|b| {
                 let mut m = HashMap::new();
@@ -206,24 +221,16 @@ pub async fn show_notification_and_wait(
         .call("AddNotification", &(id.as_str(), payload))
         .await
         .context("Notification portal AddNotification failed")?;
+    Ok(id)
+}
 
-    let chosen = tokio::time::timeout(timeout, async {
-        while let Some(msg) = actions.next().await {
-            if let Ok((event_id, action, _params)) = msg
-                .body()
-                .deserialize::<(String, String, Vec<OwnedValue>)>()
-                && event_id == id
-            {
-                return Some(action);
-            }
-        }
-        None
-    })
-    .await
-    .ok()
-    .flatten();
-
-    Ok(chosen)
+/// Dismiss a previously posted portal notification via `org.freedesktop.portal.Notification.RemoveNotification`.
+pub async fn remove_notification(proxy: &Proxy<'_>, id: &str) -> Result<()> {
+    let _: () = proxy
+        .call("RemoveNotification", &(id,))
+        .await
+        .with_context(|| format!("Notification portal RemoveNotification failed for {id}"))?;
+    Ok(())
 }
 
 #[cfg(test)]

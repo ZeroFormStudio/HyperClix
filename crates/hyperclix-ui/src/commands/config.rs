@@ -325,7 +325,7 @@ pub(crate) async fn open_dir(path: String) -> Result<(), String> {
     #[cfg(feature = "flatpak")]
     if hyperclix_ipc::flatpak::is_sandboxed()
         && let Ok(bus) = zbus::Connection::session().await
-        && hyperclix_ipc::flatpak::open_uri_fd(&bus, std::path::Path::new(trimmed), false)
+        && hyperclix_ipc::flatpak::open_uri_fd(&bus, std::path::Path::new(trimmed), false, None)
             .await
             .is_ok()
     {

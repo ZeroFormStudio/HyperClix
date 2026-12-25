@@ -6,7 +6,7 @@
   - XDG base/user directories: `directories` (centralized in `hyperclix_ipc::paths`)
   - Opening files, directories, and URLs: `open` (or `tauri-plugin-opener` in UI commands)
   - `file://` URI encoding: `url`
-  - Desktop notifications: `notify-rust` (`zbus` backend)
+  - Desktop notifications: pure `zbus` (`org.freedesktop.Notifications` / `org.freedesktop.portal.Notification`)
   - Systemd user unit control: pure `zbus` (`org.freedesktop.systemd1`)
 - Before adding custom code for standard OS/desktop functionality, check `Cargo.toml` / `Cargo.lock` and crates.io first.
 

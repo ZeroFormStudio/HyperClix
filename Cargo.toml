@@ -45,7 +45,6 @@ shellexpand = { version = "3", default-features = false, features = ["base-0", "
 open = "5"
 url = "2"
 mime_guess = "2"
-notify-rust = { version = "4", default-features = false, features = ["z"] }
 clap = { version = "4", features = ["derive"] }
 mdns-sd = "0.22"
 if-addrs = "0.15"

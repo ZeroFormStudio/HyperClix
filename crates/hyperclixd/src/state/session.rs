@@ -268,7 +268,7 @@ impl HyperClixDaemon {
             };
             if enabled {
                 crate::notify::spawn_files_received(
-                    self.bus.clone(),
+                    self.clone(),
                     locale,
                     live_name,
                     summary,

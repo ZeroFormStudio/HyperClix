@@ -143,5 +143,9 @@ async fn main() -> Result<()> {
     if let Some(hub) = hub {
         hub.shutdown().await;
     }
+    let notif_hub = daemon.state.lock().await.notification_hub.take();
+    if let Some(notif_hub) = notif_hub {
+        notif_hub.shutdown().await;
+    }
     Ok(())
 }

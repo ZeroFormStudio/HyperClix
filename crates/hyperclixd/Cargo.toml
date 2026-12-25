@@ -22,7 +22,6 @@ image.workspace = true
 ksni.workspace = true
 libc.workspace = true
 mime_guess.workspace = true
-notify-rust.workspace = true
 open.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

@@ -284,7 +284,7 @@ impl Tray for HyperClixTray {
                     this.runtime.spawn(async move {
                         let dir = daemon.state.lock().await.receive.borrow().dir.clone();
                         let _ = tokio::fs::create_dir_all(&dir).await;
-                        notify::open_path_on_host(&daemon.bus, &dir, false).await;
+                        notify::open_path_on_host(&daemon.bus, &dir, false, None).await;
                     });
                 }),
                 ..Default::default()
