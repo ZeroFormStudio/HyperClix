@@ -33,7 +33,9 @@ pub(super) async fn run_sink(
     );
     let caps = BTreeMap::from([
         ("wfd_audio_codecs", "LPCM 00000002 00".to_owned()),
-        ("wfd_audio_codecs_v2", "63 0 0 0 63".to_owned()),
+        // Bit 4 (1 << 4 = 16) advertises 16 kHz / 16-bit mono PCM for LPCM (index 0) and RAW (index 4),
+        // matching our mono voice pipeline so the peer does not select 2-channel stereo.
+        ("wfd_audio_codecs_v2", "16 0 0 0 16".to_owned()),
         ("wfd_video_formats", "none".to_owned()),
         (
             "wfd_client_rtp_ports",

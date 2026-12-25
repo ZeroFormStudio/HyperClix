@@ -9,6 +9,8 @@ pub const RELAY_SERVICE_VERSION: [u8; 4] = 1u32.to_le_bytes();
 
 /// Call state codes used in `update_call_state`.
 pub mod telecom_state {
+    pub const INITIALIZING: i32 = 0;
+    pub const NEW: i32 = 1;
     pub const RINGING: i32 = 2;
     pub const DIALING: i32 = 3;
     pub const ACTIVE: i32 = 4;

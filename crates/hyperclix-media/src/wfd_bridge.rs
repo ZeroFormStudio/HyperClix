@@ -64,7 +64,7 @@ impl WfdBridge {
         let mut sink = TokioUnixStream::from_std(peer_writer)
             .context("failed to register media socketpair")?;
         let rtsp = connect_tcp_bound(local_ip, peer, port, iface, Duration::from_secs(5)).await?;
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(local_ip, iface).await?;
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(local_ip, iface, false).await?;
         let control = BridgeControl::new();
         let (closed_tx, closed_rx) = watch::channel(false);
         tracing::info!(

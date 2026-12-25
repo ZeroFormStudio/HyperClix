@@ -48,7 +48,7 @@ impl CallAudioSink {
     ) -> Result<Self> {
         let rtsp =
             connect_tcp_bound(local_ip, peer_ip, peer_port, iface, Duration::from_secs(5)).await?;
-        let (rtp, rtcp, _rtp_port) = bind_rtp_rtcp_pair(local_ip, iface).await?;
+        let (rtp, rtcp, _rtp_port) = bind_rtp_rtcp_pair(local_ip, iface, false).await?;
         let task = tokio::spawn(async move {
             if let Err(err) = sink::run_sink(rtsp, rtp, rtcp, peer_ip, key).await {
                 tracing::warn!("[call-audio] sink ended with error: {err:#}");
