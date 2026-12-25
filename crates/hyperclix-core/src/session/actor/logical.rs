@@ -475,7 +475,7 @@ impl PhysicalActor {
     }
 
     pub(super) fn replace_own_device(&mut self, mut device: NetworkDevice) {
-        self.service_version = self.service_version.wrapping_add(1);
+        self.service_version = super::next_service_version();
         device.service_version = Some(self.service_version);
         self.own_device = device;
     }

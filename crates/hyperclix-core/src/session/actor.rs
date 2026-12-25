@@ -22,6 +22,7 @@ use openssl::pkey::{PKey, Public};
 use std::{
     collections::{BTreeMap, VecDeque},
     net::Ipv4Addr,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -178,7 +179,9 @@ impl PhysicalActor {
         commands: mpsc::Receiver<Command>,
         ready: oneshot::Sender<Result<()>>,
     ) -> Result<Self> {
-        let own_device = network_device(session.account(), &session.inner.options)?;
+        let mut own_device = network_device(session.account(), &session.inner.options)?;
+        let service_version = next_service_version();
+        own_device.service_version = Some(service_version);
         let (network_events, media_events) = mpsc::channel(32);
         let peer_type = session.inner.endpoint.device_type;
         let primary_route = (session.inner.endpoint.local_ip, session.inner.endpoint.ip);
@@ -195,7 +198,7 @@ impl PhysicalActor {
             physical_ready: false,
             ready: Some(ready),
             own_device,
-            service_version: 0,
+            service_version,
             clipboard_active: false,
             network_full: 0,
             media_events,
@@ -455,5 +458,36 @@ async fn recv_secondary(secondary: &mut Option<Box<dyn Link>>) -> Result<Vec<u8>
     match secondary {
         Some(transport) => transport.recv().await,
         None => std::future::pending().await,
+    }
+}
+
+/// Produce a strictly increasing 32-bit-safe `NetworkDevice.service_version` that also advances
+/// across daemon restarts, so peers with cached device records never discard fresh service syncs
+/// as stale.
+pub(super) fn next_service_version() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    const EPOCH_BASE_MS: u64 = 1_700_000_000_000;
+    let clock_seed = (epoch_ms().saturating_sub(EPOCH_BASE_MS) / 100).min(u32::MAX as u64);
+    let mut cur = NEXT.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_add(1).max(clock_seed).max(1);
+        match NEXT.compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn service_version_is_monotonic_and_fits_u32() {
+        let a = next_service_version();
+        let b = next_service_version();
+        assert!(a >= 1);
+        assert!(b > a);
+        assert!(b <= u32::MAX as u64);
     }
 }
