@@ -6,7 +6,12 @@ import { mergeDiscoveredDevices } from '../lib/deviceDiscovery';
 import { useI18n } from '../lib/i18n';
 import { WindowControls } from '../components/WindowControls';
 import { DeviceIcon } from '../components/DevicePicker';
-import { emptyRelayState, useAppStore } from '../store/appStore';
+import {
+  emptyRelayState,
+  resolveLanInterface,
+  resolveWifiInterface,
+  useAppStore,
+} from '../store/appStore';
 import { ConnectionSetupCards } from './dashboard/ConnectionSetupCards';
 import { NearbyDiscoveryCard } from './dashboard/NearbyDiscoveryCard';
 import { ConnectedSessionCard } from './dashboard/ConnectedSessionCard';
@@ -25,8 +30,6 @@ export function DashboardView() {
     dashboardMode,
     interfaces,
     wifiInterfaces,
-    selectedWifi,
-    selectedLanIp,
     bleDevices,
     lanDevices,
     scanning,
@@ -45,8 +48,6 @@ export function DashboardView() {
       dashboardMode: s.dashboardMode,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
-      selectedWifi: s.selectedWifi,
-      selectedLanIp: s.selectedLanIp,
       bleDevices: s.bleDevices,
       lanDevices: s.lanDevices,
       scanning: s.scanning,
@@ -86,6 +87,20 @@ export function DashboardView() {
 
   const sessionList = useMemo(() => Object.values(sessions), [sessions]);
   const activeSession = selectedDeviceId ? sessions[selectedDeviceId] ?? null : null;
+  const discovered = useMemo(
+    () => mergeDiscoveredDevices(lanDevices, bleDevices),
+    [lanDevices, bleDevices],
+  );
+  const selectedLanIp = useMemo(
+    () =>
+      resolveLanInterface(interfaces, config?.preferred_lan_iface, config?.preferred_lan_ip)
+        ?.address ?? '',
+    [interfaces, config?.preferred_lan_iface, config?.preferred_lan_ip],
+  );
+  const selectedWifi = useMemo(
+    () => resolveWifiInterface(wifiInterfaces, config?.preferred_wifi_iface),
+    [wifiInterfaces, config?.preferred_wifi_iface],
+  );
 
   if (!config) return null;
 
@@ -93,7 +108,6 @@ export function DashboardView() {
 
   // Discovery & Saved Devices view (always reachable to connect additional devices)
   if (dashboardMode === 'connect' || !activeSession) {
-    const discovered = mergeDiscoveredDevices(lanDevices, bleDevices);
     const savedDevices = activeAccount
       ? (config.known_devices ?? []).filter((d) => d.account_id === activeAccount.id)
       : [];
@@ -156,7 +170,7 @@ export function DashboardView() {
             }}
             onConnectBleP2p={(address) => void connectBleP2p(address)}
             onConnectBleLan={(address) => void connectBleLan(address)}
-            onConnectLan={(ip, port, _name, localIp) => void connectLan(ip, port, localIp)}
+            onConnectLan={(ip, port, localIp) => void connectLan(ip, port, localIp)}
             onConnectSavedDevice={(dev) => void connectSavedDevice(dev)}
             onToggleAutoConnect={toggleSavedDeviceAutoConnect}
             onForgetSavedDevice={forgetSavedDevice}
@@ -251,7 +265,6 @@ export function DashboardView() {
             ) : (
               <button
                 type="button"
-                disabled={upgrading}
                 onClick={() => void upgradeP2p(devId)}
                 className="ln-btn-sec px-2.5 py-1 text-xs"
               >
@@ -281,6 +294,7 @@ export function DashboardView() {
 
         {activeSession.supports_calling && (
           <CallQuickCard
+            key={devId}
             callingEnabled={activeSession.calling_enabled}
             hasActiveCall={Boolean(activeCall)}
             onToggleCalling={(enabled) => toggleCalling(devId, enabled)}

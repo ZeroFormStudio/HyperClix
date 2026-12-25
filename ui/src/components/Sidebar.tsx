@@ -17,22 +17,16 @@ import {
   Zap,
 } from 'lucide-react';
 import {
+  formatDeviceProfile,
   formatLinkBadge,
+  formatRelayTarget,
   type AccountSummary,
   type RelayStateDto,
   type SessionSummary,
 } from '../lib/api';
 import { useI18n } from '../lib/i18n';
+import type { NavTab } from '../store/appStore';
 import { DeviceIcon } from './DevicePicker';
-
-export type NavTab =
-  | 'dashboard'
-  | 'apps'
-  | 'files'
-  | 'clipboard'
-  | 'camera'
-  | 'settings'
-  | 'logs';
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -99,13 +93,7 @@ export function Sidebar({
   ];
 
   const activeRelay = selectedDeviceId ? relayByDevice[selectedDeviceId] : undefined;
-  const relayLabel =
-    activeRelay?.app?.name ||
-    (activeRelay?.content && 'Browser' in activeRelay.content
-      ? t('sidebar.relayBrowser')
-      : activeRelay?.content && 'Office' in activeRelay.content
-        ? t('sidebar.relayOffice')
-        : null);
+  const relayLabel = activeRelay?.enabled ? formatRelayTarget(activeRelay) : null;
 
   const activeAccountInUse = Boolean(
     activeAccount && sessions.some((s) => s.account_id === activeAccount.id),
@@ -171,7 +159,7 @@ export function Sidebar({
               <div className="space-y-0.5 max-h-44 overflow-y-auto">
                 {accounts.map((acc) => {
                   const isCurrent = activeAccount?.id === acc.id;
-                  const tag = acc.device_type === 4 ? 'PC (4)' : `OTHER (${acc.device_type})`;
+                  const tag = formatDeviceProfile(acc.device_type);
                   const regionTag = acc.region ? ` · ${acc.region.toUpperCase()}` : '';
                   return (
                     <button
@@ -301,12 +289,7 @@ export function Sidebar({
                 <button
                   key={s.device_id}
                   type="button"
-                  onClick={() => {
-                    onSelectDevice(s.device_id);
-                    if (activeTab === 'dashboard' && dashboardMode === 'connect') {
-                      onSelectTab('dashboard');
-                    }
-                  }}
+                  onClick={() => onSelectDevice(s.device_id)}
                   data-active={isSelected && !(activeTab === 'dashboard' && dashboardMode === 'connect')}
                   className="ln-nav justify-between"
                 >

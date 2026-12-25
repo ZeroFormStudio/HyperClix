@@ -15,7 +15,7 @@ interface TransferSettingsSectionProps {
   selectedWifi: string;
   onSelectLanIp: (ip: string) => void;
   onSelectWifi: (iface: string) => void;
-  onSaveConfig: (next: AppConfig) => void;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => void;
 }
 
 export function TransferSettingsSection({
@@ -27,7 +27,7 @@ export function TransferSettingsSection({
   selectedWifi,
   onSelectLanIp,
   onSelectWifi,
-  onSaveConfig,
+  onPatchConfig,
 }: TransferSettingsSectionProps) {
   const { t } = useI18n();
   const [receivedDirDraft, setReceivedDirDraft] = useState(config.received_dir || receivedDir);
@@ -38,8 +38,10 @@ export function TransferSettingsSection({
 
   const commitReceivedDir = () => {
     const trimmed = receivedDirDraft.trim();
+    const displayed = (config.received_dir || receivedDir).trim();
+    if (trimmed === displayed) return;
     if (trimmed !== config.received_dir) {
-      onSaveConfig({ ...config, received_dir: trimmed });
+      onPatchConfig((cur) => ({ ...cur, received_dir: trimmed }));
     }
   };
 
@@ -47,7 +49,7 @@ export function TransferSettingsSection({
     const picked = await openDialog({ directory: true, multiple: false });
     if (typeof picked === 'string') {
       setReceivedDirDraft(picked);
-      onSaveConfig({ ...config, received_dir: picked });
+      onPatchConfig((cur) => ({ ...cur, received_dir: picked }));
     }
   };
 
@@ -102,7 +104,9 @@ export function TransferSettingsSection({
           title={t('settings.receivedFlat')}
           description={t('settings.receivedFlatHint')}
           checked={config.received_flat}
-          onToggle={() => onSaveConfig({ ...config, received_flat: !config.received_flat })}
+          onToggle={() =>
+            onPatchConfig((cur) => ({ ...cur, received_flat: !cur.received_flat }))
+          }
         />
 
         <SettingToggleRow
@@ -110,7 +114,7 @@ export function TransferSettingsSection({
           description={t('settings.notifyOnReceiveHint')}
           checked={config.notify_on_receive}
           onToggle={() =>
-            onSaveConfig({ ...config, notify_on_receive: !config.notify_on_receive })
+            onPatchConfig((cur) => ({ ...cur, notify_on_receive: !cur.notify_on_receive }))
           }
         />
       </div>

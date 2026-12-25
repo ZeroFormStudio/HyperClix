@@ -1,6 +1,11 @@
+import { useMemo } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { WindowControls } from '../components/WindowControls';
-import { useAppStore } from '../store/appStore';
+import {
+  resolveLanInterface,
+  resolveWifiInterface,
+  useAppStore,
+} from '../store/appStore';
 import { useLiveStore } from '../store/liveStore';
 import { useI18n } from '../lib/i18n';
 import { GeneralSettingsSection } from './settings/GeneralSettingsSection';
@@ -19,8 +24,6 @@ export function SettingsView() {
     receivedDir,
     interfaces,
     wifiInterfaces,
-    selectedLanIp,
-    selectedWifi,
     versionInfo,
     restartingDaemon,
   } = useAppStore(
@@ -32,8 +35,6 @@ export function SettingsView() {
       receivedDir: s.receivedDir,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
-      selectedLanIp: s.selectedLanIp,
-      selectedWifi: s.selectedWifi,
       versionInfo: s.versionInfo,
       restartingDaemon: s.restartingDaemon,
     })),
@@ -42,12 +43,23 @@ export function SettingsView() {
     restartDaemon,
     selectLanIp,
     selectWifi,
-    saveConfig,
+    patchConfig,
     setAppWindowSize,
     resetAppWindowSizes,
     resetViewerPositions,
     setShowWizard,
   } = useAppStore.getState();
+
+  const selectedLanIp = useMemo(
+    () =>
+      resolveLanInterface(interfaces, config?.preferred_lan_iface, config?.preferred_lan_ip)
+        ?.address ?? '',
+    [interfaces, config?.preferred_lan_iface, config?.preferred_lan_ip],
+  );
+  const selectedWifi = useMemo(
+    () => resolveWifiInterface(wifiInterfaces, config?.preferred_wifi_iface),
+    [wifiInterfaces, config?.preferred_wifi_iface],
+  );
 
   if (!config) return null;
 
@@ -66,7 +78,7 @@ export function SettingsView() {
         <GeneralSettingsSection
           config={config}
           backgroundBlurSupported={backgroundBlurSupported}
-          onSaveConfig={(next) => void saveConfig(next)}
+          onPatchConfig={(updater) => void patchConfig(updater)}
         />
 
         <TransferSettingsSection
@@ -78,12 +90,12 @@ export function SettingsView() {
           selectedWifi={selectedWifi}
           onSelectLanIp={selectLanIp}
           onSelectWifi={selectWifi}
-          onSaveConfig={(next) => void saveConfig(next)}
+          onPatchConfig={(updater) => void patchConfig(updater)}
         />
 
         <MediaSettingsSection
           config={config}
-          onSaveConfig={(next) => void saveConfig(next)}
+          onPatchConfig={(updater) => void patchConfig(updater)}
           onResetViewerPositions={() => void resetViewerPositions()}
         />
 

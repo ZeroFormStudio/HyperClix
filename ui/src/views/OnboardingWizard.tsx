@@ -22,7 +22,7 @@ interface OnboardingWizardProps {
   activeAccount: AccountSummary | null;
   interfaces: InterfaceDto[];
   wifiInterfaces: string[];
-  onConfigChange: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => Promise<void>;
   onComplete: () => Promise<void>;
   onError: (msg: string) => void;
 }
@@ -33,7 +33,7 @@ export function OnboardingWizard({
   activeAccount,
   interfaces,
   wifiInterfaces,
-  onConfigChange,
+  onPatchConfig,
   onComplete,
   onError,
 }: OnboardingWizardProps) {
@@ -110,9 +110,14 @@ export function OnboardingWizard({
 
   useEffect(() => {
     if (!lanIp && interfaces.length > 0) {
-      setLanIp(interfaces[0].address);
+      const matched = resolveLanInterface(
+        interfaces,
+        config.preferred_lan_iface,
+        config.preferred_lan_ip,
+      );
+      if (matched) setLanIp(matched.address);
     }
-  }, [interfaces, lanIp]);
+  }, [config.preferred_lan_iface, config.preferred_lan_ip, interfaces, lanIp]);
 
   useEffect(() => {
     if (!wifiIface && wifiInterfaces.length > 0) {
@@ -121,15 +126,16 @@ export function OnboardingWizard({
   }, [wifiIface, wifiInterfaces]);
 
   const persistStep1 = async () => {
-    await onConfigChange({
-      ...config,
+    const matchedIface = interfaces.find((i) => i.address === lanIp)?.name ?? '';
+    await onPatchConfig((cur) => ({
+      ...cur,
       device_name: deviceName.trim() || 'Linux PC',
       received_dir: receivedDir.trim(),
-      preferred_lan_iface: interfaces.find((i) => i.address === lanIp)?.name ?? '',
+      preferred_lan_iface: matchedIface,
       preferred_lan_ip: lanIp,
       preferred_wifi_iface: wifiIface,
       theme,
-    });
+    }));
   };
 
   const handleNext = async () => {
@@ -181,10 +187,12 @@ export function OnboardingWizard({
               theme={theme}
               onThemeChange={(val) => {
                 setTheme(val);
-                void onConfigChange({ ...config, theme: val });
+                void onPatchConfig((cur) => ({ ...cur, theme: val }));
               }}
               language={config.language}
-              onLanguageChange={(val) => void onConfigChange({ ...config, language: val })}
+              onLanguageChange={(val) =>
+                void onPatchConfig((cur) => ({ ...cur, language: val }))
+              }
             />
           )}
 
@@ -209,7 +217,7 @@ export function OnboardingWizard({
             />
           )}
 
-          {step === 4 && <AutomationStep config={config} onConfigChange={onConfigChange} />}
+          {step === 4 && <AutomationStep config={config} onPatchConfig={onPatchConfig} />}
         </div>
 
         {/* Footer */}

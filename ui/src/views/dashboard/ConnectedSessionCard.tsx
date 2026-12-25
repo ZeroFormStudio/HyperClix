@@ -1,5 +1,11 @@
 import { ArrowRight, Globe } from 'lucide-react';
-import { formatRelayTarget, type AccountSummary, type RelayStateDto, type SessionSummary } from '../../lib/api';
+import {
+  formatDeviceProfile,
+  formatRelayTarget,
+  type AccountSummary,
+  type RelayStateDto,
+  type SessionSummary,
+} from '../../lib/api';
 import { DeviceIcon } from '../../components/DevicePicker';
 import { SettingToggleRow } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
@@ -33,7 +39,7 @@ export function ConnectedSessionCard({
               {t('dashboard.currentSession')}
             </span>
             <span className="text-[11px] font-mono tabular" style={{ color: 'var(--hc-text-subtle)' }}>
-              {activeAccount?.device_type === 4 ? 'PC (4)' : `OTHER (${activeAccount?.device_type ?? 4})`}
+              {formatDeviceProfile(activeAccount?.device_type)}
             </span>
           </div>
           <div className="grid grid-cols-2 gap-3 text-xs">

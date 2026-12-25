@@ -4,6 +4,7 @@ import { api, type LogEntryDto } from '../lib/api';
 import { Select } from '../components/Select';
 import { WindowControls } from '../components/WindowControls';
 import { useI18n } from '../lib/i18n';
+import { runAction } from '../store/liveStore';
 
 interface LogsViewProps {
   logs: LogEntryDto[];
@@ -78,7 +79,7 @@ export function LogsView({ logs, logLevel, onChangeLogLevel, onClear }: LogsView
     if (el) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [autoScroll, filtered.length]);
+  }, [autoScroll, filtered]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -108,8 +109,10 @@ export function LogsView({ logs, logLevel, onChangeLogLevel, onClear }: LogsView
   };
 
   const handleOpenLogsDir = async () => {
-    const dir = await api.getLogsDir();
-    await api.openDir(dir);
+    await runAction(async () => {
+      const dir = await api.getLogsDir();
+      await api.openDir(dir);
+    });
   };
 
   return (

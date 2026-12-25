@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type RefObject } from 'react';
+import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { api, type ViewerBootstrap } from '../../lib/api';
-import { useI18n } from '../../lib/i18n';
+import { translate } from '../../lib/i18n';
 import { didOrientationFlip, type Dimensions } from '../../lib/viewerGeometry';
 import { WebGlYuvRenderer } from '../../lib/webglYuv';
 import { useViewerAspect } from './useViewerAspect';
@@ -31,7 +32,6 @@ interface UseViewerStreamOptions {
 }
 
 export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStreamOptions) {
-  const { t } = useI18n();
   const rendererRef = useRef<WebGlYuvRenderer | null>(null);
 
   const [bootstrap, setBootstrap] = useState<ViewerBootstrap | null>(null);
@@ -56,6 +56,27 @@ export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStre
 
   const isScreen = bootstrap?.meta.kind === 'screen';
   const isAppWindow = Boolean(bootstrap?.is_app_window);
+
+  // Load preferred unmute volume and keep it synced with config updates.
+  useEffect(() => {
+    void api
+      .getConfig()
+      .then((cfg) => {
+        if (cfg.viewer_volume_bp > 0) {
+          lastGainBpRef.current = Math.max(1000, Math.min(10000, cfg.viewer_volume_bp));
+        }
+      })
+      .catch(() => {});
+    const unlistenPromise = listen<{ viewer_volume_bp?: number }>('config://updated', (event) => {
+      const bp = event.payload?.viewer_volume_bp;
+      if (typeof bp === 'number' && bp > 0) {
+        lastGainBpRef.current = Math.max(1000, Math.min(10000, bp));
+      }
+    });
+    return () => {
+      void unlistenPromise.then((fn) => fn());
+    };
+  }, []);
 
   // Track exact video stage CSS size (excluding dedicated top toolbar in normal mode).
   useEffect(() => {
@@ -153,7 +174,7 @@ export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStre
         ws.onerror = () => {
           if (!disposed) {
             hasErrorRef.current = true;
-            setFatalError(t('viewer.streamDisconnected'));
+            setFatalError(translate('viewer.streamDisconnected'));
           }
         };
       })
@@ -219,7 +240,6 @@ export function useViewerStream({ streamId, canvasRef, stageRef }: UseViewerStre
     hasFrame,
     stats,
     gainBp,
-    lastGainBpRef,
     isFullscreen,
     isFullscreenRef,
     setIsFullscreen,

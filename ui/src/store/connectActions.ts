@@ -77,11 +77,9 @@ export interface ConnectStoreDeps {
   getSelectedLanIp: () => string;
   getSelectedWifi: () => string;
   getConnectingTargets: () => Record<string, boolean>;
-  getSessions: () => Record<string, SessionSummary>;
   setConnecting: (targetKey: string, active: boolean) => void;
   onConnected: (session: SessionSummary, refreshLive: boolean) => Promise<void>;
   dismissReconnectPrompt: (deviceId: string) => void;
-  clearReconnectPrompts: () => void;
 }
 
 export function createConnectActions(deps: ConnectStoreDeps) {
@@ -218,17 +216,6 @@ export function createConnectActions(deps: ConnectStoreDeps) {
       deps.dismissReconnectPrompt(deviceId);
       void api.disconnect(deviceId).catch((err) => {
         manualDisconnectIds.delete(deviceId);
-        notify('error', String(err));
-      });
-    },
-
-    disconnectAll: () => {
-      for (const id of Object.keys(deps.getSessions())) {
-        manualDisconnectIds.add(id);
-      }
-      deps.clearReconnectPrompts();
-      void api.disconnectAll().catch((err) => {
-        manualDisconnectIds.clear();
         notify('error', String(err));
       });
     },

@@ -18,13 +18,21 @@ import {
 } from '../lib/api';
 import type { DiscoveredDevice } from '../lib/deviceDiscovery';
 import { translate } from '../lib/i18n';
-import type { NavTab } from '../components/Sidebar';
 import { runAction, useLiveStore } from './liveStore';
 import {
   createConnectActions,
   manualDisconnectIds,
   mergeKnownDevices,
 } from './connectActions';
+
+export type NavTab =
+  | 'dashboard'
+  | 'apps'
+  | 'files'
+  | 'clipboard'
+  | 'camera'
+  | 'settings'
+  | 'logs';
 
 export function resolveLanInterface(
   ifaces: InterfaceDto[],
@@ -36,6 +44,10 @@ export function resolveLanInterface(
     (preferredIp ? ifaces.find((i) => i.address === preferredIp) : undefined) ??
     ifaces[0]
   );
+}
+
+export function resolveWifiInterface(wifis: string[], preferredWifi?: string): string {
+  return preferredWifi && wifis.includes(preferredWifi) ? preferredWifi : wifis[0] ?? '';
 }
 
 export function emptyRelayState(deviceId = ''): RelayStateDto {
@@ -62,14 +74,13 @@ interface AppStore {
   selectedDeviceId: string | null;
   interfaces: InterfaceDto[];
   wifiInterfaces: string[];
-  selectedWifi: string;
-  selectedLanIp: string;
   bleDevices: BleDeviceDto[];
   lanDevices: DeviceEndpointDto[];
   scanning: boolean;
   connectingTargets: Record<string, boolean>;
   appsByDevice: Record<string, PhoneAppUiDto[]>;
   appsLoadingByDevice: Record<string, boolean>;
+  appsAttemptedByDevice: Record<string, boolean>;
   relayByDevice: Record<string, RelayStateDto>;
   callsByDevice: Record<string, ActiveCallDto>;
   clipboardHistory: ClipboardHistoryEntry[];
@@ -89,8 +100,6 @@ interface AppStore {
   selectDevice: (deviceId: string | null) => void;
   setInterfaces: (interfaces: InterfaceDto[]) => void;
   setWifiInterfaces: (wifiInterfaces: string[]) => void;
-  setSelectedWifi: (selectedWifi: string) => void;
-  setSelectedLanIp: (selectedLanIp: string) => void;
   setQrModalOpen: (qrModalOpen: boolean) => void;
   dismissReconnectPrompt: (deviceId: string) => void;
   setVersionInfo: (versionInfo: AppVersionInfo | null) => void;
@@ -114,7 +123,6 @@ interface AppStore {
   refreshLiveState: () => Promise<void>;
 
   patchConfig: (updater: (cur: AppConfig) => AppConfig) => Promise<void>;
-  saveConfig: (next: AppConfig) => Promise<void>;
   selectWifi: (iface: string) => void;
   selectLanIp: (ip: string) => void;
   toggleSavedDeviceAutoConnect: (deviceId: string) => void;
@@ -129,7 +137,13 @@ interface AppStore {
   openReceivedDir: () => void;
   toggleClipboard: (deviceId: string, enabled: boolean) => void;
   sendClipboardText: (deviceId: string, text: string) => void;
-  openCamera: (deviceId: string, cameraId: number, width: number, height: number) => void;
+  openCamera: (
+    deviceId: string,
+    cameraId: number,
+    width: number,
+    height: number,
+    virtualCameraName?: string,
+  ) => void;
   setAppWindowSize: (key: string, width: number | null, height: number | null) => Promise<void>;
   resetAppWindowSizes: () => Promise<void>;
   resetViewerPositions: () => Promise<void>;
@@ -147,7 +161,6 @@ interface AppStore {
   connectSavedDevice: (saved: SavedDeviceConfig) => Promise<void>;
   upgradeP2p: (deviceId: string) => Promise<void>;
   disconnect: (deviceId: string) => void;
-  disconnectAll: () => void;
 }
 
 const notify = (kind: 'info' | 'error', text: string) => useLiveStore.getState().notify(kind, text);
@@ -157,8 +170,16 @@ const notify = (kind: 'info' | 'error', text: string) => useLiveStore.getState()
 let configSaveQueue: Promise<void> = Promise.resolve();
 
 export const useAppStore = create<AppStore>((set, get) => {
-  const persistConfig = (buildNext: (cur: AppConfig | null) => AppConfig | null): Promise<void> => {
+  const enqueueConfigTask = (work: () => Promise<unknown>): Promise<void> => {
     const task = configSaveQueue.then(async () => {
+      await work();
+    });
+    configSaveQueue = task.catch(() => {});
+    return task;
+  };
+
+  const persistConfig = (buildNext: (cur: AppConfig | null) => AppConfig | null): Promise<void> =>
+    enqueueConfigTask(async () => {
       const cur = get().config;
       const next = buildNext(cur);
       if (!next) return;
@@ -177,8 +198,18 @@ export const useAppStore = create<AppStore>((set, get) => {
         },
       );
     });
-    configSaveQueue = task.catch(() => {});
-    return task;
+
+  const getEffectiveLanIp = () => {
+    const { interfaces, config } = get();
+    return (
+      resolveLanInterface(interfaces, config?.preferred_lan_iface, config?.preferred_lan_ip)
+        ?.address ?? ''
+    );
+  };
+
+  const getEffectiveWifi = () => {
+    const { wifiInterfaces, config } = get();
+    return resolveWifiInterface(wifiInterfaces, config?.preferred_wifi_iface);
   };
 
   const syncKnownDevices = (sessions: SessionSummary[]) => {
@@ -194,10 +225,9 @@ export const useAppStore = create<AppStore>((set, get) => {
 
   const connectActions = createConnectActions({
     getConfig: () => get().config,
-    getSelectedLanIp: () => get().selectedLanIp,
-    getSelectedWifi: () => get().selectedWifi,
+    getSelectedLanIp: getEffectiveLanIp,
+    getSelectedWifi: getEffectiveWifi,
     getConnectingTargets: () => get().connectingTargets,
-    getSessions: () => get().sessions,
     setConnecting: (targetKey, active) =>
       set((s) => {
         const next = { ...s.connectingTargets };
@@ -220,7 +250,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       syncKnownDevices([nextSession]);
     },
     dismissReconnectPrompt: (deviceId) => get().dismissReconnectPrompt(deviceId),
-    clearReconnectPrompts: () => set({ reconnectPrompts: {} }),
   });
 
   return {
@@ -236,14 +265,13 @@ export const useAppStore = create<AppStore>((set, get) => {
     selectedDeviceId: null,
     interfaces: [],
     wifiInterfaces: [],
-    selectedWifi: '',
-    selectedLanIp: '',
     bleDevices: [],
     lanDevices: [],
     scanning: false,
     connectingTargets: {},
     appsByDevice: {},
     appsLoadingByDevice: {},
+    appsAttemptedByDevice: {},
     relayByDevice: {},
     callsByDevice: {},
     clipboardHistory: [],
@@ -267,8 +295,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       })),
     setInterfaces: (interfaces) => set({ interfaces }),
     setWifiInterfaces: (wifiInterfaces) => set({ wifiInterfaces }),
-    setSelectedWifi: (selectedWifi) => set({ selectedWifi }),
-    setSelectedLanIp: (selectedLanIp) => set({ selectedLanIp }),
     setQrModalOpen: (qrModalOpen) => set({ qrModalOpen }),
     dismissReconnectPrompt: (deviceId) =>
       set((s) => {
@@ -287,6 +313,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
 
       const nextApps = { ...prev.appsByDevice };
+      const nextAppsLoading = { ...prev.appsLoadingByDevice };
+      const nextAppsAttempted = { ...prev.appsAttemptedByDevice };
       const nextRelay = { ...prev.relayByDevice };
       const nextCalls = { ...prev.callsByDevice };
       const nextPrompts = { ...prev.reconnectPrompts };
@@ -302,6 +330,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       for (const oldId of Object.keys(prev.sessions)) {
         if (!nextSessions[oldId]) {
           delete nextApps[oldId];
+          delete nextAppsLoading[oldId];
+          delete nextAppsAttempted[oldId];
           delete nextRelay[oldId];
           delete nextCalls[oldId];
           const wasManual = manualDisconnectIds.delete(oldId);
@@ -329,6 +359,8 @@ export const useAppStore = create<AppStore>((set, get) => {
         selectedDeviceId: nextSelected,
         dashboardMode: nextMode,
         appsByDevice: nextApps,
+        appsLoadingByDevice: nextAppsLoading,
+        appsAttemptedByDevice: nextAppsAttempted,
         relayByDevice: nextRelay,
         callsByDevice: nextCalls,
         reconnectPrompts: nextPrompts,
@@ -341,9 +373,12 @@ export const useAppStore = create<AppStore>((set, get) => {
           void api
             .getRelayState(s.device_id)
             .then((rs) => {
-              set((cur) => ({
-                relayByDevice: { ...cur.relayByDevice, [s.device_id]: rs },
-              }));
+              set((cur) => {
+                if (!cur.sessions[s.device_id]) return cur;
+                return {
+                  relayByDevice: { ...cur.relayByDevice, [s.device_id]: rs },
+                };
+              });
             })
             .catch(() => {});
         }
@@ -495,15 +530,12 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     patchConfig: (updater) => persistConfig((cur) => (cur ? updater(cur) : null)),
-    saveConfig: (next) => persistConfig(() => next),
 
     selectWifi: (iface) => {
-      set({ selectedWifi: iface });
       void get().patchConfig((cur) => ({ ...cur, preferred_wifi_iface: iface }));
     },
 
     selectLanIp: (ip) => {
-      set({ selectedLanIp: ip });
       const iface = get().interfaces.find((i) => i.address === ip);
       void get().patchConfig((cur) => ({
         ...cur,
@@ -541,17 +573,24 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (!get().sessions[deviceId]) return;
       set((s) => ({
         appsLoadingByDevice: { ...s.appsLoadingByDevice, [deviceId]: true },
+        appsAttemptedByDevice: { ...s.appsAttemptedByDevice, [deviceId]: true },
       }));
       await runAction(
         () => api.listApps(deviceId),
         (apps) =>
-          set((s) => ({
-            appsByDevice: { ...s.appsByDevice, [deviceId]: apps },
-          })),
+          set((s) => {
+            if (!s.sessions[deviceId]) return s;
+            return {
+              appsByDevice: { ...s.appsByDevice, [deviceId]: apps },
+            };
+          }),
       );
-      set((s) => ({
-        appsLoadingByDevice: { ...s.appsLoadingByDevice, [deviceId]: false },
-      }));
+      set((s) => {
+        if (!s.sessions[deviceId]) return s;
+        return {
+          appsLoadingByDevice: { ...s.appsLoadingByDevice, [deviceId]: false },
+        };
+      });
     },
 
     toggleRelay: (deviceId, enabled) => {
@@ -601,9 +640,10 @@ export const useAppStore = create<AppStore>((set, get) => {
       );
     },
 
-    openCamera: (deviceId, cameraId, width, height) => {
+    openCamera: (deviceId, cameraId, width, height, virtualCameraName) => {
       const cur = get().config;
       if (!cur) return;
+      const name = virtualCameraName?.trim() || cur.virtual_camera_name;
       void runAction(() =>
         api.openCameraViewer(
           deviceId,
@@ -611,37 +651,40 @@ export const useAppStore = create<AppStore>((set, get) => {
           width,
           height,
           cur.virtual_camera_enabled,
-          cur.virtual_camera_name,
+          name,
         ),
       );
     },
 
-    setAppWindowSize: async (key, width, height) => {
-      await runAction(
-        () => api.setAppWindowSize(key, width, height),
-        (config) => set({ config }),
-      );
-    },
+    setAppWindowSize: (key, width, height) =>
+      enqueueConfigTask(() =>
+        runAction(
+          () => api.setAppWindowSize(key, width, height),
+          (config) => set({ config }),
+        ),
+      ),
 
-    resetAppWindowSizes: async () => {
-      await runAction(
-        () => api.resetAppWindowSizes(),
-        (config) => {
-          set({ config });
-          notify('info', translate('app.toast.appSizesReset'));
-        },
-      );
-    },
+    resetAppWindowSizes: () =>
+      enqueueConfigTask(() =>
+        runAction(
+          () => api.resetAppWindowSizes(),
+          (config) => {
+            set({ config });
+            notify('info', translate('app.toast.appSizesReset'));
+          },
+        ),
+      ),
 
-    resetViewerPositions: async () => {
-      await runAction(
-        () => api.resetViewerPositions(),
-        (config) => {
-          set({ config });
-          notify('info', translate('app.toast.viewerPositionsReset'));
-        },
-      );
-    },
+    resetViewerPositions: () =>
+      enqueueConfigTask(() =>
+        runAction(
+          () => api.resetViewerPositions(),
+          (config) => {
+            set({ config });
+            notify('info', translate('app.toast.viewerPositionsReset'));
+          },
+        ),
+      ),
 
     restartDaemon: async () => {
       if (get().restartingDaemon) return;
@@ -660,13 +703,22 @@ export const useAppStore = create<AppStore>((set, get) => {
     },
 
     switchAccount: (id) => {
+      const prevIds = Object.keys(get().sessions);
+      for (const devId of prevIds) {
+        manualDisconnectIds.add(devId);
+      }
+      set({ reconnectPrompts: {} });
       void runAction(
         () => api.loadAccount(id),
         async () => {
           await get().refreshAccounts();
           await get().refreshLiveState().catch(() => {});
         },
-      );
+      ).catch(() => {
+        for (const devId of prevIds) {
+          manualDisconnectIds.delete(devId);
+        }
+      });
     },
 
     refreshCert: (id) => {
@@ -692,12 +744,15 @@ export const useAppStore = create<AppStore>((set, get) => {
     scan: async () => {
       set({ scanning: true });
       await runAction(async () => {
-        const { interfaces, selectedLanIp, config } = get();
+        const { interfaces, config } = get();
         const freshIfaces = await api.listInterfaces().catch(() => interfaces);
         const effectiveLanIp =
-          resolveLanInterface(freshIfaces, config?.preferred_lan_iface, selectedLanIp)?.address ??
-          '';
-        set({ interfaces: freshIfaces, selectedLanIp: effectiveLanIp });
+          resolveLanInterface(
+            freshIfaces,
+            config?.preferred_lan_iface,
+            config?.preferred_lan_ip,
+          )?.address ?? '';
+        set({ interfaces: freshIfaces });
         const [lanDevices, bleDevices] = await Promise.all([
           api.discoverLan(effectiveLanIp, 4).catch(() => [] as DeviceEndpointDto[]),
           api.scanBle(6).catch(() => [] as BleDeviceDto[]),

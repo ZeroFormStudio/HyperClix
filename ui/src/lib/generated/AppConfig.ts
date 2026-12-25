@@ -28,11 +28,11 @@ floating_viewer_window: boolean,
  */
 viewer_volume_bp: number, 
 /**
- * Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
+ * Last user-resized canvas dimensions keyed by `"<device_id>:<package>"` (with legacy `"<package>"` fallback).
  */
 app_window_sizes: Record<string, [number, number]>, 
 /**
- * Last viewer window logical positions keyed by viewer (`"desktop"`, `"camera"`, `"app:<pkg>"`).
+ * Last viewer window logical positions keyed by `"<device_id>:desktop"`, `"<device_id>:camera"`, or `"<device_id>:app:<pkg>"`.
  */
 viewer_window_positions: Record<string, [number, number]>, received_dir: string, received_flat: boolean, notify_on_receive: boolean, language: string, device_name: string, preferred_wifi_iface: string, preferred_lan_iface: string, preferred_lan_ip: string, auto_enable_clipboard: boolean, auto_enable_relay: boolean, auto_enable_calling: boolean, 
 /**
