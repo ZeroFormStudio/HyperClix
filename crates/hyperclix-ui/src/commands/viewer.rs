@@ -50,6 +50,7 @@ async fn launch_screen_viewer(
     stream: std::os::unix::net::UnixStream,
     window_key: &str,
     fallback_title: &str,
+    activation_token: Option<&str>,
 ) -> Result<ViewerBootstrap, String> {
     let cfg = state.config.lock().await.clone();
     let player = MediaPlayer::play_fd(
@@ -69,7 +70,7 @@ async fn launch_screen_viewer(
         meta.app_name.as_str()
     };
     let title = format_viewer_title(primary, &meta.device_name);
-    let (w, h) =
+    let video_size =
         viewer::preferred_screen_dims(meta.width, meta.height, meta.real_width, meta.real_height);
     let bootstrap = state.video.register(ViewerMeta::Screen(meta), player).await;
     viewer::launch_viewer_window(
@@ -78,8 +79,8 @@ async fn launch_screen_viewer(
         bootstrap,
         window_key,
         &title,
-        w,
-        h,
+        video_size,
+        activation_token,
     )
     .await
 }
@@ -87,6 +88,7 @@ async fn launch_screen_viewer(
 pub(crate) async fn open_desktop(
     app: &AppHandle,
     device_id: &str,
+    activation_token: Option<&str>,
 ) -> Result<ViewerBootstrap, String> {
     let state = app.state::<UiState>();
     let (meta, stream) = state
@@ -96,7 +98,16 @@ pub(crate) async fn open_desktop(
         .await
         .map_err(err_str)?;
     let window_key = format!("{}:desktop", meta.device_id);
-    launch_screen_viewer(app, &state, meta, stream, &window_key, "Screen").await
+    launch_screen_viewer(
+        app,
+        &state,
+        meta,
+        stream,
+        &window_key,
+        "Screen",
+        activation_token,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -104,7 +115,7 @@ pub(crate) async fn open_desktop_viewer(
     app: AppHandle,
     device_id: String,
 ) -> Result<ViewerBootstrap, String> {
-    open_desktop(&app, &device_id).await
+    open_desktop(&app, &device_id, None).await
 }
 
 #[tauri::command]
@@ -120,7 +131,7 @@ pub(crate) async fn attach_screen_viewer(
         .await
         .map_err(err_str)?;
     let window_key = format!("{}:desktop", meta.device_id);
-    launch_screen_viewer(&app, &state, meta, stream, &window_key, "App").await
+    launch_screen_viewer(&app, &state, meta, stream, &window_key, "App", None).await
 }
 
 #[tauri::command]
@@ -146,7 +157,7 @@ pub(crate) async fn open_app_viewer(
         .await
         .map_err(err_str)?;
     let window_key = format!("{}:app:{package}", meta.device_id);
-    launch_screen_viewer(&app, &state, meta, stream, &window_key, &package).await
+    launch_screen_viewer(&app, &state, meta, stream, &window_key, &package, None).await
 }
 
 #[tauri::command]
@@ -184,7 +195,7 @@ pub(crate) async fn open_camera_viewer(
             hw_decode,
         },
     );
-    let (w, h) = (meta.width, meta.height);
+    let video_size = (meta.width, meta.height);
     let window_key = format!("{}:camera", meta.device_id);
     let title = format_viewer_title("Camera", &meta.device_name);
     let bootstrap = state.video.register(ViewerMeta::Camera(meta), player).await;
@@ -194,8 +205,8 @@ pub(crate) async fn open_camera_viewer(
         bootstrap,
         &window_key,
         &title,
-        w,
-        h,
+        video_size,
+        None,
     )
     .await
 }

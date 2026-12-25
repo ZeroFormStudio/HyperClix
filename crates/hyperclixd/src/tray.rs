@@ -79,8 +79,11 @@ impl HyperClixTray {
 
     fn spawn_ui(&self, action: String) {
         let daemon = self.daemon.clone();
+        let token = take_activation_token();
         self.runtime.spawn(async move {
-            daemon.launch_or_activate_ui(&action).await;
+            daemon
+                .launch_or_activate_ui(&action, token.as_deref())
+                .await;
         });
     }
 
@@ -207,7 +210,11 @@ impl Tray for HyperClixTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        vec![render_tray_icon(!self.sessions.is_empty())]
+        let connected = !self.sessions.is_empty();
+        vec![
+            render_tray_icon(32, connected),
+            render_tray_icon(64, connected),
+        ]
     }
 
     fn tool_tip(&self) -> ToolTip {
@@ -281,10 +288,11 @@ impl Tray for HyperClixTray {
                 label: self.t("tray.openReceived").into(),
                 activate: Box::new(|this: &mut Self| {
                     let daemon = this.daemon.clone();
+                    let token = take_activation_token();
                     this.runtime.spawn(async move {
                         let dir = daemon.state.lock().await.receive.borrow().dir.clone();
                         let _ = tokio::fs::create_dir_all(&dir).await;
-                        notify::open_path_on_host(&daemon.bus, &dir, false, None).await;
+                        notify::open_path_on_host(&daemon.bus, &dir, false, token.as_deref()).await;
                     });
                 }),
                 ..Default::default()
@@ -318,68 +326,89 @@ impl Tray for HyperClixTray {
     }
 }
 
-/// Render a high-contrast 32x32 ARGB32 smartphone + status dot icon visible on both
-/// light (e.g. KDE Breeze Light) and dark panels without external assets.
-fn render_tray_icon(connected: bool) -> Icon {
-    const SIZE: i32 = 32;
-    let mut data = vec![0u8; (SIZE * SIZE * 4) as usize];
-    let set_px = |buf: &mut [u8], x: i32, y: i32, a: u8, r: u8, g: u8, b: u8| {
-        if (0..SIZE).contains(&x) && (0..SIZE).contains(&y) {
-            let idx = ((y * SIZE + x) * 4) as usize;
-            buf[idx] = a;
-            buf[idx + 1] = r;
-            buf[idx + 2] = g;
-            buf[idx + 3] = b;
+/// Capture the `xdg-activation-v1` token supplied by the SNI tray host for the current click.
+/// Must be called synchronously inside the `ksni` callback before spawning async tasks.
+fn take_activation_token() -> Option<String> {
+    let token = ksni::current_xdg_activation_token()
+        .or_else(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            ksni::current_xdg_activation_token()
+        })
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty());
+    tracing::debug!(
+        "[tray] xdg activation token {}",
+        if token.is_some() {
+            "received"
+        } else {
+            "absent"
         }
+    );
+    token
+}
+
+/// Signed distance from `(px, py)` to a rounded rectangle centered at `(cx, cy)`.
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r);
+    let qy = (py - cy).abs() - (hy - r);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+/// Render an anti-aliased ARGB32 outline smartphone + status dot icon (matching the UI's
+/// Lucide `Smartphone` geometry) visible on both light and dark panels without external assets.
+fn render_tray_icon(size: i32, connected: bool) -> Icon {
+    const STROKE_W: f32 = 1.85;
+    const STROKE_RGB: (f32, f32, f32) = (120.0, 128.0, 140.0); // Neutral slate #78808C
+    const DOT_CX: f32 = 18.8;
+    const DOT_CY: f32 = 19.2;
+    const DOT_R: f32 = 3.0;
+    const CUTOUT_R: f32 = DOT_R + 1.15;
+
+    let dot_rgb = if connected {
+        (46.0_f32, 204.0_f32, 113.0_f32) // Vivid emerald #2ECC71
+    } else {
+        (156.0_f32, 163.0_f32, 175.0_f32) // Muted slate #9CA3AF
     };
 
-    // Solid dark-slate smartphone chassis (#1E232B) with crisp light rim (#E8EAED)
-    // and inner screen (#313A49) so it pops cleanly on both white and black panels.
-    for y in 2..=29 {
-        for x in 7..=24 {
-            let corner = (x == 7 || x == 24) && (y == 2 || y == 29);
-            if corner {
+    let px_unit = 24.0 / size as f32;
+    let mut data = vec![0u8; (size * size * 4) as usize];
+
+    for y in 0..size {
+        let py = (y as f32 + 0.5) * px_unit;
+        for x in 0..size {
+            let px = (x as f32 + 0.5) * px_unit;
+
+            // Lucide Smartphone: rect(x=5, y=2, w=14, h=20, rx=2.2) + home dot at (12, 18)
+            let d_box = sd_rounded_box(px, py, 12.0, 12.0, 7.0, 10.0, 2.2).abs() - STROKE_W * 0.5;
+            let d_home = (px - 12.0).hypot(py - 18.0) - STROKE_W * 0.56;
+            let d_phone = d_box.min(d_home);
+
+            let dist_to_dot = (px - DOT_CX).hypot(py - DOT_CY);
+            let a_dot = (0.5 - (dist_to_dot - DOT_R) / px_unit).clamp(0.0, 1.0);
+            let cut_mask = (0.5 + (dist_to_dot - CUTOUT_R) / px_unit).clamp(0.0, 1.0);
+            let a_phone = (0.5 - d_phone / px_unit).clamp(0.0, 1.0) * cut_mask;
+
+            let out_a = a_dot + a_phone * (1.0 - a_dot);
+            if out_a <= 0.0 {
                 continue;
             }
-            let on_rim = x == 7 || x == 24 || y == 2 || y == 29;
-            let on_bezel = x == 8 || x == 23 || y == 3 || y == 4 || y == 27 || y == 28;
-            if on_rim {
-                set_px(&mut data, x, y, 225, 232, 234, 237);
-            } else if on_bezel {
-                set_px(&mut data, x, y, 255, 30, 35, 43);
-            } else {
-                set_px(&mut data, x, y, 255, 49, 58, 73);
-            }
-        }
-    }
-    // Top speaker notch & bottom home gesture bar
-    for x in 13..=18 {
-        set_px(&mut data, x, 6, 200, 175, 184, 198);
-        set_px(&mut data, x, 24, 245, 240, 242, 245);
-    }
+            let inv_a = 1.0 / out_a;
+            let rem = a_phone * (1.0 - a_dot);
+            let r = (dot_rgb.0 * a_dot + STROKE_RGB.0 * rem) * inv_a;
+            let g = (dot_rgb.1 * a_dot + STROKE_RGB.1 * rem) * inv_a;
+            let b = (dot_rgb.2 * a_dot + STROKE_RGB.2 * rem) * inv_a;
 
-    // Status indicator dot in bottom-right corner (center 24, 24, radius 4.5)
-    let (dr, dg, db) = if connected {
-        (46u8, 204u8, 113u8) // Vivid emerald #2ECC71
-    } else {
-        (156u8, 163u8, 175u8) // Medium slate #9CA3AF
-    };
-    for y in 18..=30 {
-        for x in 18..=30 {
-            let dx = x - 24;
-            let dy = y - 24;
-            let d2 = dx * dx + dy * dy;
-            if d2 <= 16 {
-                set_px(&mut data, x, y, 255, dr, dg, db);
-            } else if d2 <= 28 {
-                set_px(&mut data, x, y, 255, 24, 28, 35);
-            }
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = (out_a * 255.0).round() as u8;
+            data[idx + 1] = r.round() as u8;
+            data[idx + 2] = g.round() as u8;
+            data[idx + 3] = b.round() as u8;
         }
     }
 
     Icon {
-        width: SIZE,
-        height: SIZE,
+        width: size,
+        height: size,
         data,
     }
 }
