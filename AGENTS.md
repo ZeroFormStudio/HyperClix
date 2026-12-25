@@ -29,3 +29,12 @@
 ## 5. Clean-Room Comments & Documentation
 - **Forbidden**: Including reverse-engineered or decompiled details in code comments, docstrings, error messages, commit messages, or repository docs — such as vendor proprietary class/method/symbol names, JNI/binary names, disassembly offsets, or APK/SO filenames.
 - Describe only wire-level protocol semantics, open standards (e.g. RFC 3550, MPEG-TS, WFD RTSP/RTP, AES-128-ECB, D-Bus), and HyperClix's own architecture and behavior.
+
+## 6. Code Reuse (Hard Constraints)
+- **Search before writing**: Before adding any new function, method, trait, or helper, search the entire workspace (including shared crates) for an existing implementation with the same or similar responsibility.
+- **No parallel reinvention**: Do not copy and rename to create a parallel implementation (e.g. `*_v2`, `*_helper`, `*_for_*`) merely because an existing method lacks a parameter, has a slightly different return type, or lives in another module. Strict priority order:
+  1. Call the existing implementation directly.
+  2. Reasonably extend or adjust the existing method's signature or visibility to make it reusable.
+  3. Create a new method only when no existing code matches the responsibility.
+- **Justify every new addition**: In the final report, list all newly added functions/methods separately with a one-sentence justification for why existing implementations could not be reused or extended. If you find redundant implementations worth merging along the way, ask for confirmation before consolidating them.
+- **Handling legacy duplication**: When encountering pre-existing duplicated code (such as existing `*_for_*` parallel methods or copy-pasted blocks): if it lies directly on the mandatory edit path with minimal merge risk, propose merging it in the plan; if it is outside the current task scope, **do not refactor it opportunistically** — simply list `file_path:line` at the end of the final report for the cleanup backlog.
