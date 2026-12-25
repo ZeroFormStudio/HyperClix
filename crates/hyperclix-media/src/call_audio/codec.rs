@@ -147,10 +147,10 @@ impl AudioTsMuxer {
         packetize_pes(PID_AUDIO, &mut self.audio_cc, &pes, &mut ts_packets);
 
         let rtp_ts = ((pts_us.saturating_mul(90)) / 1000) as u32;
-        let chunks: Vec<&[[u8; TS_PACKET_LEN]]> = ts_packets.chunks(7).collect();
-        let last_idx = chunks.len().saturating_sub(1);
-        let mut rtp_packets = Vec::with_capacity(chunks.len());
-        for (idx, chunk) in chunks.into_iter().enumerate() {
+        let chunk_count = ts_packets.len().div_ceil(7);
+        let last_idx = chunk_count.saturating_sub(1);
+        let mut rtp_packets = Vec::with_capacity(chunk_count);
+        for (idx, chunk) in ts_packets.chunks(7).enumerate() {
             let mut pkt = Vec::with_capacity(12 + chunk.len() * TS_PACKET_LEN);
             // Set the RTP Marker bit (M=1) on the final packet of each audio frame
             // so the peer signals packet availability and flushes the PES unit immediately.
@@ -194,53 +194,68 @@ impl Default for AudioTsDemuxer {
 
 impl AudioTsDemuxer {
     pub fn feed_rtp_payload(&mut self, payload: &[u8]) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        if self.pending_ts.is_empty() && payload.len().is_multiple_of(TS_PACKET_LEN) {
+            for ts in payload.as_chunks::<TS_PACKET_LEN>().0 {
+                self.process_ts_packet(ts, &mut out);
+            }
+            return out;
+        }
         self.pending_ts.extend_from_slice(payload);
         let aligned = (self.pending_ts.len() / TS_PACKET_LEN) * TS_PACKET_LEN;
-        let packets: Vec<u8> = self.pending_ts.drain(..aligned).collect();
-        let mut out = Vec::new();
-        for ts in packets.as_chunks::<TS_PACKET_LEN>().0 {
-            if ts[0] != TS_SYNC || ts[1] & 0x80 != 0 {
-                continue;
-            }
-            let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
-            let pusi = ts[1] & 0x40 != 0;
-            if ts[3] & 0x10 == 0 {
-                continue;
-            }
-            let off = if ts[3] & 0x20 != 0 {
-                5 + ts[4] as usize
-            } else {
-                4
-            };
-            if off >= TS_PACKET_LEN {
-                continue;
-            }
-            let data = &ts[off..];
-            if pid == PID_PMT && pusi {
-                if let Some(found) = parse_pmt_audio_pid(data) {
-                    self.audio_pid = found;
-                }
-                continue;
-            }
-            if pid != self.audio_pid {
-                continue;
-            }
-            if pusi {
-                self.flush_pes(&mut out);
-            }
-            if self.pes_buf.len() + data.len() <= 64 * 1024 {
-                self.pes_buf.extend_from_slice(data);
-            } else {
-                self.pes_buf.clear();
-            }
-            // Also flush immediately if PES length is known and complete (low latency!)
-            if let Some(expected) = complete_pes_len(&self.pes_buf)
-                && self.pes_buf.len() >= expected
-            {
-                self.flush_pes(&mut out);
-            }
+        let mut idx = 0;
+        while idx < aligned {
+            let ts: [u8; TS_PACKET_LEN] = self.pending_ts[idx..idx + TS_PACKET_LEN]
+                .try_into()
+                .unwrap();
+            self.process_ts_packet(&ts, &mut out);
+            idx += TS_PACKET_LEN;
         }
+        self.pending_ts.drain(..aligned);
         out
+    }
+
+    fn process_ts_packet(&mut self, ts: &[u8; TS_PACKET_LEN], out: &mut Vec<Vec<u8>>) {
+        if ts[0] != TS_SYNC || ts[1] & 0x80 != 0 {
+            return;
+        }
+        let pid = (((ts[1] & 0x1F) as u16) << 8) | ts[2] as u16;
+        let pusi = ts[1] & 0x40 != 0;
+        if ts[3] & 0x10 == 0 {
+            return;
+        }
+        let off = if ts[3] & 0x20 != 0 {
+            5 + ts[4] as usize
+        } else {
+            4
+        };
+        if off >= TS_PACKET_LEN {
+            return;
+        }
+        let data = &ts[off..];
+        if pid == PID_PMT && pusi {
+            if let Some(found) = parse_pmt_audio_pid(data) {
+                self.audio_pid = found;
+            }
+            return;
+        }
+        if pid != self.audio_pid {
+            return;
+        }
+        if pusi {
+            self.flush_pes(out);
+        }
+        if self.pes_buf.len() + data.len() <= 64 * 1024 {
+            self.pes_buf.extend_from_slice(data);
+        } else {
+            self.pes_buf.clear();
+        }
+        // Also flush immediately if PES length is known and complete (low latency!)
+        if let Some(expected) = complete_pes_len(&self.pes_buf)
+            && self.pes_buf.len() >= expected
+        {
+            self.flush_pes(out);
+        }
     }
 
     fn flush_pes(&mut self, out: &mut Vec<Vec<u8>>) {

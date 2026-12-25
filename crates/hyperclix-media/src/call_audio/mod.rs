@@ -8,7 +8,6 @@ mod source;
 use crate::{
     Result,
     net::bind_tcp_listener,
-    rtsp::rtsp_send,
     wfd::{bind_rtp_rtcp_pair, connect_tcp_bound},
 };
 use anyhow::Context;
@@ -18,7 +17,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
 };
-use tokio::{net::TcpStream, task::JoinHandle};
+use tokio::task::JoinHandle;
 
 struct TaskGuard(Option<JoinHandle<()>>);
 
@@ -49,7 +48,7 @@ impl CallAudioSink {
     ) -> Result<Self> {
         let rtsp =
             connect_tcp_bound(local_ip, peer_ip, peer_port, iface, Duration::from_secs(5)).await?;
-        let (rtp, rtcp, _rtp_port) = bind_rtp_rtcp_pair(iface).await?;
+        let (rtp, rtcp, _rtp_port) = bind_rtp_rtcp_pair(local_ip, iface).await?;
         let task = tokio::spawn(async move {
             if let Err(err) = sink::run_sink(rtsp, rtp, rtcp, peer_ip, key).await {
                 tracing::warn!("[call-audio] sink ended with error: {err:#}");
@@ -99,16 +98,4 @@ impl CallAudioSource {
     pub fn stop(&mut self) {
         self.task.stop();
     }
-}
-
-pub(super) async fn rtsp_ok(
-    socket: &mut TcpStream,
-    cseq: String,
-    extra: &[(&str, String)],
-    body: &str,
-) -> Result<()> {
-    let mut headers = Vec::with_capacity(extra.len() + 1);
-    headers.push(("CSeq", cseq));
-    headers.extend_from_slice(extra);
-    rtsp_send(socket, "RTSP/1.0 200 OK", &headers, body).await
 }

@@ -1,7 +1,7 @@
 //! Daemon-side WFD RTSP/RTP receiver forwarding raw compressed streams over a
 //! Unix `socketpair` (`OwnedFd` handed to frontends over Session D-Bus).
 use super::{
-    CameraFeed, Control,
+    BridgeControl, CameraFeed,
     wfd::{bind_rtp_rtcp_pair, connect_tcp_bound, wfd},
 };
 use crate::Result;
@@ -24,7 +24,7 @@ use tokio::{
 /// (MPEG-TS for screens or elementary H.264/HEVC for camera) into a Unix
 /// `socketpair` write half whose peer `OwnedFd` is handed to a UI over D-Bus.
 pub struct WfdBridge {
-    control: Arc<Control>,
+    control: Arc<BridgeControl>,
     closed_rx: watch::Receiver<bool>,
     network: Option<JoinHandle<()>>,
     writer: Option<JoinHandle<()>>,
@@ -64,8 +64,8 @@ impl WfdBridge {
         let mut sink = TokioUnixStream::from_std(peer_writer)
             .context("failed to register media socketpair")?;
         let rtsp = connect_tcp_bound(local_ip, peer, port, iface, Duration::from_secs(5)).await?;
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(iface).await?;
-        let control = Control::new();
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(local_ip, iface).await?;
+        let control = BridgeControl::new();
         let (closed_tx, closed_rx) = watch::channel(false);
         tracing::info!(
             "[media-bridge={:p}] RTSP={peer}:{port} (local={local_ip}) RTP={}:{rtp_port}",
@@ -79,7 +79,8 @@ impl WfdBridge {
             if let Err(e) = wfd(rtsp, rtp, rtcp, peer, camera, tx, c.clone()).await
                 && !c.stopped.load(Ordering::Acquire)
             {
-                c.fail(format!("RTSP/RTP: {e:#}"));
+                tracing::warn!("[media-bridge={:p}] RTSP/RTP error: {e:#}", Arc::as_ptr(&c));
+                c.stop();
             }
             closed_net.send_replace(true);
         });
@@ -168,8 +169,7 @@ impl WfdBridge {
     }
 
     pub async fn close(mut self) -> Result<()> {
-        self.control.stopped.store(true, Ordering::Release);
-        self.control.wake.notify_waiters();
+        self.control.stop();
         if let Some(mut task) = self.writer.take()
             && tokio::time::timeout(Duration::from_millis(200), &mut task)
                 .await
@@ -192,8 +192,7 @@ impl WfdBridge {
 
 impl Drop for WfdBridge {
     fn drop(&mut self) {
-        self.control.stopped.store(true, Ordering::Release);
-        self.control.wake.notify_waiters();
+        self.control.stop();
         if let Some(task) = self.writer.take() {
             task.abort();
         }

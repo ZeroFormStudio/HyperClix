@@ -21,11 +21,10 @@ use std::{
     sync::{
         Arc, Mutex, Once,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 static PW_AUDIO_INIT: Once = Once::new();
 static PW_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -41,7 +40,7 @@ struct PwStreamHandle {
 }
 
 impl PwStreamHandle {
-    fn spawn<F>(
+    async fn spawn<F>(
         thread_name: &str,
         stream_name: &'static str,
         node_name: &'static str,
@@ -54,36 +53,44 @@ impl PwStreamHandle {
     {
         PW_AUDIO_INIT.call_once(pw::init);
         let (quit_tx, quit_rx) = pw::channel::channel::<LoopCmd>();
-        let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let seq = PW_NODE_SEQ.fetch_add(1, Ordering::Relaxed);
         let unique_node_name = format!("{node_name}-{seq}");
         let thread = thread::Builder::new()
             .name(thread_name.into())
             .spawn(move || {
+                let mut ready_tx = Some(ready_tx);
                 if let Err(err) = run_pw_stream(
                     stream_name,
                     &unique_node_name,
                     category,
                     direction,
                     quit_rx,
-                    &ready_tx,
+                    &mut ready_tx,
                     move |stream| on_process(stream),
-                ) {
-                    let _ = ready_tx.send(Err(err));
+                ) && let Some(tx) = ready_tx.take()
+                {
+                    let _ = tx.send(Err(err));
                 }
             })
             .with_context(|| format!("spawn PipeWire thread {thread_name}"))?;
-        match ready_rx.recv() {
+        match ready_rx.await {
             Ok(Ok(())) => Ok(Self {
                 quit_tx,
                 thread: Some(thread),
             }),
             Ok(Err(err)) => {
-                let _ = thread.join();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = thread.join();
+                })
+                .await;
                 Err(err)
             }
             Err(_) => {
-                let _ = thread.join();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = thread.join();
+                })
+                .await;
                 Err(anyhow!("PipeWire thread {thread_name} exited unexpectedly"))
             }
         }
@@ -94,7 +101,13 @@ impl Drop for PwStreamHandle {
     fn drop(&mut self) {
         let _ = self.quit_tx.send(LoopCmd::Quit);
         if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn_blocking(move || {
+                    let _ = handle.join();
+                });
+            } else {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -106,7 +119,7 @@ pub struct CallAudioOutput {
 }
 
 impl CallAudioOutput {
-    pub fn start() -> Result<Self> {
+    pub async fn start() -> Result<Self> {
         let ring = Arc::new(Mutex::new(VecDeque::with_capacity(
             MAX_PLAYBACK_BUFFER_BYTES,
         )));
@@ -141,7 +154,8 @@ impl CallAudioOutput {
                 *chunk.stride_mut() = 2;
                 *chunk.size_mut() = written as u32;
             },
-        )?;
+        )
+        .await?;
         Ok(Self {
             ring,
             _handle: handle,
@@ -165,7 +179,7 @@ pub struct CallAudioInput {
 }
 
 impl CallAudioInput {
-    pub fn start(muted: Arc<AtomicBool>) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
+    pub async fn start(muted: Arc<AtomicBool>) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
         let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(32);
         let mut accum: Vec<u8> = Vec::with_capacity(CALL_FRAME_BYTES * 2);
         let handle = PwStreamHandle::spawn(
@@ -197,7 +211,8 @@ impl CallAudioInput {
                     let _ = frame_tx.try_send(frame);
                 }
             },
-        )?;
+        )
+        .await?;
         Ok((Self { _handle: handle }, frame_rx))
     }
 }
@@ -224,7 +239,7 @@ fn run_pw_stream<F>(
     category: &str,
     direction: Direction,
     quit_rx: pw::channel::Receiver<LoopCmd>,
-    ready_tx: &std_mpsc::SyncSender<Result<()>>,
+    ready_tx: &mut Option<oneshot::Sender<Result<()>>>,
     mut on_process: F,
 ) -> Result<()>
 where
@@ -263,7 +278,9 @@ where
         let _ = stream.disconnect();
         ml.quit();
     });
-    let _ = ready_tx.send(Ok(()));
+    if let Some(tx) = ready_tx.take() {
+        let _ = tx.send(Ok(()));
+    }
     mainloop.run();
     Ok(())
 }

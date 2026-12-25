@@ -1,13 +1,10 @@
 //! WFD RTSP/RTP Sink loop receiving remote caller audio.
+use super::codec::{AudioTsDemuxer, aes_ecb_decrypt};
 #[cfg(feature = "call-audio")]
 use super::pw_io::CallAudioOutput;
-use super::{
-    codec::{AudioTsDemuxer, aes_ecb_decrypt},
-    rtsp_ok,
-};
 use crate::{
     Result,
-    rtsp::{RtspMessage, parse_rtsp, rtsp_request},
+    rtsp::{RtspMessage, parse_rtsp, rtsp_ok, rtsp_request},
     wfd::rtp_payload,
 };
 use std::{
@@ -28,7 +25,7 @@ pub(super) async fn run_sink(
 ) -> Result<()> {
     let rtp_port = rtp.local_addr()?.port();
     #[cfg(feature = "call-audio")]
-    let output = CallAudioOutput::start()?;
+    let output = CallAudioOutput::start().await?;
     let mut demuxer = AudioTsDemuxer::default();
     let url = format!(
         "rtsp://{peer}:{}/wfd1.0/streamid=0",

@@ -3,15 +3,12 @@ pub type Result<T> = anyhow::Result<T>;
 
 #[cfg(feature = "decode")]
 use std::collections::VecDeque;
-#[cfg(feature = "decode")]
-use std::sync::atomic::AtomicU32;
-use std::{
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Instant,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
+#[cfg(feature = "decode")]
+use std::sync::{Mutex, atomic::AtomicU32};
 use tokio::sync::Notify;
 #[cfg(feature = "decode")]
 use tokio::task::JoinHandle;
@@ -44,17 +41,15 @@ pub enum VideoPixelFormat {
 
 /// Byte length of the binary WebSocket frame header preceding packed planar pixel data:
 /// `[width: u32 LE][height: u32 LE][format: u8][flags: u8][pad: u16][pts: f64 LE]`.
-pub const VIDEO_PACKET_HEADER_LEN: usize = 20;
+#[cfg(feature = "decode")]
+pub(crate) const VIDEO_PACKET_HEADER_LEN: usize = 20;
 
+#[cfg(feature = "decode")]
 pub struct VideoFrame {
-    pub width: u32,
-    pub height: u32,
-    pub format: VideoPixelFormat,
-    pub full_range: bool,
     /// Ready-to-send binary frame packet: `VIDEO_PACKET_HEADER_LEN`-byte header + tightly packed planes.
     pub packet: Vec<u8>,
-    pub pts_seconds: f64,
-    pub decoded_at: Instant,
+    #[cfg(test)]
+    pub(crate) pts_seconds: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -98,6 +93,7 @@ pub const DEFAULT_VIRTUAL_CAMERA_NAME: &str = "HyperClix Camera";
 pub struct PlaybackOptions {
     pub audio: bool,
     pub audio_device: String,
+    pub prefer_pulse: bool,
     pub virtual_camera: Option<String>,
     pub hw_decode: bool,
 }
@@ -107,55 +103,32 @@ impl Default for PlaybackOptions {
         Self {
             audio: true,
             audio_device: "auto".into(),
+            prefer_pulse: false,
             virtual_camera: None,
             hw_decode: true,
         }
     }
 }
 
-struct Shared {
-    #[cfg(feature = "decode")]
-    frames: VecDeque<VideoFrame>,
-    stats: MediaStats,
+/// Lifecycle & IDR keyframe control for the daemon-side `WfdBridge`.
+pub(crate) struct BridgeControl {
+    pub(crate) stopped: AtomicBool,
+    pub(crate) wake: Notify,
+    pub(crate) keyframe_requested: AtomicBool,
+    pub(crate) keyframe_wake: Notify,
 }
 
-pub(crate) struct Control {
-    stopped: AtomicBool,
-    #[cfg(feature = "decode")]
-    focus_muted: AtomicBool,
-    #[cfg(feature = "decode")]
-    gain_basis_points: AtomicU32,
-    wake: Notify,
-    keyframe_requested: AtomicBool,
-    keyframe_wake: Notify,
-    #[cfg(feature = "decode")]
-    recovering_video: AtomicBool,
-    shared: Mutex<Shared>,
-}
-
-impl Control {
-    fn new() -> Arc<Self> {
+impl BridgeControl {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             stopped: AtomicBool::new(false),
-            #[cfg(feature = "decode")]
-            focus_muted: AtomicBool::new(false),
-            #[cfg(feature = "decode")]
-            gain_basis_points: AtomicU32::new(0),
             wake: Notify::new(),
             keyframe_requested: AtomicBool::new(false),
             keyframe_wake: Notify::new(),
-            #[cfg(feature = "decode")]
-            recovering_video: AtomicBool::new(false),
-            shared: Mutex::new(Shared {
-                #[cfg(feature = "decode")]
-                frames: VecDeque::new(),
-                stats: MediaStats::default(),
-            }),
         })
     }
 
-    fn fail(&self, error: impl std::fmt::Display) {
-        self.shared.lock().unwrap().stats.error = Some(error.to_string());
+    pub(crate) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
         self.wake.notify_waiters();
     }
@@ -172,7 +145,48 @@ impl Control {
         }
     }
 
-    #[cfg(feature = "decode")]
+    pub(crate) fn request_keyframe(&self) {
+        self.keyframe_requested.store(true, Ordering::Release);
+        self.keyframe_wake.notify_one();
+    }
+}
+
+#[cfg(feature = "decode")]
+struct PlayerShared {
+    frames: VecDeque<VideoFrame>,
+    stats: MediaStats,
+}
+
+/// Playback state & statistics shared between the UI `MediaPlayer` and its decode/audio threads.
+#[cfg(feature = "decode")]
+pub(crate) struct PlayerControl {
+    stopped: AtomicBool,
+    focus_muted: AtomicBool,
+    gain_basis_points: AtomicU32,
+    recovering_video: AtomicBool,
+    shared: Mutex<PlayerShared>,
+}
+
+#[cfg(feature = "decode")]
+impl PlayerControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            stopped: AtomicBool::new(false),
+            focus_muted: AtomicBool::new(false),
+            gain_basis_points: AtomicU32::new(0),
+            recovering_video: AtomicBool::new(false),
+            shared: Mutex::new(PlayerShared {
+                frames: VecDeque::new(),
+                stats: MediaStats::default(),
+            }),
+        })
+    }
+
+    fn fail(&self, error: impl std::fmt::Display) {
+        self.shared.lock().unwrap().stats.error = Some(error.to_string());
+        self.stopped.store(true, Ordering::Release);
+    }
+
     fn audio_failed(&self, error: impl std::fmt::Display) {
         self.shared
             .lock()
@@ -182,17 +196,10 @@ impl Control {
             .get_or_insert_with(|| error.to_string());
     }
 
-    fn request_keyframe(&self) {
-        self.keyframe_requested.store(true, Ordering::Release);
-        self.keyframe_wake.notify_one();
-    }
-
-    #[cfg(feature = "decode")]
     fn recover_video(&self, reason: &str) {
         if !self.recovering_video.swap(true, Ordering::AcqRel) {
             self.shared.lock().unwrap().stats.waiting_for_video_keyframe = true;
             tracing::info!("[media={self:p}] waiting for video keyframe: {reason}");
-            self.request_keyframe();
         }
     }
 }
@@ -203,6 +210,6 @@ pub use wfd_bridge::WfdBridge;
 
 #[cfg(feature = "decode")]
 pub struct MediaPlayer {
-    pub(crate) control: Arc<Control>,
+    pub(crate) control: Arc<PlayerControl>,
     decoder: Mutex<Option<JoinHandle<()>>>,
 }

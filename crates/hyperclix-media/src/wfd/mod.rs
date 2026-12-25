@@ -1,6 +1,6 @@
 //! WFD RTSP/RTP client and RTP sequence diagnostics.
 use super::{
-    Control,
+    BridgeControl,
     rtsp::{parse_rtsp, rtsp_request, rtsp_send},
 };
 use crate::Result;
@@ -41,11 +41,14 @@ pub(crate) async fn connect_tcp_bound(
 /// Bind an adjacent `(RTP, RTCP = RTP + 1)` UDP socket pair, retrying
 /// if the companion port happens to be in use or at 65535.
 ///
-/// When `iface` is `Some(...)` (e.g. concurrent Wi-Fi Direct `hcp2pN`), pins both
-/// sockets with `SO_BINDTODEVICE` so RTP/RTCP never cross overlapping P2P subnets.
-/// When `iface` is `None` (LAN), wildcard binding keeps media reception working on
-/// hosts with several interfaces on the same subnet.
-pub(super) async fn bind_rtp_rtcp_pair(iface: Option<&str>) -> Result<(UdpSocket, UdpSocket, u16)> {
+/// Receive-only `rtp` stays wildcard-bound on LAN (`iface = None`) for multi-NIC hosts,
+/// and pins to `iface` on concurrent Wi-Fi Direct (`hcp2pN`). Outbound-capable `rtcp`
+/// always pins via `SO_BINDTODEVICE` (`iface` or `local_ip`'s interface) so TUN proxies
+/// never hijack Receiver Reports.
+pub(super) async fn bind_rtp_rtcp_pair(
+    local_ip: Ipv4Addr,
+    iface: Option<&str>,
+) -> Result<(UdpSocket, UdpSocket, u16)> {
     let mut last_err = None;
     for _ in 0..16 {
         let rtp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
@@ -56,7 +59,7 @@ pub(super) async fn bind_rtp_rtcp_pair(iface: Option<&str>) -> Result<(UdpSocket
         match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, rtcp_port)).await {
             Ok(rtcp) => {
                 crate::net::bind_device(&rtp, iface, Ipv4Addr::UNSPECIFIED);
-                crate::net::bind_device(&rtcp, iface, Ipv4Addr::UNSPECIFIED);
+                crate::net::bind_device(&rtcp, iface, local_ip);
                 socket2::SockRef::from(&rtp).set_recv_buffer_size(2 * 1024 * 1024)?;
                 return Ok((rtp, rtcp, rtp_port));
             }
@@ -75,7 +78,7 @@ pub(super) async fn wfd(
     peer: Ipv4Addr,
     camera: Option<crate::CameraFeed>,
     tx: mpsc::Sender<Vec<u8>>,
-    control: Arc<Control>,
+    control: Arc<BridgeControl>,
 ) -> Result<()> {
     let port = rtp.local_addr()?.port();
     let rtcp_port = rtcp.local_addr()?.port();
@@ -252,7 +255,9 @@ mod tests {
 
     #[tokio::test]
     async fn bind_rtp_rtcp_pair_binds_adjacent_wildcard_ports() {
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(None).await.unwrap();
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(Ipv4Addr::UNSPECIFIED, None)
+            .await
+            .unwrap();
         let rtp_addr = rtp.local_addr().unwrap();
         let rtcp_addr = rtcp.local_addr().unwrap();
         assert_eq!(rtp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));

@@ -20,15 +20,16 @@ use std::{
     io::Cursor,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 
-const NODE_NAME: &str = "hyperclix-camera";
+const NODE_NAME_PREFIX: &str = "hyperclix-camera";
 
 static PW_INIT: Once = Once::new();
+static PW_CAM_SEQ: AtomicU64 = AtomicU64::new(1);
 
 enum PwCommand {
     Frame,
@@ -166,12 +167,16 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
         .connect_rc(None)
         .context("connect to PipeWire daemon")?;
 
+    let node_name = format!(
+        "{NODE_NAME_PREFIX}-{}",
+        PW_CAM_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
     let props = properties! {
         *pw::keys::MEDIA_TYPE => "Video",
         *pw::keys::MEDIA_CATEGORY => "Source",
         *pw::keys::MEDIA_ROLE => "Camera",
         *pw::keys::MEDIA_CLASS => "Video/Source",
-        *pw::keys::NODE_NAME => NODE_NAME,
+        *pw::keys::NODE_NAME => node_name.as_str(),
         *pw::keys::NODE_DESCRIPTION => display_name.as_str(),
         *pw::keys::MEDIA_NAME => display_name.as_str(),
     };

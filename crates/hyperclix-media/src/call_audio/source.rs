@@ -1,14 +1,11 @@
 //! WFD RTSP/RTP Source loop streaming local microphone audio.
+use super::codec::{AudioTsMuxer, aes_ecb_encrypt};
 #[cfg(feature = "call-audio")]
 use super::pw_io::CallAudioInput;
-use super::{
-    codec::{AudioTsMuxer, aes_ecb_encrypt},
-    rtsp_ok,
-};
 use crate::{
     Result,
     net::bind_udp,
-    rtsp::{RtspMessage, parse_rtsp, rtsp_request, rtsp_send},
+    rtsp::{RtspMessage, parse_rtsp, rtsp_ok, rtsp_request, rtsp_send},
 };
 use anyhow::{Context, ensure};
 use std::{
@@ -252,7 +249,7 @@ async fn stream_mic_audio(
     buf: &mut Vec<u8>,
 ) -> Result<()> {
     #[cfg(feature = "call-audio")]
-    let (_input, mut pcm_rx) = CallAudioInput::start(mic_muted)?;
+    let (_input, mut pcm_rx) = CallAudioInput::start(mic_muted).await?;
     #[cfg(not(feature = "call-audio"))]
     let (_tx, mut pcm_rx) = {
         let _ = mic_muted;

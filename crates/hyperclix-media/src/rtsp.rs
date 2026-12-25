@@ -72,6 +72,18 @@ pub(super) async fn rtsp_send(
     socket.write_all(message.as_bytes()).await?;
     Ok(())
 }
+
+pub(crate) async fn rtsp_ok(
+    socket: &mut TcpStream,
+    cseq: String,
+    extra: &[(&str, String)],
+    body: &str,
+) -> Result<()> {
+    let mut headers = Vec::with_capacity(extra.len() + 1);
+    headers.push(("CSeq", cseq));
+    headers.extend_from_slice(extra);
+    rtsp_send(socket, "RTSP/1.0 200 OK", &headers, body).await
+}
 pub(super) async fn rtsp_request(
     socket: &mut TcpStream,
     sequence: &mut u32,

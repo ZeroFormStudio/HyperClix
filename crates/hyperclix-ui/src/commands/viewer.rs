@@ -2,13 +2,24 @@
 
 use super::{UiState, err_str, normalize_app_size};
 use crate::{
-    config, keymap,
+    keymap,
     video_server::{ViewerBootstrap, ViewerMeta},
     viewer,
 };
-use hyperclix_ipc::{ScreenInputDto, ScreenStreamMeta, events, stream_hints};
+use hyperclix_ipc::{ScreenInputDto, ScreenStreamMeta, stream_hints};
 use hyperclix_media::{MediaPlayer, PlaybackOptions};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Manager, State};
+
+fn prefer_pulse_audio() -> bool {
+    #[cfg(feature = "flatpak")]
+    {
+        hyperclix_ipc::flatpak::is_sandboxed()
+    }
+    #[cfg(not(feature = "flatpak"))]
+    {
+        false
+    }
+}
 
 fn format_viewer_title(primary: &str, device_name: &str) -> String {
     let dev = device_name.trim();
@@ -47,6 +58,7 @@ async fn launch_screen_viewer(
         PlaybackOptions {
             audio: cfg.audio_enabled,
             audio_device: cfg.audio_device,
+            prefer_pulse: prefer_pulse_audio(),
             virtual_camera: None,
             hw_decode: cfg.hw_decode_enabled,
         },
@@ -167,6 +179,7 @@ pub(crate) async fn open_camera_viewer(
         PlaybackOptions {
             audio: false,
             audio_device: "auto".into(),
+            prefer_pulse: false,
             virtual_camera,
             hw_decode,
         },
@@ -312,17 +325,22 @@ pub(crate) async fn set_screen_audio_active(
 /// Adjust software playback gain locally (`0..=10000`, `0` = muted); never syncs to phone.
 #[tauri::command]
 pub(crate) async fn set_viewer_volume(
+    app: AppHandle,
     state: State<'_, UiState>,
     stream_id: String,
     basis_points: u32,
 ) -> Result<u32, String> {
     let clamped = state.video.set_volume(&stream_id, basis_points).await;
     if clamped > 0 {
-        let mut cfg = state.config.lock().await;
-        if cfg.viewer_volume_bp != clamped {
-            cfg.viewer_volume_bp = clamped;
-            let _ = config::save_config(&cfg);
-        }
+        let _ = state
+            .update_config(&app, |cfg| {
+                if cfg.viewer_volume_bp == clamped {
+                    return false;
+                }
+                cfg.viewer_volume_bp = clamped;
+                true
+            })
+            .await;
     }
     Ok(clamped)
 }
@@ -351,19 +369,15 @@ pub(crate) async fn resize_app_screen(
         } else {
             format!("{}:{package}", device_id.trim())
         };
-        let updated = {
-            let mut cfg = state.config.lock().await;
-            if cfg.app_window_sizes.get(&key) != Some(&(w, h)) {
+        let _ = state
+            .update_config(&app, |cfg| {
+                if cfg.app_window_sizes.get(&key) == Some(&(w, h)) {
+                    return false;
+                }
                 cfg.app_window_sizes.insert(key, (w, h));
-                let _ = config::save_config(&cfg);
-                Some(cfg.clone())
-            } else {
-                None
-            }
-        };
-        if let Some(cfg) = updated {
-            let _ = app.emit(events::CONFIG_UPDATED, &cfg);
-        }
+                true
+            })
+            .await;
     }
     Ok(())
 }

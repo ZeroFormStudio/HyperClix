@@ -1,6 +1,6 @@
 //! WFD RTSP/RTP message handling and capability advertisement.
-use super::super::rtsp::{rtsp_request, rtsp_send};
-use super::Control;
+use super::super::rtsp::{rtsp_ok, rtsp_request};
+use super::BridgeControl;
 use crate::Result;
 use anyhow::{Context, ensure};
 use std::{
@@ -102,7 +102,7 @@ pub(super) struct RtpState {
     camera_skipped_chunks: u32,
     first_rtp_logged: bool,
     dropped_non_ts_logged: bool,
-    control: Arc<Control>,
+    control: Arc<BridgeControl>,
     tx: mpsc::Sender<Vec<u8>>,
     sequence: RtpSequence,
     last_idr_request: Option<Instant>,
@@ -111,7 +111,7 @@ pub(super) struct RtpState {
 impl RtpState {
     pub(super) fn new(
         camera: Option<crate::CameraFeed>,
-        control: Arc<Control>,
+        control: Arc<BridgeControl>,
         tx: mpsc::Sender<Vec<u8>>,
     ) -> Self {
         Self {
@@ -240,7 +240,7 @@ pub(super) struct RtspState {
     pub(super) session: Option<String>,
     options_sent: bool,
     setup_sent: bool,
-    control: Arc<Control>,
+    control: Arc<BridgeControl>,
 }
 
 impl RtspState {
@@ -249,7 +249,7 @@ impl RtspState {
         port: u16,
         rtcp_port: u16,
         url: String,
-        control: Arc<Control>,
+        control: Arc<BridgeControl>,
     ) -> Self {
         Self {
             caps,
@@ -277,11 +277,8 @@ impl RtspState {
                 .get("cseq")
                 .and_then(|v| v.parse::<u32>().ok())
                 .unwrap_or(0);
-            if self
-                .sent
-                .get(&cseq)
-                .is_some_and(|method| method == "SET_PARAMETER")
-            {
+            let method = self.sent.remove(&cseq);
+            if method.as_deref() == Some("SET_PARAMETER") {
                 tracing::info!(
                     "[media={:p}] RTSP keyframe response: cseq={cseq} status={status}",
                     Arc::as_ptr(&self.control)
@@ -289,52 +286,57 @@ impl RtspState {
                 return Ok(()); // Optional IDR rejection does not close a playing stream.
             }
             ensure!(status == "200", "RTSP rejected: {}", message.start);
-            if self.sent.get(&cseq).is_some_and(|v| v == "SETUP") {
-                self.session = Some(
-                    message
-                        .headers
-                        .get("session")
-                        .context("RTSP SETUP omitted Session")?
-                        .split(';')
-                        .next()
-                        .unwrap()
-                        .to_string(),
-                );
-                rtsp_request(
-                    socket,
-                    &mut self.sequence,
-                    &mut self.sent,
-                    "PLAY",
-                    &self.url,
-                    vec![("Session", self.session.clone().unwrap())],
-                )
-                .await?;
-            }
-            if self.sent.get(&cseq).is_some_and(|method| method == "PLAY") {
-                tracing::info!(
-                    "[media={:p}] RTSP PLAY started; requesting initial IDR keyframe",
-                    Arc::as_ptr(&self.control)
-                );
-                self.control.request_keyframe();
+            match method.as_deref() {
+                Some("SETUP") => {
+                    self.session = Some(
+                        message
+                            .headers
+                            .get("session")
+                            .context("RTSP SETUP omitted Session")?
+                            .split(';')
+                            .next()
+                            .unwrap()
+                            .to_string(),
+                    );
+                    rtsp_request(
+                        socket,
+                        &mut self.sequence,
+                        &mut self.sent,
+                        "PLAY",
+                        &self.url,
+                        vec![("Session", self.session.clone().unwrap())],
+                    )
+                    .await?;
+                }
+                Some("PLAY") => {
+                    tracing::info!(
+                        "[media={:p}] RTSP PLAY started; requesting initial IDR keyframe",
+                        Arc::as_ptr(&self.control)
+                    );
+                    self.control.request_keyframe();
+                }
+                _ => {}
             }
             return Ok(());
         }
         let method = message.start.split_whitespace().next().unwrap_or("");
-        let mut headers = vec![(
-            "CSeq",
-            message
-                .headers
-                .get("cseq")
-                .cloned()
-                .unwrap_or_else(|| "0".into()),
-        )];
+        let cseq = message
+            .headers
+            .get("cseq")
+            .cloned()
+            .unwrap_or_else(|| "0".into());
         match method {
             "OPTIONS" => {
-                headers.push((
-                    "Public",
-                    "org.wfa.wfd1.0, OPTIONS, GET_PARAMETER, SET_PARAMETER".into(),
-                ));
-                rtsp_send(socket, "RTSP/1.0 200 OK", &headers, "").await?;
+                rtsp_ok(
+                    socket,
+                    cseq,
+                    &[(
+                        "Public",
+                        "org.wfa.wfd1.0, OPTIONS, GET_PARAMETER, SET_PARAMETER".into(),
+                    )],
+                    "",
+                )
+                .await?;
                 if !self.options_sent {
                     rtsp_request(
                         socket,
@@ -362,7 +364,7 @@ impl RtspState {
                         body.push_str(&format!("{name}: {value}\r\n"));
                     }
                 }
-                rtsp_send(socket, "RTSP/1.0 200 OK", &headers, &body).await?;
+                rtsp_ok(socket, cseq, &[], &body).await?;
             }
             "SET_PARAMETER" => {
                 let values: BTreeMap<_, _> = message
@@ -383,7 +385,7 @@ impl RtspState {
                         .context("empty presentation URL")?
                         .into();
                 }
-                rtsp_send(socket, "RTSP/1.0 200 OK", &headers, "").await?;
+                rtsp_ok(socket, cseq, &[], "").await?;
                 if values.get("wfd_trigger_method") == Some(&"SETUP") && !self.setup_sent {
                     rtsp_request(
                         socket,
@@ -403,7 +405,7 @@ impl RtspState {
                     self.setup_sent = true;
                 }
             }
-            _ => rtsp_send(socket, "RTSP/1.0 200 OK", &headers, "").await?,
+            _ => rtsp_ok(socket, cseq, &[], "").await?,
         }
         Ok(())
     }

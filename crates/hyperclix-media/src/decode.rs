@@ -1,7 +1,7 @@
 //! libav demux/decode loop with VA-API hardware decode (automatic software fallback),
 //! zero-swscale NV12/YUV420P planar packing for GPU WebGL2 shaders, clocking and frame queue.
 use super::{
-    Control, PlaybackOptions, VIDEO_PACKET_HEADER_LEN, VideoFrame, VideoPixelFormat,
+    PlaybackOptions, PlayerControl, VIDEO_PACKET_HEADER_LEN, VideoFrame, VideoPixelFormat,
     audio::{AudioDecoder, audio_playback},
     audio_queue,
     pipewire::VirtualCamera,
@@ -9,10 +9,7 @@ use super::{
 use crate::Result;
 use anyhow::{Context, ensure};
 use ffmpeg_next as av;
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{Arc, atomic::Ordering};
 
 fn discover_vaapi_nodes() -> Vec<(std::ffi::CString, String)> {
     let mut paths: Vec<String> = std::fs::read_dir("/dev/dri")
@@ -155,7 +152,7 @@ fn open_video_decoder(
 
 fn fallback_to_software_decoder(
     parameters: &av::codec::Parameters,
-    control: &Arc<Control>,
+    control: &Arc<PlayerControl>,
     vaapi_attached: &mut Option<String>,
     first_video_frame: &mut bool,
     stage: &str,
@@ -175,7 +172,6 @@ fn fallback_to_software_decoder(
         shared.stats.hw_decoder = None;
         shared.stats.waiting_for_video_keyframe = true;
     }
-    control.request_keyframe();
     Ok(sw_decoder)
 }
 
@@ -217,7 +213,7 @@ impl VideoPipeline {
         parameters: av::codec::Parameters,
         video_base: f64,
         hw_decode: bool,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<Self> {
         let (decoder, vaapi_attached) = if hw_decode {
             match open_video_decoder(&parameters, true) {
@@ -252,7 +248,7 @@ impl VideoPipeline {
 
     fn fallback_sw(
         &mut self,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
         stage: &str,
         err: impl std::fmt::Display,
     ) -> Result<()> {
@@ -271,7 +267,7 @@ impl VideoPipeline {
         &mut self,
         packet: Option<&av::Packet>,
         options: &PlaybackOptions,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<()> {
         let eof = packet.is_none();
         let mut retried_sw = false;
@@ -334,9 +330,8 @@ impl VideoPipeline {
     fn process_received_frame(
         &mut self,
         options: &PlaybackOptions,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<bool> {
-        let decoded_at = Instant::now();
         let pts = self
             .frame
             .timestamp()
@@ -395,8 +390,7 @@ impl VideoPipeline {
                 frame_pts
             );
         }
-        self.output
-            .push(active_frame, pts, decoded_at, control, options)?;
+        self.output.push(active_frame, pts, control, options)?;
         Ok(true)
     }
 }
@@ -404,7 +398,7 @@ impl VideoPipeline {
 pub(super) fn decode(
     mut input: av::format::context::Input,
     options: &PlaybackOptions,
-    control: &Arc<Control>,
+    control: &Arc<PlayerControl>,
 ) -> Result<()> {
     let video = input
         .streams()
@@ -435,6 +429,7 @@ pub(super) fn decode(
     let (audio_tx, audio_rx) = audio_queue::channel(12);
     let audio_control = control.clone();
     let audio_device = options.audio_device.clone();
+    let prefer_pulse = options.prefer_pulse;
     let audio_decoder = audio.as_ref().and_then(|(_, base, parameters)| {
         match AudioDecoder::new(parameters.clone(), *base, audio_tx, control.clone()) {
             Ok(decoder) => Some(decoder),
@@ -446,7 +441,7 @@ pub(super) fn decode(
     });
     let audio_thread = audio_decoder.as_ref().map(|_| {
         std::thread::spawn(move || {
-            if let Err(e) = audio_playback(&audio_rx, &audio_device, &audio_control) {
+            if let Err(e) = audio_playback(&audio_rx, &audio_device, prefer_pulse, &audio_control) {
                 audio_control.audio_failed(format!("Audio: {e:#}"));
             }
         })
@@ -590,8 +585,7 @@ impl VideoOutput {
         &mut self,
         frame: &av::frame::Video,
         pts: Option<f64>,
-        decoded_at: Instant,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
         options: &PlaybackOptions,
     ) -> Result<()> {
         let width = frame.width();
@@ -661,13 +655,9 @@ impl VideoOutput {
             shared.stats.dropped_video_frames += 1;
         }
         shared.frames.push_back(VideoFrame {
-            width,
-            height,
-            format: pixel_format,
-            full_range,
             packet,
+            #[cfg(test)]
             pts_seconds: pts,
-            decoded_at,
         });
         shared.stats.decoded_frames += 1;
         shared.stats.width = width;
