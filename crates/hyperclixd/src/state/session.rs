@@ -64,6 +64,17 @@ impl HyperClixDaemon {
                     st.receive.subscribe(),
                     recv_stopped,
                 );
+                if let Some(ref new_ble) = ble_address {
+                    let account_id = session.account().account_key();
+                    for saved in &mut st.settings.known_devices {
+                        if saved.account_id == account_id
+                            && saved.device_id.eq_ignore_ascii_case(&device_id)
+                            && saved.ble_address.as_deref() != Some(new_ble.as_str())
+                        {
+                            saved.ble_address = Some(new_ble.clone());
+                        }
+                    }
+                }
                 st.sessions.insert(
                     device_id.clone(),
                     ActiveSession::new(ActiveSessionInit {

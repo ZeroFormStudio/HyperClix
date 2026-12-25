@@ -5,7 +5,9 @@ mod session;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use features::call_snapshot_to_dto;
+#[cfg(test)]
+pub(crate) use features::{RotationMatchContext, find_rotated_ble_device};
+pub(crate) use features::{call_snapshot_to_dto, is_peer_short_id};
 pub(crate) use session::transfer_event_to_dto;
 
 use crate::{clipboard::ClipboardHub, i18n, tray::HyperClixTray};
@@ -29,6 +31,7 @@ use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
     sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -219,6 +222,11 @@ impl ActiveSession {
     }
 }
 
+pub(crate) struct CachedBleDevice {
+    pub device: BleDevice,
+    pub seen_at: Instant,
+}
+
 pub(crate) struct PendingConnect {
     pub seq: u64,
     pub cancel: watch::Sender<bool>,
@@ -226,7 +234,7 @@ pub(crate) struct PendingConnect {
 
 pub(crate) struct DaemonState {
     pub account: Option<Account>,
-    pub ble_cache: BTreeMap<String, BleDevice>,
+    pub ble_cache: BTreeMap<String, CachedBleDevice>,
     pub sessions: BTreeMap<String, ActiveSession>,
     pub next_session_gen: u64,
     pub pending_connects: BTreeMap<String, PendingConnect>,
@@ -366,6 +374,30 @@ impl DaemonState {
         {
             self.pending_connects.remove(target_key);
         }
+    }
+
+    pub(crate) fn cache_ble_device(&mut self, device: BleDevice) {
+        let key = device.address.trim().to_ascii_uppercase();
+        if !key.is_empty() {
+            self.ble_cache.insert(
+                key,
+                CachedBleDevice {
+                    device,
+                    seen_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn cached_ble_device(&self, ble_address: &str, ttl: Duration) -> Option<BleDevice> {
+        let key = ble_address.trim().to_ascii_uppercase();
+        let entry = self.ble_cache.get(&key)?;
+        (entry.seen_at.elapsed() <= ttl).then(|| entry.device.clone())
+    }
+
+    pub(crate) fn evict_ble_cache(&mut self, ble_address: &str) {
+        let key = ble_address.trim().to_ascii_uppercase();
+        self.ble_cache.remove(&key);
     }
 }
 

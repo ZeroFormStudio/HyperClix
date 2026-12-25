@@ -11,3 +11,4 @@ mod channel;
 mod l2cap;
 
 pub(crate) use channel::BleChannel;
+pub use l2cap::is_ble_unreachable;

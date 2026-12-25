@@ -5,7 +5,7 @@ use super::{
         ATT_ERROR_RSP, ATT_HANDLE_VALUE_IND, ATT_HANDLE_VALUE_NTF, ATT_WRITE_CMD, ATT_WRITE_REQ,
         ATT_WRITE_RSP, GattUuid, LyraHandles,
     },
-    l2cap::AttSocket,
+    l2cap::{AttSocket, BleUnreachableError},
 };
 use crate::{
     Result,
@@ -66,8 +66,10 @@ pub struct BleSender {
 impl BleChannel {
     pub async fn open(device: &BleDevice, timeout: Duration) -> Result<Self> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let att_connected = AtomicBool::new(false);
         let setup = async {
             let att = AttSocket::connect(device, deadline).await?;
+            att_connected.store(true, Ordering::Release);
             // Exchange MTU *before* subscribing to CCCD; the GATT server requires
             // MTU negotiation to complete before accepting CCCD writes.
             let mtu = att.exchange_mtu().await?;
@@ -157,9 +159,18 @@ impl BleChannel {
             })
         };
 
-        tokio::time::timeout(timeout, setup)
-            .await
-            .context("unpaired BLE GATT setup timed out")?
+        match tokio::time::timeout(timeout, setup).await {
+            Ok(result) => result,
+            Err(_) if !att_connected.load(Ordering::Acquire) => Err(BleUnreachableError::timeout(
+                &device.address,
+                &device.address_type,
+                "unpaired BLE GATT setup timed out",
+            )
+            .into()),
+            Err(elapsed) => {
+                Err(anyhow::Error::new(elapsed).context("unpaired BLE GATT setup timed out"))
+            }
+        }
     }
 
     pub fn sender(&self) -> BleSender {
