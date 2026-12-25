@@ -4,10 +4,10 @@ import { useI18n } from '../../lib/i18n';
 
 interface AutomationStepProps {
   config: AppConfig;
-  onConfigChange: (next: AppConfig) => Promise<void>;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => Promise<void>;
 }
 
-export function AutomationStep({ config, onConfigChange }: AutomationStepProps) {
+export function AutomationStep({ config, onPatchConfig }: AutomationStepProps) {
   const { t } = useI18n();
   const toggle = (
     key:
@@ -16,7 +16,7 @@ export function AutomationStep({ config, onConfigChange }: AutomationStepProps) 
       | 'auto_enable_clipboard'
       | 'auto_enable_calling'
       | 'auto_open_phone_mirror',
-  ) => void onConfigChange({ ...config, [key]: !config[key] });
+  ) => void onPatchConfig((cur) => ({ ...cur, [key]: !cur[key] }));
 
   return (
     <div className="space-y-3 text-xs">

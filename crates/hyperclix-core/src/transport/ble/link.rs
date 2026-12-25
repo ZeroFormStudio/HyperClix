@@ -1,7 +1,7 @@
 //! BLE GATT byte link.
 use super::BleChannel;
 use crate::Result;
-use crate::transport::link::{BoxFuture, Link, LinkCapabilities, LinkId, LinkKind, MEDIUM_BLE};
+use crate::transport::link::{BoxFuture, Link, LinkId, LinkKind, MEDIUM_BLE};
 use std::{
     collections::VecDeque,
     sync::{
@@ -38,12 +38,8 @@ impl Link for BleLink {
     fn kind(&self) -> LinkKind {
         LinkKind::Ble
     }
-    fn capabilities(&self) -> LinkCapabilities {
-        LinkCapabilities {
-            mediums: MEDIUM_BLE,
-            max_payload: 512,
-            rtt: None,
-        }
+    fn medium(&self) -> u64 {
+        MEDIUM_BLE
     }
     fn is_active(&self) -> bool {
         !self.closed.load(Ordering::Acquire)
@@ -86,7 +82,7 @@ impl Link for BleLink {
     fn close(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
             self.closed.store(true, Ordering::Release);
-            self.channel.close_shared().await
+            self.channel.close().await
         })
     }
 }

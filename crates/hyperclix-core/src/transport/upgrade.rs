@@ -10,14 +10,12 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpgradeTarget {
     P2p,
-    Lan,
 }
 
 impl UpgradeTarget {
     fn medium(self) -> UpgradeMedium {
         match self {
             Self::P2p => UpgradeMedium::P2p,
-            Self::Lan => UpgradeMedium::Lan,
         }
     }
 }
@@ -253,11 +251,23 @@ impl UpgradeClient {
         timeout: Duration,
     ) -> Result<(Option<DirectGroup>, Ipv4Addr)> {
         if !group.medium.is_p2p() {
-            let local_ip = crate::discovery::interfaces()?
-                .into_iter()
-                .find(|item| item.name == self.station)
-                .with_context(|| format!("no LAN IPv4 found for {}", self.station))?
-                .address;
+            let local_ip = crate::discovery::find_local_ip_in_subnet(*group.endpoint.ip(), None)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    crate::discovery::interfaces()
+                        .ok()?
+                        .into_iter()
+                        .find(|item| item.name == self.station)
+                        .map(|item| item.address)
+                })
+                .with_context(|| {
+                    format!(
+                        "no LAN IPv4 matching {} or {}",
+                        group.endpoint.ip(),
+                        self.station
+                    )
+                })?;
             tracing::info!(
                 "[direct] link=lan authenticated LAN upgrade: local={} endpoint={}",
                 local_ip,

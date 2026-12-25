@@ -199,15 +199,6 @@ impl P2pService {
         self.activity.notify_waiters();
         Ok(())
     }
-
-    async fn list_leases(&self) -> fdo::Result<Vec<(String, String, String)>> {
-        let st = self.state.lock().await;
-        Ok(st
-            .leases
-            .iter()
-            .map(|(id, l)| (id.clone(), l.vif.clone(), l.local_ip.to_string()))
-            .collect())
-    }
 }
 
 pub(crate) async fn run(idle_timeout_secs: u64) -> Result<()> {
@@ -255,6 +246,12 @@ pub(crate) async fn run(idle_timeout_secs: u64) -> Result<()> {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let idle_duration = (idle_timeout_secs > 0).then(|| Duration::from_secs(idle_timeout_secs));
     loop {
+        // Register the activity waiter BEFORE locking `state` so a notification fired
+        // between releasing the lock and entering `select!` can never be lost.
+        let activity_notified = activity.notified();
+        tokio::pin!(activity_notified);
+        activity_notified.as_mut().enable();
+
         let sleep_dur = if let Some(limit) = idle_duration {
             let st = state.lock().await;
             if st.leases.is_empty() && st.in_flight_joins.is_empty() {
@@ -278,7 +275,7 @@ pub(crate) async fn run(idle_timeout_secs: u64) -> Result<()> {
                     None => std::future::pending::<()>().await,
                 }
             } => break,
-            _ = activity.notified() => {}
+            _ = &mut activity_notified => {}
             _ = async {
                 match sleep_dur {
                     Some(d) => tokio::time::sleep(d).await,

@@ -10,4 +10,5 @@ mod att;
 mod channel;
 mod l2cap;
 
-pub use channel::{BleChannel, BleSender};
+pub(crate) use channel::BleChannel;
+pub use l2cap::is_ble_unreachable;

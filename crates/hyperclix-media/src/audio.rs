@@ -1,5 +1,5 @@
 //! Audio decode/resample, ALSA output and per-stream gain/focus.
-use super::{Control, audio_queue, decode::send_decoder_packet};
+use super::{PlayerControl, audio_queue, decode::send_decoder_packet};
 use crate::Result;
 use anyhow::{Context, ensure};
 use ffmpeg_next as av;
@@ -21,7 +21,7 @@ pub(super) struct AudioDecoder {
     )>,
     base: f64,
     output: audio_queue::Sender,
-    control: Arc<Control>,
+    control: Arc<PlayerControl>,
     last_packet_pts: Option<f64>,
     first_frame_logged: bool,
     dropped_audio_logged: bool,
@@ -32,7 +32,7 @@ impl AudioDecoder {
         parameters: av::codec::Parameters,
         base: f64,
         output: audio_queue::Sender,
-        control: Arc<Control>,
+        control: Arc<PlayerControl>,
     ) -> Result<Self> {
         let decoder = av::codec::context::Context::from_parameters(parameters)?
             .decoder()
@@ -238,7 +238,7 @@ fn apply_gain_ramp(samples: &mut [i16], current_scale: &mut f64, target_scale: f
 /// Ordered ALSA playback candidates for `"auto"`, avoiding hard failures when
 /// a runtime exposes `pipewire-0` without an ALSA PipeWire PCM plugin (common in
 /// Flatpak runtimes and minimal distros). Explicit device names pass through as-is.
-fn resolve_audio_candidates(requested: &str) -> Vec<String> {
+fn resolve_audio_candidates(requested: &str, prefer_pulse: bool) -> Vec<String> {
     let requested = requested.trim();
     if !requested.is_empty() && requested != "auto" {
         return vec![requested.to_owned()];
@@ -250,12 +250,6 @@ fn resolve_audio_candidates(requested: &str) -> Vec<String> {
     let has_pulse = runtime
         .as_ref()
         .is_some_and(|dir| dir.join("pulse/native").exists());
-
-    #[cfg(feature = "flatpak")]
-    let prefer_pulse = std::env::var_os("FLATPAK_ID").is_some_and(|v| !v.is_empty())
-        || std::path::Path::new("/.flatpak-info").exists();
-    #[cfg(not(feature = "flatpak"))]
-    let prefer_pulse = false;
 
     let mut candidates = Vec::with_capacity(3);
     if prefer_pulse {
@@ -278,10 +272,14 @@ fn resolve_audio_candidates(requested: &str) -> Vec<String> {
     candidates
 }
 
-fn open_audio_pcm(requested: &str, control: &Arc<Control>) -> Result<(alsa::pcm::PCM, String)> {
+fn open_audio_pcm(
+    requested: &str,
+    prefer_pulse: bool,
+    control: &Arc<PlayerControl>,
+) -> Result<(alsa::pcm::PCM, String)> {
     use alsa::{Direction, pcm::PCM};
 
-    let candidates = resolve_audio_candidates(requested);
+    let candidates = resolve_audio_candidates(requested, prefer_pulse);
     let mut last_err = None;
     for candidate in &candidates {
         match PCM::new(candidate, Direction::Playback, false) {
@@ -306,13 +304,14 @@ fn open_audio_pcm(requested: &str, control: &Arc<Control>) -> Result<(alsa::pcm:
 pub(super) fn audio_playback(
     rx: &audio_queue::Receiver,
     device: &str,
-    control: &Arc<Control>,
+    prefer_pulse: bool,
+    control: &Arc<PlayerControl>,
 ) -> Result<()> {
     use alsa::{
         ValueOr,
         pcm::{Access, Format, HwParams},
     };
-    let (pcm, device) = open_audio_pcm(device, control)?;
+    let (pcm, device) = open_audio_pcm(device, prefer_pulse, control)?;
     let (output_rate, buffer_frames, period_frames) = {
         let hw = HwParams::any(&pcm)?;
         hw.set_channels(2)?;
@@ -440,8 +439,8 @@ mod tests {
 
     #[test]
     fn audio_candidates_preserve_explicit_and_fallback_to_default() {
-        assert_eq!(resolve_audio_candidates("hw:0,0"), vec!["hw:0,0"]);
-        let auto = resolve_audio_candidates("auto");
+        assert_eq!(resolve_audio_candidates("hw:0,0", false), vec!["hw:0,0"]);
+        let auto = resolve_audio_candidates("auto", false);
         assert!(auto.iter().any(|dev| dev == "default"));
     }
 

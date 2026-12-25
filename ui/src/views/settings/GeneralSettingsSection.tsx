@@ -1,19 +1,19 @@
 import { useEffect, useState } from 'react';
 import type { AppConfig } from '../../lib/api';
 import { Select } from '../../components/Select';
-import { Switch } from '../../components/SettingToggleRow';
+import { SettingToggleRow, Switch } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
 
 interface GeneralSettingsSectionProps {
   config: AppConfig;
   backgroundBlurSupported: boolean | null;
-  onSaveConfig: (next: AppConfig) => void;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => void;
 }
 
 export function GeneralSettingsSection({
   config,
   backgroundBlurSupported,
-  onSaveConfig,
+  onPatchConfig,
 }: GeneralSettingsSectionProps) {
   const { t, availableLocales } = useI18n();
   const [deviceNameDraft, setDeviceNameDraft] = useState(config.device_name);
@@ -25,7 +25,7 @@ export function GeneralSettingsSection({
   const commitDeviceName = () => {
     const trimmed = deviceNameDraft.trim() || 'Linux PC';
     if (trimmed !== config.device_name) {
-      onSaveConfig({ ...config, device_name: trimmed });
+      onPatchConfig((cur) => ({ ...cur, device_name: trimmed }));
     }
   };
 
@@ -49,7 +49,7 @@ export function GeneralSettingsSection({
               <button
                 key={val}
                 type="button"
-                onClick={() => onSaveConfig({ ...config, theme: val })}
+                onClick={() => onPatchConfig((cur) => ({ ...cur, theme: val }))}
                 className="px-2.5 py-1 rounded-[5px] text-[11px] font-medium"
                 style={{
                   background: config.theme === val ? 'var(--hc-nav-active)' : 'transparent',
@@ -61,13 +61,21 @@ export function GeneralSettingsSection({
             ))}
           </div>
         </div>
+        <SettingToggleRow
+          title={t('settings.amoledDark')}
+          description={t('settings.amoledDarkHint')}
+          checked={config.amoled_dark}
+          onToggle={() =>
+            onPatchConfig((cur) => ({ ...cur, amoled_dark: !cur.amoled_dark }))
+          }
+        />
         <div className="p-3.5 flex items-center justify-between gap-4">
           <span className="font-medium">{t('settings.language')}</span>
           <Select
             menuAlign="right"
             className="w-44"
             value={config.language || 'auto'}
-            onChange={(val) => onSaveConfig({ ...config, language: val })}
+            onChange={(val) => onPatchConfig((cur) => ({ ...cur, language: val }))}
             options={[
               { value: 'auto', label: t('settings.languageAuto') },
               ...availableLocales.map((loc) => ({ value: loc.code, label: loc.name })),
@@ -94,7 +102,7 @@ export function GeneralSettingsSection({
           disabled={backgroundBlurSupported !== true}
           ariaLabel={t('settings.backgroundBlur')}
           onToggle={() =>
-            onSaveConfig({ ...config, background_blur: !config.background_blur })
+            onPatchConfig((cur) => ({ ...cur, background_blur: !cur.background_blur }))
           }
         />
       </div>

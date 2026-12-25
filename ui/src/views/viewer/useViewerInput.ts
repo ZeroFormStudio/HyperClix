@@ -38,7 +38,6 @@ interface UseViewerInputOptions {
   phoneDimsRef: MutableRefObject<Dimensions>;
   isFullscreenRef: MutableRefObject<boolean>;
   setIsFullscreen: (fs: boolean) => void;
-  lastGainBpRef: MutableRefObject<number>;
 }
 
 export function useViewerInput({
@@ -49,7 +48,6 @@ export function useViewerInput({
   phoneDimsRef,
   isFullscreenRef,
   setIsFullscreen,
-  lastGainBpRef,
 }: UseViewerInputOptions) {
   const imeInputRef = useRef<HTMLInputElement>(null);
   const [imePos, setImePos] = useState<Point>({ x: 16, y: 50 });
@@ -83,9 +81,6 @@ export function useViewerInput({
       .getConfig()
       .then((cfg) => {
         rightClickBackRef.current = Boolean(cfg.viewer_right_click_back);
-        if (cfg.viewer_volume_bp > 0) {
-          lastGainBpRef.current = Math.max(1000, Math.min(10000, cfg.viewer_volume_bp));
-        }
       })
       .catch(() => {});
     const unlistenPromise = listen<{ viewer_right_click_back?: boolean }>(
@@ -99,7 +94,7 @@ export function useViewerInput({
     return () => {
       void unlistenPromise.then((fn) => fn());
     };
-  }, [lastGainBpRef]);
+  }, []);
 
   // Keep hidden Wayland IME input focused once the screen stream starts receiving frames.
   useEffect(() => {

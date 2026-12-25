@@ -44,7 +44,6 @@ pub struct ScreenConfiguration {
 pub enum ScreenEvent {
     ConfigurationChanged(ScreenConfiguration),
     AudioFocusChanged(audio::AudioFocus),
-    Message { message_type: u8, payload: Vec<u8> },
     Closed(String),
     Error(String),
 }

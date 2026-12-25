@@ -64,21 +64,6 @@ pub mod signals {
     ];
 }
 
-/// Tauri frontend event channel names emitted by `hyperclix-ui`.
-pub mod events {
-    pub const SESSIONS: &str = "daemon://sessions";
-    pub const DAEMON_RECONNECTED: &str = "daemon://reconnected";
-    pub const CLIPBOARD_HISTORY: &str = "daemon://clipboard-history";
-    pub const TRANSFER: &str = "daemon://transfer";
-    pub const RELAY: &str = "daemon://relay";
-    pub const ERROR: &str = "daemon://error";
-    pub const LOGIN_FINISHED: &str = "daemon://login-finished";
-    pub const SCREEN_CONFIG: &str = "daemon://screen-config";
-    pub const CALL_STATE: &str = "daemon://call-state";
-    pub const CONFIG_UPDATED: &str = "config://updated";
-    pub const LOG_ENTRIES: &str = "log://entries";
-}
-
 /// Freedesktop / GTK4 Application ID.
 pub const APP_ID: &str = "xyz.zeroform.HyperClix";
 
@@ -155,6 +140,11 @@ impl SavedDeviceConfig {
             last_connected_ms: self.last_connected_ms,
         }
     }
+}
+
+/// Return `true` when `id` is a strict 8-character hexadecimal short device ID.
+pub fn is_short_id(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 pub fn default_hostname() -> String {
@@ -517,7 +507,6 @@ pub struct EnvCheckDto {
     pub max_managed_concurrent: u32,
     pub wifi_concurrent_p2p_ok: bool,
     pub wifi_concurrency_detail: String,
-    pub p2p_available: bool,
     pub wayland_clipboard_ok: bool,
     pub wayland_clipboard_detail: String,
 }
@@ -857,5 +846,14 @@ mod tests {
         assert_eq!(actions::parse_open_desktop(&act), Some("dev12345"));
         assert_eq!(actions::parse_open_desktop("open_desktop:"), None);
         assert_eq!(actions::parse_open_desktop(actions::SHOW), None);
+    }
+
+    #[test]
+    fn short_id_validation() {
+        assert!(is_short_id("A1B2C3D4"));
+        assert!(is_short_id("0123abcd"));
+        for bad in ["", "A1B2C3D", "A1B2C3D4E", "A1B2C3DG", " A1B2C3D4"] {
+            assert!(!is_short_id(bad), "expected invalid short ID: {bad:?}");
+        }
     }
 }

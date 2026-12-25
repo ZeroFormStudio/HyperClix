@@ -1,5 +1,5 @@
 //! MediaPlayer lifecycle and live playback controls over a daemon-supplied stream fd.
-use super::{Control, MediaPlayer, MediaStats, PlaybackOptions, VideoFrame, decode::decode};
+use super::{MediaPlayer, MediaStats, PlaybackOptions, PlayerControl, VideoFrame, decode::decode};
 use crate::Result;
 use anyhow::Context;
 use ffmpeg_next as av;
@@ -16,7 +16,7 @@ impl MediaPlayer {
     pub fn play_fd(stream: StdUnixStream, hint: &'static str, options: PlaybackOptions) -> Self {
         let _ = stream.set_nonblocking(false);
         let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
-        let control = Control::new();
+        let control = PlayerControl::new();
         let c = control.clone();
         let decoder = tokio::task::spawn_blocking(move || {
             let reader = FdReader {
@@ -93,7 +93,6 @@ impl MediaPlayer {
     /// Signal the playback pipeline to stop immediately even when shared via `Arc<MediaPlayer>`.
     pub fn stop(&self) {
         self.control.stopped.store(true, Ordering::Release);
-        self.control.wake.notify_waiters();
     }
 
     pub async fn close(&self) -> Result<()> {
@@ -126,7 +125,7 @@ fn probe_options(hint: &str, desktop_audio: bool) -> (&'static str, &'static str
 
 struct FdReader {
     stream: StdUnixStream,
-    control: Arc<Control>,
+    control: Arc<PlayerControl>,
 }
 
 impl Read for FdReader {
@@ -161,24 +160,17 @@ impl Read for FdReader {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::VideoPixelFormat;
-    use std::time::Instant;
 
     fn dummy_frame(pts_seconds: f64) -> VideoFrame {
         VideoFrame {
-            width: 16,
-            height: 16,
-            format: VideoPixelFormat::Nv12,
-            full_range: false,
-            data: vec![0; 16 * 16 + 16 * 8],
+            packet: vec![0; crate::VIDEO_PACKET_HEADER_LEN + 16 * 16 + 16 * 8],
             pts_seconds,
-            decoded_at: Instant::now(),
         }
     }
 
     #[test]
     fn live_take_frame_returns_newest_and_drops_stale() {
-        let control = Control::new();
+        let control = PlayerControl::new();
         {
             let mut shared = control.shared.lock().unwrap();
             shared.frames.push_back(dummy_frame(10.0));

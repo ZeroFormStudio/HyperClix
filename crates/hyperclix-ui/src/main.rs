@@ -6,6 +6,7 @@ mod blur;
 mod commands;
 mod config;
 mod daemon;
+mod events;
 mod keymap;
 mod logging;
 mod systemd;
@@ -13,7 +14,7 @@ mod video_server;
 mod viewer;
 
 use commands::UiState;
-use hyperclix_ipc::{DaemonClient, actions, events, process};
+use hyperclix_ipc::{DaemonClient, actions, process};
 use std::sync::{Arc, atomic::AtomicBool};
 use tauri::{Emitter, Manager};
 use tokio::sync::Mutex;
@@ -143,7 +144,6 @@ fn main() {
             commands::connect_lan,
             commands::connect_ble_to_lan,
             commands::connect_ble_to_p2p,
-            commands::connect_ble_smart,
             commands::cancel_connect,
             commands::upgrade_to_p2p,
             commands::disconnect,

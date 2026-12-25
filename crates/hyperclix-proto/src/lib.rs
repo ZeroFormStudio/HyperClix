@@ -6,7 +6,7 @@ pub mod messages;
 pub mod wire;
 
 /// MessageCenter Networking module-1 envelope wrapper.
-pub mod message_center {
+pub(crate) mod message_center {
     use crate::wire::lyra::{MessageCenterBody, MessageCenterNetworkingFrame};
     use prost::Message as _;
 
@@ -44,19 +44,41 @@ pub mod service {
     pub const TRUST_MISHARE: u32 = 48;
 }
 
-pub(crate) fn epoch_ms() -> u64 {
+pub fn epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
 }
 
-pub(crate) fn aes_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+/// Encrypts `data` with AES-256-GCM using a fresh 12-byte IV, returning `[iv(12) | ciphertext | tag(16)]`.
+pub fn aes_encrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     use openssl::symm::{Cipher, encrypt_aead};
     use rand::RngCore;
-    let mut iv = vec![0u8; 12];
+    let mut iv = [0u8; 12];
     rand::thread_rng().fill_bytes(&mut iv);
     let mut tag = [0u8; 16];
     let encrypted = encrypt_aead(Cipher::aes_256_gcm(), key, Some(&iv), &[], data, &mut tag)?;
-    Ok([iv, encrypted, tag.to_vec()].concat())
+    let mut out = Vec::with_capacity(12 + encrypted.len() + 16);
+    out.extend_from_slice(&iv);
+    out.extend_from_slice(&encrypted);
+    out.extend_from_slice(&tag);
+    Ok(out)
+}
+
+/// Decrypts an `[iv(12) | ciphertext | tag(16)]` AES-256-GCM payload.
+pub fn aes_decrypt(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
+    use anyhow::ensure;
+    use openssl::symm::{Cipher, decrypt_aead};
+    ensure!(data.len() >= 28, "ciphertext shorter than IV + GCM tag");
+    let (iv, rest) = data.split_at(12);
+    let (ciphertext, tag) = rest.split_at(rest.len() - 16);
+    Ok(decrypt_aead(
+        Cipher::aes_256_gcm(),
+        key,
+        Some(iv),
+        &[],
+        ciphertext,
+        tag,
+    )?)
 }

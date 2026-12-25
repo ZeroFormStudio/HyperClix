@@ -5,10 +5,10 @@ use super::{
 };
 use crate::{
     config::{self, AppConfig},
-    logging,
+    events, logging,
     systemd::{self, AutostartStatus},
 };
-use hyperclix_ipc::{LogEntryDto, events};
+use hyperclix_ipc::LogEntryDto;
 use tauri::{AppHandle, Emitter, State};
 
 const RELEASES_API_URL: &str =
@@ -50,13 +50,17 @@ pub(crate) async fn reset_app_window_sizes(
     app: AppHandle,
     state: State<'_, UiState>,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().await;
-    cfg.app_window_sizes.clear();
-    config::save_config(&cfg).map_err(err_str)?;
-    let updated = cfg.clone();
-    drop(cfg);
-    let _ = app.emit(events::CONFIG_UPDATED, &updated);
-    Ok(updated)
+    if let Some(updated) = state
+        .update_config(&app, |cfg| {
+            let changed = !cfg.app_window_sizes.is_empty();
+            cfg.app_window_sizes.clear();
+            changed
+        })
+        .await?
+    {
+        return Ok(updated);
+    }
+    Ok(state.config.lock().await.clone())
 }
 
 #[tauri::command]
@@ -64,13 +68,17 @@ pub(crate) async fn reset_viewer_positions(
     app: AppHandle,
     state: State<'_, UiState>,
 ) -> Result<AppConfig, String> {
-    let mut cfg = state.config.lock().await;
-    cfg.viewer_window_positions.clear();
-    config::save_config(&cfg).map_err(err_str)?;
-    let updated = cfg.clone();
-    drop(cfg);
-    let _ = app.emit(events::CONFIG_UPDATED, &updated);
-    Ok(updated)
+    if let Some(updated) = state
+        .update_config(&app, |cfg| {
+            let changed = !cfg.viewer_window_positions.is_empty();
+            cfg.viewer_window_positions.clear();
+            changed
+        })
+        .await?
+    {
+        return Ok(updated);
+    }
+    Ok(state.config.lock().await.clone())
 }
 
 #[tauri::command]
@@ -85,20 +93,17 @@ pub(crate) async fn set_app_window_size(
     if pkg.is_empty() {
         return Err("package name is empty".into());
     }
-    let mut cfg = state.config.lock().await;
-    match (width, height) {
-        (Some(w), Some(h)) => {
-            cfg.app_window_sizes.insert(pkg, normalize_app_size(w, h));
-        }
-        _ => {
-            cfg.app_window_sizes.remove(&pkg);
-        }
+    let next = width.zip(height).map(|(w, h)| normalize_app_size(w, h));
+    if let Some(updated) = state
+        .update_config(&app, |cfg| match next {
+            Some(size) => cfg.app_window_sizes.insert(pkg, size) != Some(size),
+            None => cfg.app_window_sizes.remove(&pkg).is_some(),
+        })
+        .await?
+    {
+        return Ok(updated);
     }
-    config::save_config(&cfg).map_err(err_str)?;
-    let updated = cfg.clone();
-    drop(cfg);
-    let _ = app.emit(events::CONFIG_UPDATED, &updated);
-    Ok(updated)
+    Ok(state.config.lock().await.clone())
 }
 
 #[tauri::command]
@@ -132,11 +137,25 @@ pub(crate) async fn restart_user_daemon(
 ) -> Result<AppVersionInfo, String> {
     if systemd::is_systemd_service_installed().await {
         systemd::restart_user_daemon().await?;
-    } else if let Some(client) = state.daemon.lock().await.clone() {
-        let _ = client.shutdown().await;
+        *state.daemon.lock().await = None;
+    } else {
+        let prev = state.daemon.lock().await.take();
+        if let Some(client) = prev {
+            let bus = client.connection().clone();
+            let _ = client.shutdown().await;
+            if let Ok(dbus) = zbus::fdo::DBusProxy::new(&bus).await
+                && let Ok(name) = zbus::names::BusName::try_from(hyperclix_ipc::DAEMON_BUS_NAME)
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+                while tokio::time::Instant::now() < deadline {
+                    if !dbus.name_has_owner(name.clone()).await.unwrap_or(false) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
     }
-    *state.daemon.lock().await = None;
-    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
     app_version_info(state).await
 }
 
@@ -281,7 +300,7 @@ pub(crate) async fn get_log_level(state: State<'_, UiState>) -> Result<String, S
     {
         return Ok(level);
     }
-    Ok(logging::current_level())
+    Ok(hyperclix_ipc::logging::current_level())
 }
 
 #[tauri::command]
@@ -289,7 +308,7 @@ pub(crate) async fn set_log_level(
     state: State<'_, UiState>,
     level: String,
 ) -> Result<String, String> {
-    let applied = logging::set_level(&level)?;
+    let applied = hyperclix_ipc::logging::set_level(&level).map_err(err_str)?;
     if let Ok(client) = state.require_daemon().await {
         client.set_log_level(&applied).await.map_err(err_str)?;
     }
@@ -306,7 +325,7 @@ pub(crate) async fn open_dir(path: String) -> Result<(), String> {
     #[cfg(feature = "flatpak")]
     if hyperclix_ipc::flatpak::is_sandboxed()
         && let Ok(bus) = zbus::Connection::session().await
-        && hyperclix_ipc::flatpak::open_uri_fd(&bus, std::path::Path::new(trimmed), false)
+        && hyperclix_ipc::flatpak::open_uri_fd(&bus, std::path::Path::new(trimmed), false, None)
             .await
             .is_ok()
     {

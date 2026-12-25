@@ -42,7 +42,7 @@ function FilesTab() {
   );
   const transfers = useLiveStore((s) => s.transfers);
   const dismissTransfer = useLiveStore((s) => s.dismissTransfer);
-  const { saveConfig, sendFiles, cancelTransfer, openReceivedDir, selectDevice } =
+  const { patchConfig, sendFiles, cancelTransfer, openReceivedDir, selectDevice } =
     useAppStore.getState();
 
   const sessionList = useMemo(() => Object.values(sessions), [sessions]);
@@ -69,7 +69,7 @@ function FilesTab() {
       onDismissTransfer={dismissTransfer}
       onOpenReceivedDir={openReceivedDir}
       onChangeReceivedDir={(path) => {
-        void saveConfig({ ...config, received_dir: path });
+        void patchConfig((cur) => ({ ...cur, received_dir: path }));
       }}
     />
   );
@@ -244,10 +244,8 @@ function MainApp() {
     setActiveTab,
     setDashboardMode,
     selectDevice,
-    setSelectedWifi,
-    setSelectedLanIp,
     setQrModalOpen,
-    saveConfig,
+    patchConfig,
     scan,
     openDesktop,
     openApp,
@@ -286,7 +284,7 @@ function MainApp() {
     return (
       <EulaGate
         onAccept={(language) =>
-          void saveConfig({ ...config, eula_accepted: true, language })
+          void patchConfig((cur) => ({ ...cur, eula_accepted: true, language }))
         }
       />
     );
@@ -300,13 +298,9 @@ function MainApp() {
         activeAccount={activeAccount}
         interfaces={interfaces}
         wifiInterfaces={wifiInterfaces}
-        onConfigChange={async (next) => {
-          await saveConfig(next);
-          if (next.preferred_lan_ip) setSelectedLanIp(next.preferred_lan_ip);
-          if (next.preferred_wifi_iface) setSelectedWifi(next.preferred_wifi_iface);
-        }}
+        onPatchConfig={(updater) => patchConfig(updater)}
         onComplete={async () => {
-          await saveConfig({ ...config, onboarding_completed: true });
+          await patchConfig((cur) => ({ ...cur, onboarding_completed: true }));
           setShowWizard(false);
         }}
         onError={(m) => notify('error', m)}
@@ -327,7 +321,6 @@ function MainApp() {
         selectedDeviceId={selectedDeviceId}
         accounts={accounts}
         activeAccount={activeAccount}
-        relayByDevice={relayByDevice}
         onSelectDevice={selectDevice}
         onAddDevice={() => {
           setActiveTab('dashboard');
@@ -345,7 +338,6 @@ function MainApp() {
         onQuickMirror={() => {
           if (selectedDeviceId) void openDesktop(selectedDeviceId);
         }}
-        onOpenRelay={(deviceId) => void openRelay(deviceId)}
       />
 
       {activeTab === 'dashboard' && <DashboardView />}
@@ -391,9 +383,9 @@ function MainApp() {
           selectedSession={activeSession}
           onSelectDevice={selectDevice}
           config={config}
-          onUpdateConfig={(next) => void saveConfig(next)}
-          onOpenCamera={(camId, w, h) => {
-            if (selectedDeviceId) openCamera(selectedDeviceId, camId, w, h);
+          onPatchConfig={(updater) => void patchConfig(updater)}
+          onOpenCamera={(camId, w, h, virtualCameraName) => {
+            if (selectedDeviceId) openCamera(selectedDeviceId, camId, w, h, virtualCameraName);
           }}
         />
       )}

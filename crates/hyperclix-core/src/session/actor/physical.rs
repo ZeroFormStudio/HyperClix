@@ -1,11 +1,8 @@
 //! Physical link lifecycle, link upgrade and close negotiation.
 use super::super::{MediaCommand, SessionEvent};
 use super::PhysicalActor;
+use crate::Result;
 use crate::transport::link::ClosedLink;
-use crate::{
-    Result,
-    protocol::messages::lyra::{LogicalBody, LogicalClose, LogicalFrame},
-};
 use anyhow::Context;
 use std::{io, sync::atomic::Ordering};
 
@@ -89,34 +86,40 @@ impl PhysicalActor {
             .lifecycle()
             .transition(crate::session::SessionState::Active { kind });
         let moving = self.upgrade.as_ref().map(|upgrade| upgrade.full);
+        let reason = format!("previous {old_kind} Physical closed cleanly");
+        let retired_count = self.retire_logicals(0, moving, &reason).await;
+        self.phase(&format!(
+            "retired old {old_kind} Physical cleanly: logicals={retired_count} pending_upgrade={}; continuing on {kind} Physical",
+            moving.is_some()
+        ));
+        Ok(())
+    }
+
+    async fn retire_logicals(&mut self, physical: u8, skip: Option<u32>, reason: &str) -> usize {
         let retired = self
             .connections
             .iter()
-            .filter_map(|(full, c)| (c.physical == 0 && Some(*full) != moving).then_some(*full))
+            .filter_map(|(full, c)| {
+                (c.physical == physical && Some(*full) != skip).then_some(*full)
+            })
             .collect::<Vec<_>>();
-        let reason = format!("previous {old_kind} Physical closed cleanly");
         for full in &retired {
             let mut connection = self.connections.remove(full).unwrap();
             if self.network_full == *full {
                 self.reelect_network_full();
             }
             if let Some(reply) = connection.reply.take() {
-                let _ = reply.send(Err(anyhow::anyhow!(reason.clone())));
+                let _ = reply.send(Err(anyhow::anyhow!(reason.to_owned())));
             }
             if let Some(channel) = &connection.channel {
-                channel.notify_closed(reason.clone());
+                channel.notify_closed(reason.to_owned());
                 let _ = channel.inner.commands.send(MediaCommand::Stop).await;
             }
         }
         for channels in self.accepted.values_mut() {
             channels.retain(|channel| !channel.inner.closed.load(Ordering::Acquire));
         }
-        self.phase(&format!(
-            "retired old {old_kind} Physical cleanly: logicals={} pending_upgrade={}; continuing on {kind} Physical",
-            retired.len(),
-            moving.is_some()
-        ));
-        Ok(())
+        retired.len()
     }
 
     pub(super) fn reelect_network_full(&mut self) {
@@ -149,27 +152,7 @@ impl PhysicalActor {
             let _ = secondary.close().await;
         }
         self.session.release_p2p_link();
-        let retired = self
-            .connections
-            .iter()
-            .filter_map(|(full, c)| (c.physical == 1).then_some(*full))
-            .collect::<Vec<_>>();
-        for full in &retired {
-            let mut connection = self.connections.remove(full).unwrap();
-            if self.network_full == *full {
-                self.reelect_network_full();
-            }
-            if let Some(reply) = connection.reply.take() {
-                let _ = reply.send(Err(anyhow::anyhow!(reason.to_owned())));
-            }
-            if let Some(channel) = &connection.channel {
-                channel.notify_closed(reason.to_owned());
-                let _ = channel.inner.commands.send(MediaCommand::Stop).await;
-            }
-        }
-        for channels in self.accepted.values_mut() {
-            channels.retain(|channel| !channel.inner.closed.load(Ordering::Acquire));
-        }
+        let retired_count = self.retire_logicals(1, None, reason).await;
         if self.transport.is_active() {
             let primary_kind = self.transport.kind();
             self.session
@@ -178,8 +161,7 @@ impl PhysicalActor {
                 .lifecycle()
                 .transition(crate::session::SessionState::Active { kind: primary_kind });
             self.phase(&format!(
-                "retired secondary {old_kind} Physical ({reason}): logicals={}; primary {primary_kind} link remains active",
-                retired.len()
+                "retired secondary {old_kind} Physical ({reason}): logicals={retired_count}; primary {primary_kind} link remains active"
             ));
         }
         Ok(())
@@ -240,18 +222,10 @@ impl PhysicalActor {
                         let _ = channel.inner.commands.send(MediaCommand::Stop).await;
                     });
                 }
-                let close = LogicalFrame {
-                    local: connection.local,
-                    remote: connection.remote,
-                    full,
-                    encrypted: false,
-                    body: LogicalBody::Close(LogicalClose {
-                        reason: Some(15001),
-                    }),
-                }
-                .encode();
+                let close = super::command::close_frame(connection.local, connection.remote, full);
                 let _ = self.queue_on(connection.physical, &close);
             }
+            self.session.release_p2p_link();
             if let Some(secondary) = self.secondary.take() {
                 tokio::spawn(async move {
                     let _ = secondary.flush().await;

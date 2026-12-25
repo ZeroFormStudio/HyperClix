@@ -148,7 +148,17 @@ fn dhcp_exchange(
             next_send = Instant::now() + Duration::from_millis(1200);
         }
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n <= 0 {
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) {
+                continue;
+            }
+            bail!("DHCPv4 socket recv failed: {err}");
+        }
+        if n == 0 {
             continue;
         }
         if let Some(reply) = parse_dhcp_ipv4_reply(&buf[..n as usize], xid, mac, expected_msg_type)

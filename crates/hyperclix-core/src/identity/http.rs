@@ -21,17 +21,6 @@ fn random(n: usize) -> Vec<u8> {
     rand::thread_rng().fill_bytes(&mut b);
     b
 }
-fn escape(s: &str) -> String {
-    let mut out = String::new();
-    for byte in s.bytes() {
-        if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
-            out.push(byte as char)
-        } else {
-            out.push_str(&format!("%{byte:02X}"))
-        }
-    }
-    out
-}
 pub(super) async fn account_post(
     client: &Client,
     c: &Credentials,
@@ -59,13 +48,12 @@ pub(super) async fn account_post(
         )
         .as_bytes(),
     ));
-    let body = format!(
-        "_nonce={}&data={}&rc4_hash__={}&signature={}",
-        escape(&STANDARD.encode(nonce)),
-        escape(&encrypted),
-        escape(&hash),
-        escape(&signature)
-    );
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("_nonce", &STANDARD.encode(nonce))
+        .append_pair("data", &encrypted)
+        .append_pair("rc4_hash__", &hash)
+        .append_pair("signature", &signature)
+        .finish();
     let response = client
         .post(format!("{}/app{path}", c.region.idm_origin()))
         .header("User-Agent", "IDM")
@@ -115,5 +103,3 @@ pub(super) fn http_error(error: reqwest::Error) -> anyhow::Error {
         error.without_url()
     )
 }
-
-// A generic SSO cookie must not replace the service-specific STS token.

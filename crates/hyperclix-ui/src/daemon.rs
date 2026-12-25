@@ -1,11 +1,11 @@
 //! Session D-Bus connection, auto-launch of `hyperclixd`, and live signal forwarding.
-use crate::video_server::VideoServer;
+use crate::{events, video_server::VideoServer};
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use hyperclix_ipc::{
     CallStateSignalDto, ClipboardHistoryEntry, DAEMON_BUS_NAME, DAEMON_INTERFACE,
     DAEMON_OBJECT_PATH, DaemonClient, DaemonErrorDto, LogEntryDto, RelaySignalDto, ScreenConfigDto,
-    SessionSummary, TransferSignalDto, actions, events, process, signals,
+    SessionSummary, TransferSignalDto, actions, process, signals,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{collections::HashSet, sync::Arc, time::Duration};
@@ -129,7 +129,7 @@ pub(crate) fn spawn_signal_forwarder(
     });
 }
 
-async fn dispatch_daemon_signal(app: &AppHandle, video: &VideoServer, signal: &zbus::Message) {
+async fn dispatch_daemon_signal(app: &AppHandle, video: &Arc<VideoServer>, signal: &zbus::Message) {
     let header = signal.header();
     let Some(member) = header.member().map(|m| m.as_str()) else {
         return;

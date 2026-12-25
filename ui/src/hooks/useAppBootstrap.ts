@@ -7,7 +7,10 @@ import { useLiveStore } from '../store/liveStore';
 
 export function useAppBootstrap() {
   const { setLanguagePref } = useI18n();
-  const config = useAppStore((s) => s.config);
+  const theme = useAppStore((s) => s.config?.theme);
+  const amoledDark = useAppStore((s) => s.config?.amoled_dark ?? false);
+  const language = useAppStore((s) => s.config?.language);
+  const backgroundBlur = useAppStore((s) => s.config?.background_blur);
   const backgroundBlurSupported = useAppStore((s) => s.backgroundBlurSupported);
   const setBackgroundBlurSupported = useAppStore((s) => s.setBackgroundBlurSupported);
   const activeTab = useAppStore((s) => s.activeTab);
@@ -15,8 +18,13 @@ export function useAppBootstrap() {
   const selectedConnected = useAppStore((s) =>
     Boolean(s.selectedDeviceId && s.sessions[s.selectedDeviceId]),
   );
-  const appsCount = useAppStore((s) =>
-    s.selectedDeviceId ? (s.appsByDevice[s.selectedDeviceId]?.length ?? 0) : 0,
+  const appsAttempted = useAppStore((s) =>
+    s.selectedDeviceId
+      ? Boolean(
+          s.appsAttemptedByDevice[s.selectedDeviceId] ||
+            s.appsByDevice[s.selectedDeviceId] !== undefined,
+        )
+      : false,
   );
   const appsLoading = useAppStore((s) =>
     s.selectedDeviceId ? Boolean(s.appsLoadingByDevice[s.selectedDeviceId]) : false,
@@ -24,15 +32,15 @@ export function useAppBootstrap() {
 
   // Sync theme and language preference
   useEffect(() => {
-    if (!config) return;
-    applyTheme(config.theme);
-    setLanguagePref(config.language || 'auto');
-    if (config.theme !== 'system') return;
+    if (!theme) return;
+    applyTheme(theme, amoledDark);
+    setLanguagePref(language || 'auto');
+    if (theme !== 'system') return;
     const mq = window.matchMedia('(prefers-color-scheme: light)');
-    const onChange = () => applyTheme('system');
+    const onChange = () => applyTheme('system', amoledDark);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, [config, setLanguagePref]);
+  }, [theme, amoledDark, language, setLanguagePref]);
 
   // Probe Wayland support once so the Settings switch disables itself on X11 / XWayland.
   useEffect(() => {
@@ -52,7 +60,6 @@ export function useAppBootstrap() {
   }, [setBackgroundBlurSupported]);
 
   // Apply the Wayland background blur switch and the matching translucent shell.
-  const backgroundBlur = config?.background_blur;
   useEffect(() => {
     if (backgroundBlur === undefined || backgroundBlurSupported === null) return;
     if (!backgroundBlurSupported) {
@@ -80,17 +87,15 @@ export function useAppBootstrap() {
     const init = async () => {
       const app = useAppStore.getState();
       const live = useLiveStore.getState();
-      const [cfg, dbg] = await Promise.all([
-        api.getConfig(),
-        api.isDebugMode().catch(() => false),
-      ]);
-      if (cancelled) return;
-      app.setDebugMode(dbg);
-      app.setConfig(cfg);
-      applyTheme(cfg.theme);
-      setLanguagePref(cfg.language || 'auto');
-
       try {
+        const [cfg, dbg] = await Promise.all([
+          api.getConfig(),
+          api.isDebugMode().catch(() => false),
+        ]);
+        if (cancelled) return;
+        app.setDebugMode(dbg);
+        app.setConfig(cfg);
+
         const [{ list }, ifaces, wifis, verInfo, recentLogs, currentLevel] = await Promise.all([
           app.refreshAccounts(),
           api.listInterfaces(),
@@ -105,17 +110,11 @@ export function useAppBootstrap() {
         live.prependRecentLogs(recentLogs);
         app.setInterfaces(ifaces);
         app.setWifiInterfaces(wifis);
-        app.setSelectedWifi(
-          cfg.preferred_wifi_iface && wifis.includes(cfg.preferred_wifi_iface)
-            ? cfg.preferred_wifi_iface
-            : wifis[0] ?? '',
-        );
         const matchedLan = resolveLanInterface(
           ifaces,
           cfg.preferred_lan_iface,
           cfg.preferred_lan_ip,
         );
-        app.setSelectedLanIp(matchedLan?.address ?? '');
         if (!cfg.preferred_lan_iface && matchedLan) {
           void app.patchConfig((cur) => ({
             ...cur,
@@ -135,18 +134,18 @@ export function useAppBootstrap() {
     return () => {
       cancelled = true;
     };
-  }, [setLanguagePref]);
+  }, []);
 
-  // Auto-load apps for the selected device when viewing Apps tab
+  // Auto-load apps once per connected device when viewing Apps tab
   useEffect(() => {
     if (
       activeTab === 'apps' &&
       selectedDeviceId &&
       selectedConnected &&
-      appsCount === 0 &&
+      !appsAttempted &&
       !appsLoading
     ) {
       void useAppStore.getState().refreshApps(selectedDeviceId);
     }
-  }, [activeTab, appsCount, appsLoading, selectedConnected, selectedDeviceId]);
+  }, [activeTab, appsAttempted, appsLoading, selectedConnected, selectedDeviceId]);
 }

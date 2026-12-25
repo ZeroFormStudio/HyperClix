@@ -29,7 +29,6 @@ export function ViewerWindow({ streamId }: ViewerWindowProps) {
     phoneDimsRef: stream.phoneDimsRef,
     isFullscreenRef: stream.isFullscreenRef,
     setIsFullscreen: stream.setIsFullscreen,
-    lastGainBpRef: stream.lastGainBpRef,
   });
 
   const canvasDisplaySize = computeCanvasDisplaySize(stream.viewportSize, stream.phoneDims);

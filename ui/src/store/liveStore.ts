@@ -46,7 +46,6 @@ interface LiveStore {
   toasts: ToastItem[];
   transfers: Record<string, TransferUiItem>;
 
-  pushLog: (level: 'info' | 'error', message: string) => void;
   appendLogs: (entries: LogEntryDto[]) => void;
   prependRecentLogs: (recentLogs: LogEntryDto[]) => void;
   clearLogs: () => void;
@@ -58,13 +57,8 @@ interface LiveStore {
   handleTransferEvent: (signal: TransferSignalDto) => void;
 }
 
-export const useLiveStore = create<LiveStore>((set, get) => ({
-  logs: [],
-  logLevel: 'info',
-  toasts: [],
-  transfers: {},
-
-  pushLog: (level, message) => {
+export const useLiveStore = create<LiveStore>((set, get) => {
+  const pushLog = (level: 'info' | 'error', message: string) => {
     const entry: LogEntryDto = {
       ts_ms: Date.now(),
       level: level === 'error' ? 'ERROR' : 'INFO',
@@ -73,40 +67,46 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
       message,
     };
     set((s) => ({ logs: [...s.logs, entry].slice(-2000) }));
-  },
+  };
 
-  appendLogs: (entries) => {
-    if (entries.length === 0) return;
-    set((s) => ({ logs: [...s.logs, ...entries].slice(-2000) }));
-  },
+  return {
+    logs: [],
+    logLevel: 'info',
+    toasts: [],
+    transfers: {},
 
-  prependRecentLogs: (recentLogs) => {
-    if (recentLogs.length === 0) return;
-    set((s) => {
-      const seen = new Set(recentLogs.map((e) => `${e.ts_ms}:${e.source}:${e.message}`));
-      const tail = s.logs.filter((e) => !seen.has(`${e.ts_ms}:${e.source}:${e.message}`));
-      return { logs: [...recentLogs, ...tail].slice(-2000) };
-    });
-  },
+    appendLogs: (entries) => {
+      if (entries.length === 0) return;
+      set((s) => ({ logs: [...s.logs, ...entries].slice(-2000) }));
+    },
 
-  clearLogs: () => set({ logs: [] }),
-  setLogLevel: (logLevel) => set({ logLevel }),
+    prependRecentLogs: (recentLogs) => {
+      if (recentLogs.length === 0) return;
+      set((s) => {
+        const seen = new Set(recentLogs.map((e) => `${e.ts_ms}:${e.source}:${e.message}`));
+        const tail = s.logs.filter((e) => !seen.has(`${e.ts_ms}:${e.source}:${e.message}`));
+        return { logs: [...recentLogs, ...tail].slice(-2000) };
+      });
+    },
 
-  changeLogLevel: (lvl) => {
-    void runAction(
-      () => api.setLogLevel(lvl),
-      (applied) => set({ logLevel: applied }),
-    );
-  },
+    clearLogs: () => set({ logs: [] }),
+    setLogLevel: (logLevel) => set({ logLevel }),
 
-  notify: (kind, text) => {
-    get().pushLog(kind, text);
-    const id = toastSeq++;
-    set((s) => ({ toasts: [...s.toasts.slice(-2), { id, kind, text }] }));
-    window.setTimeout(() => {
-      set((s) => ({ toasts: s.toasts.filter((item) => item.id !== id) }));
-    }, 4200);
-  },
+    changeLogLevel: (lvl) => {
+      void runAction(
+        () => api.setLogLevel(lvl),
+        (applied) => set({ logLevel: applied }),
+      );
+    },
+
+    notify: (kind, text) => {
+      pushLog(kind, text);
+      const id = toastSeq++;
+      set((s) => ({ toasts: [...s.toasts.slice(-2), { id, kind, text }] }));
+      window.setTimeout(() => {
+        set((s) => ({ toasts: s.toasts.filter((item) => item.id !== id) }));
+      }, 4200);
+    },
 
   registerOutgoingTransfer: (id, deviceId, deviceName) => {
     set((s) => {
@@ -297,7 +297,8 @@ export const useLiveStore = create<LiveStore>((set, get) => ({
         return;
     }
   },
-}));
+};
+});
 
 /** Execute an async UI command, forwarding any thrown error to the toast/log notifier. */
 export async function runAction<T>(

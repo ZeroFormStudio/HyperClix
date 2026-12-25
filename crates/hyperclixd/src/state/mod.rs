@@ -6,9 +6,11 @@ mod session;
 mod tests;
 
 pub(crate) use features::call_snapshot_to_dto;
+#[cfg(test)]
+pub(crate) use features::{RotationMatchContext, find_rotated_ble_device};
 pub(crate) use session::transfer_event_to_dto;
 
-use crate::{clipboard::ClipboardHub, i18n, tray::HyperClixTray};
+use crate::{clipboard::ClipboardHub, i18n, notify::NotificationHub, tray::HyperClixTray};
 use hyperclix_core::{
     Account, Session,
     calling::CallController,
@@ -22,13 +24,14 @@ use hyperclix_core::{
 };
 use hyperclix_ipc::{
     ActiveCallDto, CallStateSignalDto, ClipboardHistoryEntry, DAEMON_OBJECT_PATH, DaemonErrorDto,
-    DaemonSettings, LogEntryDto, SessionSummary, TransferSignalDto,
+    DaemonSettings, SessionSummary, TransferSignalDto,
 };
 use hyperclix_media::WfdBridge;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
+    time::{Duration, Instant},
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -38,14 +41,14 @@ use zbus::{Connection, object_server::SignalEmitter};
 
 pub(crate) struct ActiveScreen {
     pub screen: Screen,
-    pub bridge: Option<WfdBridge>,
+    pub bridge: WfdBridge,
     pub audio_task: AbortHandle,
     pub watcher_task: AbortHandle,
 }
 
 pub(crate) struct ActiveCamera {
     pub preview: Arc<CameraPreview>,
-    pub bridge: Option<WfdBridge>,
+    pub bridge: WfdBridge,
     pub watcher_task: AbortHandle,
 }
 
@@ -193,19 +196,15 @@ impl ActiveSession {
         for task in self.transfers.values() {
             task.cancel();
         }
-        for (_, mut active) in self.screens {
+        for (_, active) in self.screens {
             active.audio_task.abort();
             active.watcher_task.abort();
-            if let Some(bridge) = active.bridge.take() {
-                let _ = bridge.close().await;
-            }
+            let _ = active.bridge.close().await;
             let _ = active.screen.close().await;
         }
-        for (_, mut active) in self.cameras {
+        for (_, active) in self.cameras {
             active.watcher_task.abort();
-            if let Some(bridge) = active.bridge.take() {
-                let _ = bridge.close().await;
-            }
+            let _ = active.bridge.close().await;
             let _ = active.preview.close().await;
         }
         if let Some(clip) = self.clipboard {
@@ -223,6 +222,11 @@ impl ActiveSession {
     }
 }
 
+pub(crate) struct CachedBleDevice {
+    pub device: BleDevice,
+    pub seen_at: Instant,
+}
+
 pub(crate) struct PendingConnect {
     pub seq: u64,
     pub cancel: watch::Sender<bool>,
@@ -230,13 +234,14 @@ pub(crate) struct PendingConnect {
 
 pub(crate) struct DaemonState {
     pub account: Option<Account>,
-    pub ble_cache: BTreeMap<String, BleDevice>,
+    pub ble_cache: BTreeMap<String, CachedBleDevice>,
     pub sessions: BTreeMap<String, ActiveSession>,
     pub next_session_gen: u64,
     pub pending_connects: BTreeMap<String, PendingConnect>,
     pub connect_seq: u64,
     pub ble_connect_lock: Arc<Mutex<()>>,
     pub clipboard_hub: Option<ClipboardHub>,
+    pub notification_hub: Option<NotificationHub>,
     pub receive: watch::Sender<ReceiveSettings>,
     pub settings: DaemonSettings,
     pub language: String,
@@ -247,7 +252,7 @@ pub(crate) struct DaemonState {
     pub login_gen: u64,
     pub login_task: Option<AbortHandle>,
     pub login_staging: Option<PathBuf>,
-    pub log_buffer: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    pub log_relay: hyperclix_ipc::logging::LiveLogRelay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -315,6 +320,7 @@ impl DaemonState {
                 connect_seq: 0,
                 ble_connect_lock: Arc::new(Mutex::new(())),
                 clipboard_hub: None,
+                notification_hub: None,
                 receive,
                 settings: cfg,
                 language,
@@ -325,7 +331,7 @@ impl DaemonState {
                 login_gen: 0,
                 login_task: None,
                 login_staging: None,
-                log_buffer: Arc::new(StdMutex::new(VecDeque::new())),
+                log_relay: hyperclix_ipc::logging::LiveLogRelay::new("daemon", 1000, 1024).0,
             },
             shutdown_rx,
         )
@@ -370,6 +376,30 @@ impl DaemonState {
         {
             self.pending_connects.remove(target_key);
         }
+    }
+
+    pub(crate) fn cache_ble_device(&mut self, device: BleDevice) {
+        let key = device.address.trim().to_ascii_uppercase();
+        if !key.is_empty() {
+            self.ble_cache.insert(
+                key,
+                CachedBleDevice {
+                    device,
+                    seen_at: Instant::now(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn cached_ble_device(&self, ble_address: &str, ttl: Duration) -> Option<BleDevice> {
+        let key = ble_address.trim().to_ascii_uppercase();
+        let entry = self.ble_cache.get(&key)?;
+        (entry.seen_at.elapsed() <= ttl).then(|| entry.device.clone())
+    }
+
+    pub(crate) fn evict_ble_cache(&mut self, ble_address: &str) {
+        let key = ble_address.trim().to_ascii_uppercase();
+        self.ble_cache.remove(&key);
     }
 }
 
@@ -507,6 +537,18 @@ impl HyperClixDaemon {
         hub
     }
 
+    pub(crate) async fn notification_hub(&self) -> NotificationHub {
+        let mut st = self.state.lock().await;
+        if let Some(hub) = st.notification_hub.as_ref()
+            && !hub.is_closed()
+        {
+            return hub.clone();
+        }
+        let hub = NotificationHub::spawn(self.bus.clone());
+        st.notification_hub = Some(hub.clone());
+        hub
+    }
+
     /// Stop background startup auto-reconnect without affecting active sessions.
     pub(crate) async fn stop_startup_reconnect(&self) {
         self.state
@@ -622,7 +664,7 @@ impl HyperClixDaemon {
         }
     }
 
-    pub(crate) async fn emit_phase(&self, msg: &str) {
+    pub(crate) fn emit_phase(&self, msg: &str) {
         tracing::info!(target: "phase", "{msg}");
     }
 
@@ -652,6 +694,20 @@ impl HyperClixDaemon {
     pub(crate) async fn emit_ui_action(&self, action: &str) {
         if let Some(em) = self.emitter() {
             let _ = Self::ui_action_requested(&em, action).await;
+        }
+    }
+
+    pub(crate) async fn launch_or_activate_ui(&self, action: &str) {
+        if hyperclix_ipc::process::is_ui_running() {
+            self.emit_ui_action(action).await;
+            return;
+        }
+        let arg = format!("--action={action}");
+        if let Err(err) = hyperclix_ipc::process::spawn_sibling("hyperclix-ui", &[&arg]) {
+            tracing::warn!(
+                "[hyperclixd] failed to launch hyperclix-ui: {err:#}; falling back to D-Bus signal"
+            );
+            self.emit_ui_action(action).await;
         }
     }
 
@@ -697,7 +753,6 @@ impl HyperClixDaemon {
         }
 
         let resolved_lang = i18n::resolve_locale(&settings.language);
-        let raw_lang = settings.language.clone();
         let tray = {
             let mut st = self.state.lock().await;
             let next = ReceiveSettings {
@@ -712,11 +767,11 @@ impl HyperClixDaemon {
             }
             st.settings = settings;
             let lang_changed = st.language != resolved_lang;
-            st.language = resolved_lang;
+            st.language = resolved_lang.clone();
             lang_changed.then(|| st.tray.clone()).flatten()
         };
         if let Some(tray) = tray {
-            tray.update(move |t| t.set_language(&raw_lang)).await;
+            tray.update(move |t| t.set_language(resolved_lang)).await;
         }
         Ok(())
     }

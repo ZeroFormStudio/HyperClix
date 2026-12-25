@@ -26,9 +26,9 @@ interface ConnectionSetupCardsProps {
   onSelectWifi: (iface: string) => void;
   onSelectLanIp: (ip: string) => void;
   onSelectConnectedDevice: (deviceId: string) => void;
-  onConnectBleP2p: (address: string, name?: string) => void;
-  onConnectBleLan: (address: string, name?: string) => void;
-  onConnectLan: (peerIp: string, port: number, name?: string, localIp?: string) => void;
+  onConnectBleP2p: (address: string) => void;
+  onConnectBleLan: (address: string) => void;
+  onConnectLan: (peerIp: string, port: number, localIp?: string) => void;
   onConnectSavedDevice: (dev: SavedDeviceConfig) => void;
   onToggleAutoConnect: (deviceId: string) => void;
   onForgetSavedDevice: (deviceId: string) => void;
@@ -94,8 +94,13 @@ export function ConnectionSetupCards({
             {t('dashboard.savedDevices', { count: savedDevices.length })}
           </div>
           {savedDevices.map((saved) => {
-            const targetKey = `saved:${saved.device_id}`;
-            const isConnecting = Boolean(connectingTargets[targetKey]);
+            const candidateKeys = [
+              `saved:${saved.device_id}`,
+              saved.ble_address ? `ble:${saved.ble_address.trim().toUpperCase()}` : null,
+              saved.lan_ip && saved.lan_port ? `lan:${saved.lan_ip}:${saved.lan_port}` : null,
+            ].filter((k): k is string => Boolean(k));
+            const activeConnectKey = candidateKeys.find((k) => connectingTargets[k]) ?? null;
+            const isConnecting = activeConnectKey !== null;
             const onlineSession =
               sessions[saved.device_id] ??
               Object.values(sessions).find(
@@ -170,7 +175,7 @@ export function ConnectionSetupCards({
                       <button
                         type="button"
                         disabled={isConnecting}
-                        onClick={() => onConnectBleLan(saved.ble_address!, saved.name)}
+                        onClick={() => onConnectBleLan(saved.ble_address!)}
                         className="ln-btn-sec px-2 py-1.5 text-xs flex items-center gap-1"
                       >
                         <Wifi size={12} />
@@ -180,7 +185,7 @@ export function ConnectionSetupCards({
                         <button
                           type="button"
                           disabled={isConnecting || !selectedWifi}
-                          onClick={() => onConnectBleP2p(saved.ble_address!, saved.name)}
+                          onClick={() => onConnectBleP2p(saved.ble_address!)}
                           className="ln-btn-sec px-2 py-1.5 text-xs"
                         >
                           BLE → P2P
@@ -198,10 +203,10 @@ export function ConnectionSetupCards({
                       <Check size={12} />
                       <span>{t('dashboard.viewDevice')}</span>
                     </button>
-                  ) : isConnecting ? (
+                  ) : activeConnectKey ? (
                     <button
                       type="button"
-                      onClick={() => onCancelConnect(targetKey)}
+                      onClick={() => onCancelConnect(activeConnectKey)}
                       className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1"
                     >
                       <X size={12} />

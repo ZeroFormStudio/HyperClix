@@ -5,7 +5,9 @@ use crate::state::{ConnectGuard, ConnectOrigin, HyperClixDaemon, wait_cancelled}
 use hyperclix_core::{
     Account, ConnectOptions, DeviceProfile, LinkKind, Session,
     discovery::{self, DeviceEndpoint},
-    proximity::{BleDevice, NearbyOptions, NearbyScanner, UpgradeClient, UpgradeTarget},
+    proximity::{
+        BleDevice, NearbyOptions, NearbyScanner, UpgradeClient, UpgradeTarget, is_ble_unreachable,
+    },
 };
 use hyperclix_ipc::{
     BleDeviceDto, ConnectDeviceRequest, DaemonSettings, InterfaceDto, SavedDeviceConfig,
@@ -22,9 +24,19 @@ const RECONNECT_RETRY_DELAYS: [Duration; 3] = [
 ];
 const RECONNECT_MDNS_TIMEOUT: Duration = Duration::from_secs(3);
 
+struct BleSmartTarget<'a> {
+    ble_address: &'a str,
+    saved: Option<&'a SavedDeviceConfig>,
+    preferred_local_ip: Option<Ipv4Addr>,
+    device_name: &'a str,
+    wifi_iface: &'a str,
+}
+
 struct BleConnectContext {
     norm_ble: String,
     device: BleDevice,
+    saved: Option<SavedDeviceConfig>,
+    rotated: bool,
     guard: ConnectGuard,
     cancelled: watch::Receiver<bool>,
     ble_guard: OwnedMutexGuard<()>,
@@ -89,7 +101,7 @@ impl HyperClixDaemon {
                 advertising_id: (d.advertisement.advertising_id != 0)
                     .then(|| format!("{:08x}", d.advertisement.advertising_id)),
             });
-            cache.ble_cache.insert(d.address.clone(), d);
+            cache.cache_ble_device(d);
         }
         serde_json::to_string(&dtos).map_err(dbus_err)
     }
@@ -170,23 +182,23 @@ impl HyperClixDaemon {
             ));
         };
 
-        let (guard, mut cancelled) = self.begin_connect(target_key, origin).await?;
+        let (guard, mut cancelled) = self.begin_connect(target_key.clone(), origin).await?;
         let mut lan_err = None;
         if let Some((peer_ip, port)) = lan_peer {
-            match dial_lan(
-                &account,
-                requested_local,
-                peer_ip,
-                port,
-                &name,
-                &wifi_iface,
-                &mut cancelled,
-            )
-            .await
+            match self
+                .dial_lan(
+                    &account,
+                    requested_local,
+                    (peer_ip, port),
+                    &name,
+                    &wifi_iface,
+                    &mut cancelled,
+                )
+                .await
             {
                 Ok((session, upgrader)) => {
                     return self
-                        .finalize_connect(session, name, None, &cancelled, guard, upgrader)
+                        .finalize_connect(session, name, ble_addr, &cancelled, guard, upgrader)
                         .await;
                 }
                 Err(err) => {
@@ -206,20 +218,26 @@ impl HyperClixDaemon {
                 fdo::Error::InvalidArgs("device has no reachable LAN or Bluetooth address".into())
             }));
         };
-        let (session, inbound_upgrader) = self
+        let saved = self
+            .find_saved_device(&account.account_key(), Some(&target_key), &norm_ble)
+            .await;
+        let (session, inbound_upgrader, actual_ble) = self
             .dial_ble_smart(
                 &account,
-                &norm_ble,
-                requested_local,
-                &name,
-                &wifi_iface,
+                BleSmartTarget {
+                    ble_address: &norm_ble,
+                    saved: saved.as_ref(),
+                    preferred_local_ip: requested_local,
+                    device_name: &name,
+                    wifi_iface: &wifi_iface,
+                },
                 &mut cancelled,
             )
             .await?;
         self.finalize_connect(
             session,
             name,
-            Some(norm_ble),
+            Some(actual_ble),
             &cancelled,
             guard,
             inbound_upgrader,
@@ -246,17 +264,17 @@ impl HyperClixDaemon {
             .await;
         let requested_local = parse_optional_ipv4(&local_ip, "local_ip")?;
         let target_key = format!("lan:{peer_ip}:{port}");
-        let (guard, mut cancelled) = self.begin_connect(target_key, origin).await?;
-        let (session, upgrader) = dial_lan(
-            &account,
-            requested_local,
-            peer_ip,
-            port,
-            &name,
-            &wifi_iface,
-            &mut cancelled,
-        )
-        .await?;
+        let (guard, mut cancelled) = self.begin_connect(target_key.clone(), origin).await?;
+        let (session, upgrader) = self
+            .dial_lan(
+                &account,
+                requested_local,
+                (peer_ip, port),
+                &name,
+                &wifi_iface,
+                &mut cancelled,
+            )
+            .await?;
         self.finalize_connect(session, name, None, &cancelled, guard, upgrader)
             .await
     }
@@ -276,9 +294,11 @@ impl HyperClixDaemon {
         let mut ctx = self
             .begin_ble_connect(&account, ble_address, ConnectOrigin::Manual)
             .await?;
-        let upgrader = prepare_upgrader(&account, &wifi_iface, &mut ctx.cancelled).await?;
+        let upgrader = self
+            .prepare_p2p_upgrader(&account, &wifi_iface, &mut ctx.cancelled)
+            .await?;
         let options = connect_options(&name, upgrader.as_deref());
-        let session = Session::connect_ble_to_lan(
+        let session = match Session::connect_ble_to_lan(
             &account,
             &ctx.device,
             local_ip,
@@ -286,7 +306,20 @@ impl HyperClixDaemon {
             ctx.cancelled.clone(),
         )
         .await
-        .map_err(dbus_err)?;
+        {
+            Ok(session) => session,
+            Err(err) => {
+                if is_ble_unreachable(&err) {
+                    self.state.lock().await.evict_ble_cache(&ctx.norm_ble);
+                }
+                return Err(dbus_err(err));
+            }
+        };
+        if ctx.rotated
+            && let Some(ref saved) = ctx.saved
+        {
+            verify_rotated_session(&session, saved, &ctx.norm_ble).await?;
+        }
         drop(ctx.ble_guard);
         self.finalize_connect(
             session,
@@ -310,14 +343,33 @@ impl HyperClixDaemon {
         let (_, name, wifi_iface) = self
             .resolve_connect_prefs("", device_name, wifi_iface)
             .await;
+        let effective_wifi_iface = resolve_effective_wifi_iface(&account, &wifi_iface);
+        if !self.p2p_slot_available(&effective_wifi_iface).await {
+            return Err(fdo::Error::Failed(
+                "Wi-Fi adapter concurrent P2P limit reached; disconnect or downgrade another Direct session first".into(),
+            ));
+        }
         let mut ctx = self
             .begin_ble_connect(&account, ble_address, ConnectOrigin::Manual)
             .await?;
-        let upgrader = open_upgrader(&wifi_iface, &mut ctx.cancelled).await?;
+        let upgrader = open_upgrader(&effective_wifi_iface, &mut ctx.cancelled).await?;
         let options = connect_options(&name, Some(&upgrader));
-        let session = Session::connect_ble(&account, &ctx.device, options, ctx.cancelled.clone())
-            .await
-            .map_err(dbus_err)?;
+        let session =
+            match Session::connect_ble(&account, &ctx.device, options, ctx.cancelled.clone()).await
+            {
+                Ok(session) => session,
+                Err(err) => {
+                    if is_ble_unreachable(&err) {
+                        self.state.lock().await.evict_ble_cache(&ctx.norm_ble);
+                    }
+                    return Err(dbus_err(err));
+                }
+            };
+        if ctx.rotated
+            && let Some(ref saved) = ctx.saved
+        {
+            verify_rotated_session(&session, saved, &ctx.norm_ble).await?;
+        }
         if let Err(err) = upgrader
             .upgrade_to(
                 &session,
@@ -342,53 +394,50 @@ impl HyperClixDaemon {
         .await
     }
 
-    pub(crate) async fn handle_connect_ble_smart(
+    async fn dial_lan(
         &self,
-        ble_address: &str,
-        local_ip: &str,
-        device_name: &str,
+        account: &Account,
+        requested_local: Option<Ipv4Addr>,
+        (peer_ip, port): (Ipv4Addr, u16),
+        name: &str,
         wifi_iface: &str,
-        origin: ConnectOrigin,
-    ) -> fdo::Result<SessionSummary> {
-        let account = self.require_account().await?;
-        let (local_ip, name, wifi_iface) = self
-            .resolve_connect_prefs(local_ip, device_name, wifi_iface)
-            .await;
-        let preferred_local_ip = parse_optional_ipv4(&local_ip, "local_ip")?;
-        let norm_ble = ble_address.trim().to_ascii_uppercase();
-        let (guard, mut cancelled) = self
-            .begin_connect(format!("ble:{norm_ble}"), origin)
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>)> {
+        let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
+        let upgrader = self
+            .prepare_p2p_upgrader(account, wifi_iface, cancelled)
             .await?;
-        let (session, inbound_upgrader) = self
-            .dial_ble_smart(
-                &account,
-                &norm_ble,
-                preferred_local_ip,
-                &name,
-                &wifi_iface,
-                &mut cancelled,
-            )
-            .await?;
-        self.finalize_connect(
-            session,
-            name,
-            Some(norm_ble),
-            &cancelled,
-            guard,
-            inbound_upgrader,
-        )
-        .await
+        let options = connect_options(name, upgrader.as_deref());
+        let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
+        let session = Session::connect(account, &endpoint, options, cancelled.clone())
+            .await
+            .map_err(dbus_err)?;
+        Ok((session, upgrader))
+    }
+
+    async fn prepare_p2p_upgrader(
+        &self,
+        account: &Account,
+        wifi_iface: &str,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> fdo::Result<Option<Arc<UpgradeClient>>> {
+        let effective_wifi_iface = resolve_effective_wifi_iface(account, wifi_iface);
+        if self.p2p_slot_available(&effective_wifi_iface).await {
+            prepare_upgrader(account, &effective_wifi_iface, cancelled).await
+        } else {
+            tracing::info!(
+                "[hyperclixd] Wi-Fi concurrent P2P slot already saturated; staying on LAN"
+            );
+            Ok(None)
+        }
     }
 
     async fn dial_ble_smart(
         &self,
         account: &Account,
-        norm_ble: &str,
-        preferred_local_ip: Option<Ipv4Addr>,
-        name: &str,
-        wifi_iface: &str,
+        target: BleSmartTarget<'_>,
         cancelled: &mut watch::Receiver<bool>,
-    ) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>)> {
+    ) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>, String)> {
         let ble_lock = self.state.lock().await.ble_connect_lock.clone();
         let _ble_guard = tokio::select! {
             biased;
@@ -397,37 +446,89 @@ impl HyperClixDaemon {
             }
             permit = ble_lock.lock_owned() => permit,
         };
-        let device = self
-            .resolve_ble_device(account, norm_ble, cancelled)
+        let resolved = self
+            .resolve_ble_device(account, target.ble_address, target.saved, cancelled)
             .await?;
-        let effective_wifi_iface = resolve_effective_wifi_iface(account, wifi_iface);
-        let upgrader = if self.p2p_slot_available(&effective_wifi_iface).await {
-            prepare_upgrader(account, &effective_wifi_iface, cancelled).await?
-        } else {
-            tracing::info!(
-                "[hyperclixd] Wi-Fi concurrent P2P slot already saturated; preferring LAN for {norm_ble}"
-            );
-            None
-        };
+        let upgrader = self
+            .prepare_p2p_upgrader(account, target.wifi_iface, cancelled)
+            .await?;
         let options = ConnectOptions {
-            device_name: name.to_owned(),
+            device_name: target.device_name.to_owned(),
             ..Default::default()
         };
-        let session = Session::connect_ble_smart(
+        let (session, actual_ble) = match Session::connect_ble_smart(
             account,
-            &device,
-            preferred_local_ip,
+            &resolved.device,
+            target.preferred_local_ip,
             upgrader.as_deref().cloned(),
-            options,
+            options.clone(),
             cancelled.clone(),
         )
         .await
-        .map_err(dbus_err)?;
+        {
+            Ok(session) => {
+                let actual = resolved.device.address.trim().to_ascii_uppercase();
+                if resolved.rotated
+                    && let Some(saved) = target.saved
+                {
+                    verify_rotated_session(&session, saved, &actual).await?;
+                }
+                (session, actual)
+            }
+            Err(err) => {
+                let can_retry_rotated = !*cancelled.borrow()
+                    && !resolved.rotated
+                    && is_ble_unreachable(&err)
+                    && target.saved.is_some();
+                if is_ble_unreachable(&err) {
+                    self.state
+                        .lock()
+                        .await
+                        .evict_ble_cache(&resolved.device.address);
+                }
+                if !can_retry_rotated {
+                    return Err(dbus_err(err));
+                }
+                let saved = target.saved.unwrap();
+                tracing::info!(
+                    "[hyperclixd] BLE MAC {} unreachable ({err:#}); scanning for rotated BLE MAC of saved device {} ({})",
+                    target.ble_address,
+                    saved.name,
+                    saved.device_id,
+                );
+                let Some(fresh) = self
+                    .scan_rotated_ble_device(account, saved, target.ble_address, cancelled)
+                    .await?
+                else {
+                    return Err(dbus_err(err));
+                };
+                let fresh_mac = fresh.address.trim().to_ascii_uppercase();
+                tracing::info!(
+                    "[hyperclixd] retrying saved device {} ({}) with rotated BLE MAC {} -> {}",
+                    saved.name,
+                    saved.device_id,
+                    target.ble_address,
+                    fresh_mac,
+                );
+                let session = Session::connect_ble_smart(
+                    account,
+                    &fresh,
+                    target.preferred_local_ip,
+                    upgrader.as_deref().cloned(),
+                    options,
+                    cancelled.clone(),
+                )
+                .await
+                .map_err(dbus_err)?;
+                verify_rotated_session(&session, saved, &fresh_mac).await?;
+                (session, fresh_mac)
+            }
+        };
         drop(_ble_guard);
         let inbound_upgrader = (session.link_kind() == Some(LinkKind::Lan))
             .then_some(upgrader)
             .flatten();
-        Ok((session, inbound_upgrader))
+        Ok((session, inbound_upgrader, actual_ble))
     }
 
     pub(super) async fn handle_upgrade_to_p2p(
@@ -622,14 +723,21 @@ impl HyperClixDaemon {
                     else {
                         continue;
                     };
+                    let req = ConnectDeviceRequest {
+                        target_key: if target.device_id.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("saved:{}", target.device_id.trim())
+                        },
+                        lan_ip: None,
+                        lan_port: None,
+                        ble_address: Some(ble.to_owned()),
+                        local_ip: lan_ip.clone(),
+                        device_name: settings.device_name.clone(),
+                        wifi_iface: settings.preferred_wifi_iface.clone(),
+                    };
                     if let Err(err) = daemon
-                        .handle_connect_ble_smart(
-                            ble,
-                            &lan_ip,
-                            &settings.device_name,
-                            &settings.preferred_wifi_iface,
-                            ConnectOrigin::StartupReconnect,
-                        )
+                        .handle_connect_device(req, ConnectOrigin::StartupReconnect)
                         .await
                     {
                         tracing::info!(
@@ -678,12 +786,18 @@ impl HyperClixDaemon {
             }
             permit = ble_lock.lock_owned() => permit,
         };
-        let device = self
-            .resolve_ble_device(account, ble_address, &mut cancelled)
+        let saved = self
+            .find_saved_device(&account.account_key(), None, &norm_ble)
+            .await;
+        let resolved = self
+            .resolve_ble_device(account, &norm_ble, saved.as_ref(), &mut cancelled)
             .await?;
+        let actual_ble = resolved.device.address.trim().to_ascii_uppercase();
         Ok(BleConnectContext {
-            norm_ble,
-            device,
+            norm_ble: actual_ble,
+            device: resolved.device,
+            saved,
+            rotated: resolved.rotated,
             guard,
             cancelled,
             ble_guard,
@@ -780,25 +894,6 @@ impl HyperClixDaemon {
             .unwrap_or(summary);
         Ok(latest)
     }
-}
-
-async fn dial_lan(
-    account: &Account,
-    requested_local: Option<Ipv4Addr>,
-    peer_ip: Ipv4Addr,
-    port: u16,
-    name: &str,
-    wifi_iface: &str,
-    cancelled: &mut watch::Receiver<bool>,
-) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>)> {
-    let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
-    let upgrader = prepare_upgrader(account, wifi_iface, cancelled).await?;
-    let options = connect_options(name, upgrader.as_deref());
-    let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
-    let session = Session::connect(account, &endpoint, options, cancelled.clone())
-        .await
-        .map_err(dbus_err)?;
-    Ok((session, upgrader))
 }
 
 fn fallback_trimmed(requested: &str, configured: &str) -> String {
@@ -901,7 +996,7 @@ async fn prepare_upgrader(
 }
 
 /// Resolve the live IPv4 of `preferred_lan_iface`, falling back to legacy `preferred_lan_ip`.
-pub(crate) fn resolve_preferred_lan_ip(settings: &hyperclix_ipc::DaemonSettings) -> String {
+fn resolve_preferred_lan_ip(settings: &hyperclix_ipc::DaemonSettings) -> String {
     let iface_name = settings.preferred_lan_iface.trim();
     if !iface_name.is_empty()
         && let Ok(ifaces) = discovery::interfaces()
@@ -987,6 +1082,31 @@ pub(crate) fn find_matching_lan_endpoint<'a>(
     }
     let target_ip = saved.lan_ip.as_deref()?.trim().parse::<Ipv4Addr>().ok()?;
     devices.iter().find(|ep| ep.ip == target_ip)
+}
+
+async fn verify_rotated_session(
+    session: &Session,
+    saved: &SavedDeviceConfig,
+    rotated_mac: &str,
+) -> fdo::Result<()> {
+    let expected = saved.device_id.trim();
+    if !hyperclix_ipc::is_short_id(expected) {
+        return Ok(());
+    }
+    let actual_id = session.peer_device_id();
+    let actual = actual_id.trim();
+    if hyperclix_ipc::is_short_id(actual) && !actual.eq_ignore_ascii_case(expected) {
+        tracing::warn!(
+            "[hyperclixd] rotated BLE candidate {rotated_mac} authenticated as device_id={actual_id} instead of expected {}; closing",
+            saved.device_id,
+        );
+        let _ = session.close().await;
+        return Err(fdo::Error::Failed(format!(
+            "nearby BLE device {rotated_mac} belongs to a different device ({actual_id}); original device {} was not found",
+            saved.name
+        )));
+    }
+    Ok(())
 }
 
 fn connect_options(name: &str, upgrader: Option<&UpgradeClient>) -> ConnectOptions {

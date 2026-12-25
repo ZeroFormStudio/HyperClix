@@ -152,7 +152,7 @@ sudo ./packaging/uninstall.sh
 
 ### Arch Linux (AUR)
 
-Community packages maintained by [@Nixie24](https://github.com/Nixie24/aur-hyperclix):
+Community packages maintained by [@Nixie24](https://github.com/Nixie24/hyperclix-aur):
 
 - [`hyperclix`](https://aur.archlinux.org/packages/hyperclix) — builds from source
 - [`hyperclix-bin`](https://aur.archlinux.org/packages/hyperclix-bin) — prebuilt binary package

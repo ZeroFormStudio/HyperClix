@@ -272,3 +272,201 @@ fn startup_reconnect_filters_and_matches_endpoints() {
         Ipv4Addr::new(192, 168, 1, 50)
     );
 }
+
+#[test]
+fn rotated_ble_matching_handles_tiers_and_multi_device_guards() {
+    use hyperclix_core::proximity::{Advertisement, BleDevice};
+    use hyperclix_ipc::SavedDeviceConfig;
+    use std::collections::BTreeSet;
+
+    let make_saved = |id: &str, name: &str, device_type: u32, mac: &str| SavedDeviceConfig {
+        device_id: id.into(),
+        name: name.into(),
+        device_type,
+        ble_address: Some(mac.into()),
+        lan_ip: None,
+        lan_port: None,
+        account_id: "acc-1".into(),
+        auto_connect: true,
+        last_connected_ms: 0,
+    };
+    let make_ble = |mac: &str,
+                    name: &str,
+                    device_type: u8,
+                    same_account: Option<bool>,
+                    adv_id: u32,
+                    rssi: i16| {
+        let mut dev = BleDevice::from_address(mac, "random");
+        dev.name = name.into();
+        dev.rssi = Some(rssi);
+        dev.advertisement = Advertisement {
+            flags: 1,
+            device_type,
+            advertising_id: adv_id,
+            same_account,
+            name: (!name.is_empty()).then(|| name.into()),
+            records: Vec::new(),
+        };
+        dev
+    };
+
+    let target = make_saved("A1B2C3D4", "Xiaomi 15 Ultra", 1, "11:11:11:11:11:11");
+    let other_phone = make_saved("55667788", "POCO F8 Ultra", 1, "22:22:22:22:22:22");
+    let ctx = RotationMatchContext {
+        connected_ids: BTreeSet::from(["DEADBEEF".into()]),
+        connected_ble: BTreeSet::from(["33:33:33:33:33:33".into()]),
+        other_saved: vec![other_phone],
+    };
+
+    // Tier 1: exact 8-hex advertising_id wins over stronger RSSI sibling phone.
+    let scanned = vec![
+        make_ble(
+            "44:44:44:44:44:44",
+            "Xiaomi 15 Ultra",
+            1,
+            Some(true),
+            0,
+            -40,
+        ),
+        make_ble(
+            "AA:AA:AA:AA:AA:AA",
+            "Renamed Phone",
+            1,
+            Some(true),
+            0xA1B2_C3D4,
+            -65,
+        ),
+    ];
+    assert_eq!(
+        find_rotated_ble_device(&scanned, &target, "11:11:11:11:11:11", &ctx, false)
+            .unwrap()
+            .address,
+        "AA:AA:AA:AA:AA:AA"
+    );
+
+    // Tier 2: exact normalized name match when advertising_id is absent/ephemeral.
+    let scanned = vec![
+        make_ble("44:44:44:44:44:44", "Other Account", 1, Some(false), 0, -35),
+        make_ble(
+            "55:55:55:55:55:55",
+            "xiaomi 15 ultra",
+            1,
+            Some(true),
+            0,
+            -55,
+        ),
+    ];
+    assert_eq!(
+        find_rotated_ble_device(&scanned, &target, "11:11:11:11:11:11", &ctx, false)
+            .unwrap()
+            .address,
+        "55:55:55:55:55:55"
+    );
+
+    // Tier 3: BLE 15-byte UTF-8 truncated prefix match.
+    let scanned = vec![make_ble(
+        "66:66:66:66:66:66",
+        "Xiaomi 15 Ultr",
+        1,
+        Some(true),
+        0,
+        -50,
+    )];
+    assert_eq!(
+        find_rotated_ble_device(&scanned, &target, "11:11:11:11:11:11", &ctx, false)
+            .unwrap()
+            .address,
+        "66:66:66:66:66:66"
+    );
+
+    // Tier 4: generic BLE name matches pre-connect when unique same-account + same-type.
+    let scanned = vec![
+        make_ble("33:33:33:33:33:33", "Xiaomi Device", 1, Some(true), 0, -40), // already connected
+        make_ble("77:77:77:77:77:77", "Xiaomi Pad 7", 3, Some(true), 0, -45),  // tablet, wrong type
+        make_ble("88:88:88:88:88:88", "Xiaomi Device", 1, Some(true), 0, -60), // unique eligible
+    ];
+    assert_eq!(
+        find_rotated_ble_device(&scanned, &target, "11:11:11:11:11:11", &ctx, false)
+            .unwrap()
+            .address,
+        "88:88:88:88:88:88"
+    );
+
+    // Tier 4: renamed phone is NOT matched pre-connect, but IS matched post-failure.
+    let renamed = vec![make_ble(
+        "99:99:99:99:99:99",
+        "Alice Personal",
+        1,
+        Some(true),
+        0,
+        -52,
+    )];
+    assert!(find_rotated_ble_device(&renamed, &target, "11:11:11:11:11:11", &ctx, false).is_none());
+    assert_eq!(
+        find_rotated_ble_device(&renamed, &target, "11:11:11:11:11:11", &ctx, true)
+            .unwrap()
+            .address,
+        "99:99:99:99:99:99"
+    );
+
+    // Excludes candidates claimed by another saved device (by MAC, advertising_id, or name),
+    // already-connected device_id, old MAC, or ambiguous siblings.
+    let blocked = vec![
+        make_ble(
+            "11:11:11:11:11:11",
+            "Xiaomi 15 Ultra",
+            1,
+            Some(true),
+            0,
+            -40,
+        ), // old MAC
+        make_ble("22:22:22:22:22:22", "Xiaomi Device", 1, Some(true), 0, -41), // other saved MAC
+        make_ble(
+            "AB:CD:EF:01:02:03",
+            "Xiaomi Device",
+            1,
+            Some(true),
+            0x5566_7788,
+            -42,
+        ), // other saved ID
+        make_ble("AB:CD:EF:01:02:04", "POCO F8 Ultra", 1, Some(true), 0, -43), // other saved name
+        make_ble(
+            "AB:CD:EF:01:02:05",
+            "Xiaomi Device",
+            1,
+            Some(true),
+            0xDEAD_BEEF,
+            -44,
+        ), // connected ID
+    ];
+    assert!(find_rotated_ble_device(&blocked, &target, "11:11:11:11:11:11", &ctx, true).is_none());
+
+    let ambiguous = vec![
+        make_ble("CA:FE:00:00:00:01", "Phone A", 1, Some(true), 0, -45),
+        make_ble("CA:FE:00:00:00:02", "Phone B", 1, Some(true), 0, -50),
+    ];
+    assert!(
+        find_rotated_ble_device(&ambiguous, &target, "11:11:11:11:11:11", &ctx, true).is_none()
+    );
+}
+
+#[test]
+fn ble_cache_normalizes_keys_enforces_ttl_and_evicts() {
+    use hyperclix_core::proximity::BleDevice;
+
+    let (mut st, _shutdown) = DaemonState::new(None);
+    st.cache_ble_device(BleDevice::from_address("aa:bb:cc:dd:ee:ff", "random"));
+    assert!(
+        st.cached_ble_device("AA:BB:CC:DD:EE:FF", Duration::from_secs(180))
+            .is_some()
+    );
+    assert!(
+        st.cached_ble_device("aa:bb:cc:dd:ee:ff", Duration::ZERO)
+            .is_none()
+    );
+    st.evict_ble_cache("aa:bb:cc:dd:ee:ff");
+    assert!(
+        st.cached_ble_device("AA:BB:CC:DD:EE:FF", Duration::from_secs(180))
+            .is_none()
+    );
+}

@@ -1,12 +1,15 @@
 //! Shared structured tracing logger (file + console + live sink + runtime level reload).
+use crate::LogEntryDto;
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::VecDeque,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
+    future::Future,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::{
     Event, Subscriber,
@@ -221,6 +224,86 @@ pub fn set_level(level: &str) -> Result<String> {
     Ok(normalized.to_owned())
 }
 
+/// Bounded in-memory log ring paired with a batched live forwarding channel.
+#[derive(Clone)]
+pub struct LiveLogRelay {
+    ring: Arc<Mutex<VecDeque<LogEntryDto>>>,
+    rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<LogEntryDto>>>>,
+}
+
+impl LiveLogRelay {
+    /// Creates a bounded ring buffer and live `LogSink` tagged with `source` (e.g. `"daemon"`, `"ui"`).
+    pub fn new(source: &'static str, ring_cap: usize, channel_cap: usize) -> (Self, LogSink) {
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(ring_cap)));
+        let (tx, rx) = tokio::sync::mpsc::channel(channel_cap);
+        let ring_sink = ring.clone();
+        let sink: LogSink = Arc::new(move |rec: LogRecord| {
+            let entry = LogEntryDto {
+                ts_ms: rec.ts_ms,
+                level: rec.level,
+                source: source.to_owned(),
+                target: rec.target,
+                message: rec.message,
+            };
+            if let Ok(mut buf) = ring_sink.lock() {
+                if buf.len() >= ring_cap {
+                    buf.pop_front();
+                }
+                buf.push_back(entry.clone());
+            }
+            let _ = tx.try_send(entry);
+        });
+        (
+            Self {
+                ring,
+                rx: Arc::new(Mutex::new(Some(rx))),
+            },
+            sink,
+        )
+    }
+
+    /// Returns up to `limit` newest buffered log entries (`0` defaults to `500`, capped at `2000`).
+    pub fn recent(&self, limit: usize) -> Vec<LogEntryDto> {
+        let limit = if limit == 0 { 500 } else { limit.min(2000) };
+        let Ok(buf) = self.ring.lock() else {
+            return Vec::new();
+        };
+        let skip = buf.len().saturating_sub(limit);
+        buf.iter().skip(skip).cloned().collect()
+    }
+
+    /// Runs the batching loop flushing up to 64 entries (or after 100ms quiet) per batch.
+    ///
+    /// Returns a `Future` so callers can spawn it onto their own runtime (e.g. `tokio::spawn`
+    /// in daemons or `tauri::async_runtime::spawn` from Tauri's synchronous main thread).
+    pub async fn run_batcher<F, Fut>(self, mut flush: F)
+    where
+        F: FnMut(Vec<LogEntryDto>) -> Fut,
+        Fut: Future<Output = ()>,
+    {
+        let Some(mut rx) = self.rx.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        drop(self);
+        let mut batch = Vec::with_capacity(64);
+        while let Some(first) = rx.recv().await {
+            batch.push(first);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+            while batch.len() < 64 {
+                match tokio::time::timeout_at(deadline, rx.recv()).await {
+                    Ok(Some(item)) => batch.push(item),
+                    Ok(None) => {
+                        flush(std::mem::take(&mut batch)).await;
+                        return;
+                    }
+                    Err(_) => break,
+                }
+            }
+            flush(std::mem::take(&mut batch)).await;
+        }
+    }
+}
+
 fn prune(directory: &Path, prefix: &str, keep: usize) {
     let Ok(entries) = fs::read_dir(directory) else {
         return;
@@ -239,5 +322,49 @@ fn prune(directory: &Path, prefix: &str, keep: usize) {
     logs.sort_by_key(|(modified, _)| *modified);
     for (_, path) in logs.into_iter().rev().skip(keep) {
         let _ = fs::remove_file(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batcher_future_constructs_outside_tokio_and_flushes_on_runtime() {
+        // Must not panic when called on a non-Tokio thread (e.g. Tauri's GUI main thread).
+        let (relay, sink) = LiveLogRelay::new("ui", 16, 16);
+        sink(LogRecord {
+            ts_ms: 1,
+            level: "INFO".into(),
+            target: "test".into(),
+            message: "hello".into(),
+        });
+        drop(sink);
+
+        let flushed = Arc::new(Mutex::new(Vec::<Vec<LogEntryDto>>::new()));
+        let out = flushed.clone();
+        let fut = relay.clone().run_batcher(move |batch| {
+            let out = out.clone();
+            async move {
+                out.lock().unwrap().push(batch);
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let handle = tokio::spawn(fut);
+            handle.await.unwrap();
+            // A second invocation sees the receiver already taken and returns immediately.
+            relay.run_batcher(|_| async {}).await;
+        });
+
+        let batches = flushed.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].len(), 1);
+        assert_eq!(batches[0][0].source, "ui");
+        assert_eq!(batches[0][0].message, "hello");
     }
 }

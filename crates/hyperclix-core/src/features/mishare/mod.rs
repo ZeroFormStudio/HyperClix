@@ -287,19 +287,6 @@ fn task_directory(destination: &Path) -> Result<PathBuf> {
     )))
 }
 
-fn safe_name(name: &str) -> String {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or("");
-    let cleaned: String = base.chars().filter(|c| !c.is_control()).collect();
-    let trimmed = cleaned
-        .trim_start_matches(|c: char| c.is_whitespace() || c == '.')
-        .trim_end();
-    if trimmed.is_empty() {
-        "file".into()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
 struct Outgoing {
     request_id: i32,
     files: Vec<(FileInfo, PathBuf)>,
@@ -332,7 +319,9 @@ async fn prepare_outgoing(
 
 #[cfg(test)]
 mod tests {
-    use super::safe_name;
+    fn safe_name(name: &str) -> String {
+        crate::common::safe_filename(name, "file")
+    }
 
     #[test]
     fn sanitizes_traversal_dotfiles_and_control_characters() {

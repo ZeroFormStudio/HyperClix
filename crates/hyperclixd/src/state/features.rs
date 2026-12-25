@@ -9,40 +9,186 @@ use hyperclix_core::{
     proximity::{BleDevice, NearbyOptions, NearbyScanner},
     relay::RelayEvent,
 };
-use hyperclix_ipc::{ActiveCallDto, ClipboardHistoryEntry, RelayEventDto, RelaySignalDto};
-use std::{sync::Arc, time::Duration};
+use hyperclix_ipc::{
+    ActiveCallDto, ClipboardHistoryEntry, RelayEventDto, RelaySignalDto, SavedDeviceConfig,
+};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 const MAX_CLIPBOARD_HISTORY: usize = 30;
+const BLE_CACHE_TTL: Duration = Duration::from_secs(180);
+const BLE_RESOLVE_SCAN_TIMEOUT: Duration = Duration::from_secs(4);
+const BLE_ROTATION_SCAN_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub(crate) struct ResolvedBleDevice {
+    pub device: BleDevice,
+    pub rotated: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct RotationMatchContext {
+    pub connected_ids: BTreeSet<String>,
+    pub connected_ble: BTreeSet<String>,
+    pub other_saved: Vec<SavedDeviceConfig>,
+}
 
 impl HyperClixDaemon {
+    pub(crate) async fn find_saved_device(
+        &self,
+        account_id: &str,
+        target_key: Option<&str>,
+        ble_address: &str,
+    ) -> Option<SavedDeviceConfig> {
+        let st = self.state.lock().await;
+        if let Some(saved_id) = target_key
+            .and_then(|key| key.strip_prefix("saved:"))
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(found) =
+                st.settings.known_devices.iter().find(|d| {
+                    d.account_id == account_id && d.device_id.eq_ignore_ascii_case(saved_id)
+                })
+        {
+            return Some(found.clone());
+        }
+        let target_ble = ble_address.trim();
+        if target_ble.is_empty() {
+            return None;
+        }
+        st.settings
+            .known_devices
+            .iter()
+            .find(|d| {
+                d.account_id == account_id
+                    && d.ble_address
+                        .as_deref()
+                        .is_some_and(|addr| addr.trim().eq_ignore_ascii_case(target_ble))
+            })
+            .cloned()
+    }
+
+    async fn rotation_match_context(
+        &self,
+        account_id: &str,
+        saved: &SavedDeviceConfig,
+    ) -> RotationMatchContext {
+        let st = self.state.lock().await;
+        let connected_ids = st
+            .sessions
+            .keys()
+            .map(|id| id.trim().to_ascii_uppercase())
+            .collect();
+        let connected_ble = st
+            .sessions
+            .values()
+            .filter_map(|s| s.ble_address.as_deref())
+            .map(|addr| addr.trim().to_ascii_uppercase())
+            .filter(|addr| !addr.is_empty())
+            .collect();
+        let other_saved = st
+            .settings
+            .known_devices
+            .iter()
+            .filter(|d| {
+                d.account_id == account_id && !d.device_id.eq_ignore_ascii_case(&saved.device_id)
+            })
+            .cloned()
+            .collect();
+        RotationMatchContext {
+            connected_ids,
+            connected_ble,
+            other_saved,
+        }
+    }
+
+    async fn scan_ble_until<F>(
+        &self,
+        account: &Account,
+        duration: Duration,
+        cancelled: &mut watch::Receiver<bool>,
+        mut early_match: F,
+    ) -> zbus::fdo::Result<(Option<BleDevice>, Vec<BleDevice>)>
+    where
+        F: FnMut(&[BleDevice]) -> Option<BleDevice>,
+    {
+        let opts = NearbyOptions {
+            adapter: None,
+            duration,
+        };
+        let started = tokio::select! {
+            biased;
+            _ = wait_cancelled(cancelled) => {
+                return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
+            }
+            res = NearbyScanner::start(account, opts) => res,
+        };
+        let scanner = match started {
+            Ok(scanner) => scanner,
+            Err(err) => {
+                tracing::debug!("[hyperclixd] BLE scan unavailable during resolve: {err:#}");
+                return Ok((None, Vec::new()));
+            }
+        };
+        let mut rx = scanner.subscribe();
+        let mut matched = early_match(&rx.borrow());
+        let wait = tokio::time::sleep(duration);
+        tokio::pin!(wait);
+        while matched.is_none() {
+            tokio::select! {
+                biased;
+                _ = wait_cancelled(cancelled) => {
+                    let _ = scanner.close().await;
+                    return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
+                }
+                _ = &mut wait => break,
+                changed = rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    matched = early_match(&rx.borrow());
+                }
+            }
+        }
+        let live_devices = scanner.devices();
+        let _ = scanner.close().await;
+        if !live_devices.is_empty() {
+            let mut st = self.state.lock().await;
+            for d in &live_devices {
+                st.cache_ble_device(d.clone());
+            }
+        }
+        Ok((matched, live_devices))
+    }
+
     /// Resolve a `BleDevice` by MAC address for one-click reconnect:
-    /// 1. Check in-memory `ble_cache` (case-insensitive).
+    /// 1. Check fresh in-memory `ble_cache` (TTL aligned with BlueZ temporary devices).
     /// 2. Query BlueZ `GetManagedObjects` without scanning (fast, preserves `AddressType`).
-    /// 3. Short cancellable BLE scan (up to 4s, exiting early as soon as the MAC appears).
+    /// 3. Short cancellable BLE scan (exiting early on exact MAC or saved device advertising ID match;
+    ///    if `old_mac` is absent, switches to a strong rotated-MAC match when `saved` is known).
     /// 4. Fall back to a minimal `BleDevice::from_address` constructed from the MAC.
     pub(crate) async fn resolve_ble_device(
         &self,
         account: &Account,
         ble_address: &str,
+        saved: Option<&SavedDeviceConfig>,
         cancelled: &mut watch::Receiver<bool>,
-    ) -> zbus::fdo::Result<BleDevice> {
+    ) -> zbus::fdo::Result<ResolvedBleDevice> {
         let target = ble_address.trim();
         if !hyperclix_ipc::mac::is_valid(target) {
             return Err(zbus::fdo::Error::InvalidArgs(format!(
                 "invalid Bluetooth MAC address: {ble_address}"
             )));
         }
+        if let Some(device) = self
+            .state
+            .lock()
+            .await
+            .cached_ble_device(target, BLE_CACHE_TTL)
         {
-            let st = self.state.lock().await;
-            if let Some(device) = st.ble_cache.get(target).cloned().or_else(|| {
-                st.ble_cache
-                    .values()
-                    .find(|d| d.address.eq_ignore_ascii_case(target))
-                    .cloned()
-            }) {
-                return Ok(device);
-            }
+            return Ok(ResolvedBleDevice {
+                device,
+                rotated: false,
+            });
         }
         let lookup = tokio::select! {
             biased;
@@ -52,71 +198,89 @@ impl HyperClixDaemon {
             res = NearbyScanner::lookup_bluez_device(account, target) => res,
         };
         if let Ok(Some(device)) = lookup {
-            self.state
-                .lock()
-                .await
-                .ble_cache
-                .insert(device.address.clone(), device.clone());
-            return Ok(device);
+            self.state.lock().await.cache_ble_device(device.clone());
+            return Ok(ResolvedBleDevice {
+                device,
+                rotated: false,
+            });
         }
 
-        let opts = NearbyOptions {
-            adapter: None,
-            duration: Duration::from_secs(4),
+        let rot_ctx = match saved {
+            Some(s) => Some(self.rotation_match_context(&account.account_key(), s).await),
+            None => None,
         };
-        let started = tokio::select! {
-            biased;
-            _ = wait_cancelled(cancelled) => {
-                return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
-            }
-            res = NearbyScanner::start(account, opts) => res,
-        };
-        if let Ok(scanner) = started {
-            let mut rx = scanner.subscribe();
-            let mut matched = rx
-                .borrow()
-                .iter()
-                .find(|d| d.address.eq_ignore_ascii_case(target))
-                .cloned();
-            let wait = tokio::time::sleep(Duration::from_secs(4));
-            tokio::pin!(wait);
-            while matched.is_none() {
-                tokio::select! {
-                    biased;
-                    _ = wait_cancelled(cancelled) => {
-                        let _ = scanner.close().await;
-                        return Err(zbus::fdo::Error::Failed("connection cancelled".into()));
-                    }
-                    _ = &mut wait => break,
-                    changed = rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                        matched = rx
-                            .borrow()
-                            .iter()
-                            .find(|d| d.address.eq_ignore_ascii_case(target))
-                            .cloned();
-                    }
+        let (matched, live_devices) = self
+            .scan_ble_until(account, BLE_RESOLVE_SCAN_TIMEOUT, cancelled, |devices| {
+                if let Some(exact) = devices
+                    .iter()
+                    .find(|d| d.address.trim().eq_ignore_ascii_case(target))
+                {
+                    return Some(exact.clone());
                 }
+                let (s, ctx) = (saved?, rot_ctx.as_ref()?);
+                match_rotated_by_advertising_id(devices, s, target, ctx).cloned()
+            })
+            .await?;
+        if let Some(device) = matched {
+            let rotated = !device.address.trim().eq_ignore_ascii_case(target);
+            if rotated && let Some(saved) = saved {
+                tracing::info!(
+                    "[hyperclixd] saved device {} ({}) BLE MAC rotated {} -> {} (matched by advertising ID)",
+                    saved.name,
+                    saved.device_id,
+                    target,
+                    device.address,
+                );
             }
-            let live_devices = scanner.devices();
-            let _ = scanner.close().await;
-            if !live_devices.is_empty() {
-                let mut st = self.state.lock().await;
-                for d in live_devices {
-                    st.ble_cache.insert(d.address.clone(), d);
-                }
-            }
-            if let Some(device) = matched {
-                return Ok(device);
-            }
+            return Ok(ResolvedBleDevice { device, rotated });
+        }
+        if let (Some(saved), Some(ctx)) = (saved, rot_ctx.as_ref())
+            && let Some(fresh) = find_rotated_ble_device(&live_devices, saved, target, ctx, false)
+        {
+            tracing::info!(
+                "[hyperclixd] saved device {} ({}) BLE MAC rotated {} -> {} (discovered during scan)",
+                saved.name,
+                saved.device_id,
+                target,
+                fresh.address,
+            );
+            return Ok(ResolvedBleDevice {
+                device: fresh.clone(),
+                rotated: true,
+            });
         }
 
         tracing::info!(
             "[hyperclixd] BLE device {target} not in cache/BlueZ; using minimal MAC record for direct L2CAP connect"
         );
-        Ok(BleDevice::from_address(target, ""))
+        Ok(ResolvedBleDevice {
+            device: BleDevice::from_address(target, ""),
+            rotated: false,
+        })
+    }
+
+    /// Evict a stale BLE MAC and run a fresh cancellable scan to recover a rotated random MAC
+    /// for a saved same-account device.
+    pub(crate) async fn scan_rotated_ble_device(
+        &self,
+        account: &Account,
+        saved: &SavedDeviceConfig,
+        old_mac: &str,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> zbus::fdo::Result<Option<BleDevice>> {
+        self.state.lock().await.evict_ble_cache(old_mac);
+        let ctx = self
+            .rotation_match_context(&account.account_key(), saved)
+            .await;
+        let (matched, live_devices) = self
+            .scan_ble_until(account, BLE_ROTATION_SCAN_TIMEOUT, cancelled, |devices| {
+                match_rotated_by_advertising_id(devices, saved, old_mac, &ctx).cloned()
+            })
+            .await?;
+        if matched.is_some() {
+            return Ok(matched);
+        }
+        Ok(find_rotated_ble_device(&live_devices, saved, old_mac, &ctx, true).cloned())
     }
 
     pub(crate) async fn record_clipboard_entry(&self, entry: ClipboardHistoryEntry) {
@@ -439,38 +603,24 @@ async fn watch_call_state(
     controller: CallController,
     mut rx: tokio::sync::watch::Receiver<Option<CallSnapshot>>,
 ) {
-    let mut last_ring_key: Option<String> = None;
+    let mut ring_notified = false;
     while rx.changed().await.is_ok() {
         let snap = rx.borrow_and_update().clone();
         let dto = snap.as_ref().map(|c| call_snapshot_to_dto(&device_id, c));
         daemon.emit_call_state(&device_id, dto).await;
-        if let Some(call) = snap.as_ref()
-            && call.phase == CallPhase::Ringing
-        {
-            let key = format!(
-                "{}:{}",
-                call.number,
-                call.contact_name.as_deref().unwrap_or("")
-            );
-            if last_ring_key.as_deref() != Some(key.as_str()) {
-                last_ring_key = Some(key);
+        if snap.as_ref().is_some_and(|c| c.phase == CallPhase::Ringing) {
+            if !ring_notified {
+                ring_notified = true;
                 let locale = daemon.state.lock().await.language.clone();
-                let caller = call
-                    .contact_name
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| call.number.clone());
                 crate::notify::spawn_incoming_call(
                     locale,
                     device_id.clone(),
-                    caller,
-                    call.host_device_name.clone(),
                     controller.clone(),
                     daemon.clone(),
                 );
             }
         } else {
-            last_ring_key = None;
+            ring_notified = false;
         }
     }
 }
@@ -497,4 +647,166 @@ pub(crate) fn call_snapshot_to_dto(device_id: &str, call: &CallSnapshot) -> Acti
         connected_at_ms: call.connected_at_ms,
         mic_muted: call.mic_muted,
     }
+}
+
+fn adv_short_id(device: &BleDevice) -> Option<String> {
+    (device.advertisement.advertising_id != 0)
+        .then(|| format!("{:08X}", device.advertisement.advertising_id))
+}
+
+fn is_generic_ble_name(name: &str) -> bool {
+    let s = name.trim();
+    s.is_empty() || s.eq_ignore_ascii_case("Xiaomi Device") || hyperclix_ipc::mac::is_valid(s)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameMatch {
+    Exact,
+    TruncatedPrefix,
+}
+
+fn match_ble_name(ble_name: &str, saved_name: &str) -> Option<NameMatch> {
+    let ble = ble_name.trim();
+    let saved = saved_name.trim();
+    if is_generic_ble_name(ble) || is_generic_ble_name(saved) {
+        return None;
+    }
+    if ble.eq_ignore_ascii_case(saved) {
+        return Some(NameMatch::Exact);
+    }
+    if (6..=15).contains(&ble.len())
+        && saved.len() > ble.len()
+        && saved.to_lowercase().starts_with(&ble.to_lowercase())
+    {
+        return Some(NameMatch::TruncatedPrefix);
+    }
+    None
+}
+
+fn is_eligible_rotated_candidate(
+    device: &BleDevice,
+    saved: &SavedDeviceConfig,
+    old_mac: &str,
+    ctx: &RotationMatchContext,
+) -> bool {
+    if device.advertisement.same_account != Some(true) {
+        return false;
+    }
+    let addr = device.address.trim();
+    if addr.is_empty() || addr.eq_ignore_ascii_case(old_mac.trim()) {
+        return false;
+    }
+    let addr_upper = addr.to_ascii_uppercase();
+    if ctx.connected_ble.contains(&addr_upper) {
+        return false;
+    }
+    let adv_id = adv_short_id(device);
+    if adv_id
+        .as_deref()
+        .is_some_and(|id| ctx.connected_ids.contains(id))
+    {
+        return false;
+    }
+    if ctx.other_saved.iter().any(|other| {
+        other
+            .ble_address
+            .as_deref()
+            .is_some_and(|a| a.trim().eq_ignore_ascii_case(addr))
+            || adv_id
+                .as_deref()
+                .is_some_and(|id| other.device_id.trim().eq_ignore_ascii_case(id))
+    }) {
+        return false;
+    }
+    saved.device_type == 0
+        || device.advertisement.device_type == 0
+        || u32::from(device.advertisement.device_type) == saved.device_type
+}
+
+fn match_rotated_by_advertising_id<'a>(
+    devices: &'a [BleDevice],
+    saved: &SavedDeviceConfig,
+    old_mac: &str,
+    ctx: &RotationMatchContext,
+) -> Option<&'a BleDevice> {
+    let expected = saved.device_id.trim();
+    if !hyperclix_ipc::is_short_id(expected) {
+        return None;
+    }
+    devices
+        .iter()
+        .filter(|d| is_eligible_rotated_candidate(d, saved, old_mac, ctx))
+        .filter(|d| {
+            adv_short_id(d)
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(expected))
+        })
+        .max_by_key(|d| d.rssi.unwrap_or(i16::MIN))
+}
+
+/// Match a freshly scanned same-account BLE device whose random MAC rotated away from `old_mac`.
+/// Priority:
+/// 1. Exact 8-hex `advertising_id` == `saved.device_id`.
+/// 2. Unique exact non-generic name match.
+/// 3. Unique 15-byte UTF-8 BLE truncated name prefix match.
+/// 4. Single unambiguous same-type candidate (excluding candidates claimed by other saved devices);
+///    before `old_mac` fails, only used when BLE or saved name is generic/missing.
+pub(crate) fn find_rotated_ble_device<'a>(
+    devices: &'a [BleDevice],
+    saved: &SavedDeviceConfig,
+    old_mac: &str,
+    ctx: &RotationMatchContext,
+    allow_renamed_type_fallback: bool,
+) -> Option<&'a BleDevice> {
+    if let Some(by_id) = match_rotated_by_advertising_id(devices, saved, old_mac, ctx) {
+        return Some(by_id);
+    }
+
+    let mut eligible: Vec<&BleDevice> = devices
+        .iter()
+        .filter(|d| is_eligible_rotated_candidate(d, saved, old_mac, ctx))
+        .collect();
+    eligible.sort_by_key(|d| std::cmp::Reverse(d.rssi.unwrap_or(i16::MIN)));
+
+    let exact_names: Vec<&BleDevice> = eligible
+        .iter()
+        .copied()
+        .filter(|d| match_ble_name(&d.name, &saved.name) == Some(NameMatch::Exact))
+        .collect();
+    if exact_names.len() == 1 {
+        return Some(exact_names[0]);
+    }
+
+    let prefix_names: Vec<&BleDevice> = eligible
+        .iter()
+        .copied()
+        .filter(|d| match_ble_name(&d.name, &saved.name) == Some(NameMatch::TruncatedPrefix))
+        .collect();
+    if prefix_names.len() == 1 {
+        return Some(prefix_names[0]);
+    }
+
+    if saved.device_type != 0 {
+        let typed: Vec<&BleDevice> = eligible
+            .into_iter()
+            .filter(|d| {
+                u32::from(d.advertisement.device_type) == saved.device_type
+                    && !(match_ble_name(&d.name, &saved.name).is_none()
+                        && ctx
+                            .other_saved
+                            .iter()
+                            .any(|other| match_ble_name(&d.name, &other.name).is_some()))
+            })
+            .collect();
+        if typed.len() == 1 {
+            let candidate = typed[0];
+            if allow_renamed_type_fallback
+                || is_generic_ble_name(&candidate.name)
+                || is_generic_ble_name(&saved.name)
+            {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }

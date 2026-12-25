@@ -43,7 +43,7 @@ export function mergeDiscoveredDevices(
 ): DiscoveredDevice[] {
   const entries: DiscoveredDevice[] = lanDevices.map((lan) => ({
     key: `lan:${lan.ip}:${lan.port}`,
-    name: lan.name && !isIpLike(lan.name) ? lan.name : lan.name || lan.ip,
+    name: lan.name?.trim() || lan.ip,
     lan,
     ble: null,
     sameAccount: false,
@@ -131,7 +131,7 @@ export function mergeDiscoveredDevices(
       }
     } else {
       entries.push({
-        key: `ble:${ble.address}`,
+        key: `ble:${ble.address.trim().toUpperCase()}`,
         name: ble.name || ble.address,
         lan: null,
         ble,

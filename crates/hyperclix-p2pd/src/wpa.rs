@@ -97,30 +97,42 @@ pub(crate) async fn unmanage_in_network_manager(vif: &str) {
     };
     let deadline = Instant::now() + Duration::from_millis(800);
     while Instant::now() < deadline {
-        if let Ok(path) = nm
+        match nm
             .call::<_, _, OwnedObjectPath>("GetDeviceByIpIface", &(vif,))
             .await
         {
-            if let Ok(props) = Proxy::new(
-                &bus,
-                "org.freedesktop.NetworkManager",
-                path.as_str(),
-                "org.freedesktop.DBus.Properties",
-            )
-            .await
-            {
-                let _: zbus::Result<()> = props
-                    .call(
-                        "Set",
-                        &(
-                            "org.freedesktop.NetworkManager.Device",
-                            "Managed",
-                            Value::Bool(false),
-                        ),
-                    )
-                    .await;
+            Ok(path) => {
+                if let Ok(props) = Proxy::new(
+                    &bus,
+                    "org.freedesktop.NetworkManager",
+                    path.as_str(),
+                    "org.freedesktop.DBus.Properties",
+                )
+                .await
+                {
+                    let _: zbus::Result<()> = props
+                        .call(
+                            "Set",
+                            &(
+                                "org.freedesktop.NetworkManager.Device",
+                                "Managed",
+                                Value::Bool(false),
+                            ),
+                        )
+                        .await;
+                }
+                return;
             }
-            return;
+            Err(zbus::Error::MethodError(name, _, _))
+                if matches!(
+                    name.as_str(),
+                    "org.freedesktop.DBus.Error.ServiceUnknown"
+                        | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                ) =>
+            {
+                return;
+            }
+            Err(_) => {}
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

@@ -1,7 +1,7 @@
 //! libav demux/decode loop with VA-API hardware decode (automatic software fallback),
 //! zero-swscale NV12/YUV420P planar packing for GPU WebGL2 shaders, clocking and frame queue.
 use super::{
-    Control, PlaybackOptions, VideoFrame, VideoPixelFormat,
+    PlaybackOptions, PlayerControl, VIDEO_PACKET_HEADER_LEN, VideoFrame, VideoPixelFormat,
     audio::{AudioDecoder, audio_playback},
     audio_queue,
     pipewire::VirtualCamera,
@@ -9,10 +9,7 @@ use super::{
 use crate::Result;
 use anyhow::{Context, ensure};
 use ffmpeg_next as av;
-use std::{
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::sync::{Arc, atomic::Ordering};
 
 fn discover_vaapi_nodes() -> Vec<(std::ffi::CString, String)> {
     let mut paths: Vec<String> = std::fs::read_dir("/dev/dri")
@@ -155,7 +152,7 @@ fn open_video_decoder(
 
 fn fallback_to_software_decoder(
     parameters: &av::codec::Parameters,
-    control: &Arc<Control>,
+    control: &Arc<PlayerControl>,
     vaapi_attached: &mut Option<String>,
     first_video_frame: &mut bool,
     stage: &str,
@@ -175,7 +172,6 @@ fn fallback_to_software_decoder(
         shared.stats.hw_decoder = None;
         shared.stats.waiting_for_video_keyframe = true;
     }
-    control.request_keyframe();
     Ok(sw_decoder)
 }
 
@@ -217,7 +213,7 @@ impl VideoPipeline {
         parameters: av::codec::Parameters,
         video_base: f64,
         hw_decode: bool,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<Self> {
         let (decoder, vaapi_attached) = if hw_decode {
             match open_video_decoder(&parameters, true) {
@@ -252,7 +248,7 @@ impl VideoPipeline {
 
     fn fallback_sw(
         &mut self,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
         stage: &str,
         err: impl std::fmt::Display,
     ) -> Result<()> {
@@ -271,7 +267,7 @@ impl VideoPipeline {
         &mut self,
         packet: Option<&av::Packet>,
         options: &PlaybackOptions,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<()> {
         let eof = packet.is_none();
         let mut retried_sw = false;
@@ -334,9 +330,8 @@ impl VideoPipeline {
     fn process_received_frame(
         &mut self,
         options: &PlaybackOptions,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
     ) -> Result<bool> {
-        let decoded_at = Instant::now();
         let pts = self
             .frame
             .timestamp()
@@ -395,8 +390,7 @@ impl VideoPipeline {
                 frame_pts
             );
         }
-        self.output
-            .push(active_frame, pts, decoded_at, control, options)?;
+        self.output.push(active_frame, pts, control, options)?;
         Ok(true)
     }
 }
@@ -404,7 +398,7 @@ impl VideoPipeline {
 pub(super) fn decode(
     mut input: av::format::context::Input,
     options: &PlaybackOptions,
-    control: &Arc<Control>,
+    control: &Arc<PlayerControl>,
 ) -> Result<()> {
     let video = input
         .streams()
@@ -435,6 +429,7 @@ pub(super) fn decode(
     let (audio_tx, audio_rx) = audio_queue::channel(12);
     let audio_control = control.clone();
     let audio_device = options.audio_device.clone();
+    let prefer_pulse = options.prefer_pulse;
     let audio_decoder = audio.as_ref().and_then(|(_, base, parameters)| {
         match AudioDecoder::new(parameters.clone(), *base, audio_tx, control.clone()) {
             Ok(decoder) => Some(decoder),
@@ -446,7 +441,7 @@ pub(super) fn decode(
     });
     let audio_thread = audio_decoder.as_ref().map(|_| {
         std::thread::spawn(move || {
-            if let Err(e) = audio_playback(&audio_rx, &audio_device, &audio_control) {
+            if let Err(e) = audio_playback(&audio_rx, &audio_device, prefer_pulse, &audio_control) {
                 audio_control.audio_failed(format!("Audio: {e:#}"));
             }
         })
@@ -506,6 +501,13 @@ pub(super) fn copy_plane(
         if available < len {
             dst.resize(dst.len() + (len - available), 0);
         }
+    } else if stride > row_bytes
+        && let Some(full_len) = stride.checked_mul(rows)
+        && src.len() >= full_len
+    {
+        for row in src[..full_len].chunks_exact(stride) {
+            dst.extend_from_slice(&row[..row_bytes]);
+        }
     } else {
         for r in 0..rows {
             let start = r.saturating_mul(stride).min(src.len());
@@ -519,23 +521,59 @@ pub(super) fn copy_plane(
     }
 }
 
-fn pack_nv12(frame: &av::frame::Video) -> Vec<u8> {
+fn write_packet_header(
+    out: &mut Vec<u8>,
+    width: u32,
+    height: u32,
+    format: VideoPixelFormat,
+    full_range: bool,
+    pts_seconds: f64,
+) {
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(format as u8);
+    out.push(u8::from(full_range));
+    out.extend_from_slice(&[0u8; 2]);
+    out.extend_from_slice(&pts_seconds.to_le_bytes());
+}
+
+fn pack_nv12(frame: &av::frame::Video, full_range: bool, pts_seconds: f64) -> Vec<u8> {
     let w = frame.width() as usize;
     let h = frame.height() as usize;
     let uv_h = h.div_ceil(2);
     let uv_row = w.div_ceil(2) * 2;
-    let mut out = Vec::with_capacity(w * h + uv_row * uv_h);
+    let mut out = Vec::with_capacity(VIDEO_PACKET_HEADER_LEN + w * h + uv_row * uv_h);
+    write_packet_header(
+        &mut out,
+        frame.width(),
+        frame.height(),
+        VideoPixelFormat::Nv12,
+        full_range,
+        pts_seconds,
+    );
     copy_plane(&mut out, frame.data(0), frame.stride(0), w, h);
     copy_plane(&mut out, frame.data(1), frame.stride(1), uv_row, uv_h);
     out
 }
 
-pub(super) fn pack_yuv420p(frame: &av::frame::Video) -> Vec<u8> {
+pub(super) fn pack_yuv420p(
+    frame: &av::frame::Video,
+    full_range: bool,
+    pts_seconds: f64,
+) -> Vec<u8> {
     let w = frame.width() as usize;
     let h = frame.height() as usize;
     let cw = w.div_ceil(2);
     let ch = h.div_ceil(2);
-    let mut out = Vec::with_capacity(w * h + cw * ch * 2);
+    let mut out = Vec::with_capacity(VIDEO_PACKET_HEADER_LEN + w * h + cw * ch * 2);
+    write_packet_header(
+        &mut out,
+        frame.width(),
+        frame.height(),
+        VideoPixelFormat::Yuv420p,
+        full_range,
+        pts_seconds,
+    );
     copy_plane(&mut out, frame.data(0), frame.stride(0), w, h);
     copy_plane(&mut out, frame.data(1), frame.stride(1), cw, ch);
     copy_plane(&mut out, frame.data(2), frame.stride(2), cw, ch);
@@ -547,8 +585,7 @@ impl VideoOutput {
         &mut self,
         frame: &av::frame::Video,
         pts: Option<f64>,
-        decoded_at: Instant,
-        control: &Arc<Control>,
+        control: &Arc<PlayerControl>,
         options: &PlaybackOptions,
     ) -> Result<()> {
         let width = frame.width();
@@ -556,12 +593,14 @@ impl VideoOutput {
         let format = frame.format();
         let full_range =
             format == av::format::Pixel::YUVJ420P || frame.color_range() == av::color::Range::JPEG;
+        let pts = pts.unwrap_or(0.0);
 
-        let (pixel_format, packed) = match format {
-            av::format::Pixel::NV12 => (VideoPixelFormat::Nv12, pack_nv12(frame)),
-            av::format::Pixel::YUV420P | av::format::Pixel::YUVJ420P => {
-                (VideoPixelFormat::Yuv420p, pack_yuv420p(frame))
-            }
+        let (pixel_format, packet) = match format {
+            av::format::Pixel::NV12 => (VideoPixelFormat::Nv12, pack_nv12(frame, full_range, pts)),
+            av::format::Pixel::YUV420P | av::format::Pixel::YUVJ420P => (
+                VideoPixelFormat::Yuv420p,
+                pack_yuv420p(frame, full_range, pts),
+            ),
             _ => {
                 let definition = (format, width, height);
                 if self.scaler.as_ref().is_none_or(|(d, _)| *d != definition) {
@@ -586,7 +625,10 @@ impl VideoOutput {
                     .1
                     .run(frame, &mut yuv)
                     .context("convert video frame to YUV420P")?;
-                (VideoPixelFormat::Yuv420p, pack_yuv420p(&yuv))
+                (
+                    VideoPixelFormat::Yuv420p,
+                    pack_yuv420p(&yuv, full_range, pts),
+                )
             }
         };
 
@@ -599,11 +641,13 @@ impl VideoOutput {
                 self.sink = None;
                 self.sink = Some(VirtualCamera::new(name, width, height, pixel_format)?);
             }
-            self.sink.as_ref().unwrap().write(pixel_format, &packed);
+            self.sink
+                .as_ref()
+                .unwrap()
+                .write(pixel_format, &packet[VIDEO_PACKET_HEADER_LEN..]);
         }
 
         let mut shared = control.shared.lock().unwrap();
-        let pts = pts.unwrap_or(0.0);
         // Live mirroring keeps a short 3-frame ring so latency stays minimal and audio
         // hiccups/volume adjustments can never stall or back up video presentation.
         while shared.frames.len() >= 3 {
@@ -611,13 +655,9 @@ impl VideoOutput {
             shared.stats.dropped_video_frames += 1;
         }
         shared.frames.push_back(VideoFrame {
-            width,
-            height,
-            format: pixel_format,
-            full_range,
-            data: packed,
+            packet,
+            #[cfg(test)]
             pts_seconds: pts,
-            decoded_at,
         });
         shared.stats.decoded_frames += 1;
         shared.stats.width = width;
@@ -654,6 +694,19 @@ mod tests {
         let mut empty_dst = Vec::new();
         copy_plane(&mut empty_dst, &[], 8, 5, 3);
         assert_eq!(empty_dst, vec![0; 15]);
+    }
+
+    #[test]
+    fn packet_header_matches_webgl_layout() {
+        let mut buf = Vec::new();
+        write_packet_header(&mut buf, 1200, 2668, VideoPixelFormat::Nv12, true, 1.25);
+        assert_eq!(buf.len(), VIDEO_PACKET_HEADER_LEN);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 1200);
+        assert_eq!(u32::from_le_bytes(buf[4..8].try_into().unwrap()), 2668);
+        assert_eq!(buf[8], VideoPixelFormat::Nv12 as u8);
+        assert_eq!(buf[9], 1);
+        assert_eq!(&buf[10..12], &[0, 0]);
+        assert_eq!(f64::from_le_bytes(buf[12..20].try_into().unwrap()), 1.25);
     }
 
     #[test]

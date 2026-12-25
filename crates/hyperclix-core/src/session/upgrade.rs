@@ -23,11 +23,6 @@ impl UpgradeClient {
         mut cancelled: watch::Receiver<bool>,
     ) -> Result<()> {
         ensure!(!*cancelled.borrow(), "connection cancelled");
-        if target == UpgradeTarget::Lan {
-            bail!(
-                "phone does not support SERVER_QUERY(medium=LAN) upgrade; use Session::connect_ble_to_lan for BLE to LAN"
-            );
-        }
         let deadline = tokio::time::Instant::now() + timeout;
         let mut events = session.events();
         let query = self.query(target);
@@ -289,6 +284,9 @@ impl UpgradeClient {
             bail!("connection cancelled");
         }
 
+        // Hand `direct_group` ownership to PhysicalActor BEFORE sending PhysicalSync so
+        // `p2p_iface()` is already populated for initial P2P SDK binds and cancellation
+        // cannot tear down a committed secondary link.
         let result = tokio::select! {
             biased;
             res = tokio::time::timeout_at(
@@ -297,7 +295,6 @@ impl UpgradeClient {
                     io: crate::transport::lan::PhysicalIo {
                         socket,
                         peer: std::net::SocketAddr::from(endpoint),
-                        incoming: None,
                     },
                     medium,
                     full: logical_id,
@@ -305,6 +302,7 @@ impl UpgradeClient {
                     tunnel_port,
                     local: local_ip,
                     peer: *endpoint.ip(),
+                    direct_group,
                     timeout: deadline.saturating_duration_since(tokio::time::Instant::now()),
                 }),
             ) => res
@@ -313,22 +311,10 @@ impl UpgradeClient {
             _ = wait_cancelled(&mut cancelled) => Err(anyhow::anyhow!("connection cancelled")),
         };
 
-        match result {
-            Ok(()) => {
-                // PhysicalActor has already committed the secondary link; retain the
-                // P2P group unconditionally even if `cancelled` raced concurrently.
-                if let Some(group) = direct_group {
-                    session.retain_p2p_link(group);
-                }
-            }
-            Err(error) => {
-                session.report_failure("link-attach", format!("{error:#}"));
-                let _ = session.cancel_link_upgrade(logical_id).await;
-                if let Some(group) = direct_group {
-                    let _ = group.close().await;
-                }
-                return Err(error);
-            }
+        if let Err(error) = result {
+            session.report_failure("link-attach", format!("{error:#}"));
+            let _ = session.cancel_link_upgrade(logical_id).await;
+            return Err(error);
         }
         tracing::info!(
             "[nearby] session={} medium upgrade complete: full={logical_id} local={local_ip} peer={endpoint}",

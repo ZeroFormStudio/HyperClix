@@ -36,7 +36,6 @@ pub(crate) struct ScreenRegistry {
     pub(super) creating: tokio::sync::Mutex<()>,
     pub(super) active: Mutex<BTreeSet<ScreenKey>>,
     pub(super) next_attach: AtomicU64,
-    pub(super) audio: Arc<Mutex<audio::PhoneAudioState>>,
 }
 
 pub(super) struct ScreenRegistration {
@@ -98,8 +97,8 @@ impl Screen {
         Self::open(session, None, AppOptions::default(), false).await
     }
 
-    /// Attach to a screen initiated by the phone (`SimpleEvent 16 reason=1`):
-    /// replies with event 17 and `ProtoScreenAction(OPEN_MIRROR_SCREEN, SEND_APP)`,
+    /// Attach to a screen initiated by the phone (event 16, reason=1):
+    /// replies with event 17 and an open-mirror-screen action,
     /// then consumes the phone's type-5 screen configuration instead of creating a screen.
     pub async fn attach(session: &Session) -> Result<Self> {
         Self::open(session, None, AppOptions::default(), true).await
@@ -279,13 +278,13 @@ impl Screen {
         self.inner.channel.local_ip()
     }
 
-    /// Explicit Linux interface name when this screen rides over a P2P link.
+    /// Linux interface bound to this screen's underlying CAST link (`LAN` or `Direct`).
     pub fn bind_iface(&self) -> Option<String> {
-        self.inner.session.bind_iface()
+        self.inner.channel.bind_iface().map(str::to_owned)
     }
 
     pub fn link_kind(&self) -> Option<crate::session::LinkKind> {
-        self.inner.session.link_kind()
+        Some(self.inner.channel.link_kind())
     }
 
     /// Latest configuration from the phone. Its port opens the separate RTSP
@@ -296,14 +295,11 @@ impl Screen {
     pub fn subscribe(&self) -> broadcast::Receiver<ScreenEvent> {
         self.inner.events.subscribe()
     }
-    pub fn channel(&self) -> &Channel {
-        &self.inner.channel
-    }
     pub(crate) fn session(&self) -> &Session {
         &self.inner.session
     }
 
-    /// Submit canvas geometry. Actual changes arrive as ConfigurationChanged.
+    /// Close this screen and release its CAST channel.
     pub async fn close(&self) -> Result<()> {
         if self.inner.stopped.swap(true, Ordering::AcqRel) {
             return Ok(());
@@ -311,13 +307,6 @@ impl Screen {
         let mut configuration = self.inner.configuration.clone();
         let cfg = configuration.borrow().clone();
         let assigned = cfg.port != 0 && (self.inner.package.is_none() || cfg.screen_id != 0);
-        if assigned && let Err(error) = self.set_audio_active(false).await {
-            tracing::warn!(
-                "[screen={} cast={}] set_audio_active(false) failed during close: {error:#}",
-                cfg.screen_id,
-                self.inner.channel.id()
-            );
-        }
         let send = if !assigned {
             tracing::info!(
                 "[screen=pending cast={}] close: no assigned screen; skipping CLOSE_SCREEN",
@@ -417,6 +406,26 @@ impl Screen {
                 cfg.screen_id,
                 self.inner.channel.id()
             ),
+        }
+        // Closing a PC main-screen mirror (`screen_id == 0`) leaves peer-side mirror
+        // call-relay suppression active until the CAST channel itself closes; recycle
+        // CAST once no mirror screens remain so incoming calls ring on the PC again.
+        if self.inner.package.is_none()
+            && cfg.screen_id == 0
+            && self.inner.session.calling_enabled()
+        {
+            let _creating = self.inner.registration.registry.creating.lock().await;
+            if self
+                .inner
+                .registration
+                .registry
+                .active
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                self.inner.session.reset_cast_for_idle_mirror().await;
+            }
         }
         let _ = self
             .inner
@@ -523,20 +532,13 @@ fn handle_non_screen_frame(
     }
     if message_type != 6 || !payload.is_empty() {
         let preview_len = payload.len().min(64);
-        let hex: String = payload[..preview_len]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
         tracing::debug!(
-            "[screen={assigned:?} cast={}] unhandled CAST frame type={message_type} bytes={} hex={hex}",
+            "[screen={assigned:?} cast={}] unhandled CAST frame type={message_type} bytes={} hex={}",
             ctx.channel.id(),
-            payload.len()
+            payload.len(),
+            hex::encode(&payload[..preview_len])
         );
     }
-    let _ = ctx.events.send(ScreenEvent::Message {
-        message_type,
-        payload,
-    });
 }
 
 async fn handle_screen_update(ctx: &ScreenReaderCtx, assigned: &mut Option<u32>, payload: &[u8]) {

@@ -16,4 +16,5 @@ pub mod media;
 pub mod mirror;
 pub mod mishare;
 pub mod sdk;
+pub(crate) mod tlv;
 pub mod upgrade;

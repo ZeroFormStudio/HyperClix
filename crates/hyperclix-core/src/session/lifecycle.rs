@@ -10,14 +10,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::Instant,
 };
 use tokio::sync::broadcast;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SessionState {
     Idle,
-    Discovering { deadline: Instant },
     Linking { kind: LinkKind },
     PhysicalSynced,
     Authenticated,
@@ -39,7 +37,6 @@ impl SessionState {
     pub fn describe(&self) -> String {
         match self {
             Self::Idle => "Idle".into(),
-            Self::Discovering { .. } => "Discovering".into(),
             Self::Linking { kind } => format!("Establishing {} link", kind_label(*kind)),
             Self::PhysicalSynced => "Physical synced".into(),
             Self::Authenticated => "Account authenticated".into(),
@@ -60,8 +57,7 @@ impl SessionState {
         use SessionState::*;
         matches!(
             (self, next),
-            (Idle, Discovering { .. } | Linking { .. } | Closing { .. })
-                | (Discovering { .. }, Linking { .. } | Closing { .. })
+            (Idle, Linking { .. } | Closing { .. })
                 | (Linking { .. }, PhysicalSynced | Closing { .. })
                 | (PhysicalSynced, Authenticated | Closing { .. })
                 | (

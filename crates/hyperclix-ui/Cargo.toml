@@ -10,7 +10,7 @@ description = "Tauri 2 thin-client desktop UI for HyperClix (Linear aesthetic, W
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-flatpak = ["hyperclix-ipc/flatpak", "hyperclix-media/flatpak"]
+flatpak = ["hyperclix-ipc/flatpak"]
 ts-export = ["dep:ts-rs", "hyperclix-ipc/ts-export"]
 
 [build-dependencies]

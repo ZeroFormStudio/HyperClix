@@ -42,9 +42,8 @@ impl HyperClixDaemon {
                                 .sessions
                                 .get(&device_id)
                                 .and_then(|s| s.screens.get(&stream_id))
-                            && let Some(bridge) = &active.bridge
                         {
-                            bridge.request_keyframe();
+                            active.bridge.request_keyframe();
                         }
                         if let Some(em) = daemon.emitter() {
                             let dto = ScreenConfigDto {
@@ -172,31 +171,32 @@ impl HyperClixDaemon {
             }
         };
 
-        let closed_rx = bridge.closed_watcher();
-        let audio_task =
-            self.spawn_screen_event_task(device_id.to_owned(), screen.clone(), stream_id.clone());
-        let watcher_task = self.spawn_bridge_watcher(closed_rx, stream_id.clone(), true);
         let stale = {
             let mut st = self.state.lock().await;
             match st.sessions.get_mut(device_id) {
                 Some(active_session) if active_session.generation == expected_gen => {
+                    let audio_task = self.spawn_screen_event_task(
+                        device_id.to_owned(),
+                        screen.clone(),
+                        stream_id.clone(),
+                    );
+                    let watcher_task =
+                        self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), true);
                     active_session.screens.insert(
                         stream_id,
                         ActiveScreen {
                             screen,
-                            bridge: Some(bridge),
+                            bridge,
                             audio_task,
                             watcher_task,
                         },
                     );
                     None
                 }
-                _ => Some((bridge, screen, audio_task, watcher_task)),
+                _ => Some((bridge, screen)),
             }
         };
-        if let Some((bridge, screen, audio_task, watcher_task)) = stale {
-            audio_task.abort();
-            watcher_task.abort();
+        if let Some((bridge, screen)) = stale {
             let _ = bridge.close().await;
             let _ = screen.close().await;
             anyhow::bail!("session disconnected or replaced; screen stream cancelled");
@@ -260,27 +260,29 @@ impl HyperClixDaemon {
             }
         };
 
-        let watcher_task =
-            self.spawn_bridge_watcher(bridge.closed_watcher(), stream_id.clone(), false);
         let stale = {
             let mut st = self.state.lock().await;
             match st.sessions.get_mut(device_id) {
                 Some(active_session) if active_session.generation == expected_gen => {
+                    let watcher_task = self.spawn_bridge_watcher(
+                        bridge.closed_watcher(),
+                        stream_id.clone(),
+                        false,
+                    );
                     active_session.cameras.insert(
                         stream_id,
                         ActiveCamera {
                             preview,
-                            bridge: Some(bridge),
+                            bridge,
                             watcher_task,
                         },
                     );
                     None
                 }
-                _ => Some((bridge, preview, watcher_task)),
+                _ => Some((bridge, preview)),
             }
         };
-        if let Some((bridge, preview, watcher_task)) = stale {
-            watcher_task.abort();
+        if let Some((bridge, preview)) = stale {
             let _ = bridge.close().await;
             let _ = preview.close().await;
             return Err(fdo::Error::Failed(
@@ -378,7 +380,7 @@ impl HyperClixDaemon {
             }
             (active_found, pending_found)
         };
-        let Some((dev_id, mut active)) = found.0 else {
+        let Some((dev_id, active)) = found.0 else {
             if let Some(mut pending) = found.1 {
                 let _ = pending.wait_for(|done| *done).await;
             }
@@ -388,13 +390,11 @@ impl HyperClixDaemon {
         if !from_watcher {
             active.watcher_task.abort();
         }
-        let bridge = active.bridge.take();
+        let bridge = active.bridge;
         let screen = active.screen;
         let (_, _) = tokio::join!(
             async {
-                if let Some(bridge) = bridge {
-                    let _ = bridge.close().await;
-                }
+                let _ = bridge.close().await;
             },
             async {
                 let _ = screen.close().await;
@@ -414,13 +414,11 @@ impl HyperClixDaemon {
             .sessions
             .values_mut()
             .find_map(|a| a.cameras.remove(stream_id));
-        if let Some(mut active) = active {
+        if let Some(active) = active {
             if !from_watcher {
                 active.watcher_task.abort();
             }
-            if let Some(bridge) = active.bridge.take() {
-                let _ = bridge.close().await;
-            }
+            let _ = active.bridge.close().await;
             let _ = active.preview.close().await;
         }
     }

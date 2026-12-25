@@ -29,12 +29,22 @@ pub struct DataFrame {
 
 impl DataFrame {
     pub fn encode(&self) -> Vec<u8> {
-        let mut body = vec![self.slot];
+        let mut body = Vec::with_capacity(2 + self.payload.len());
+        body.push(self.slot);
         if self.kind == DataKind::Sdk {
             body.push(u8::from(self.encrypted));
         }
         body.extend_from_slice(&self.payload);
         wire::mesh(self.kind.mesh_kind(), &body)
+    }
+
+    /// Encode one SDK mesh frame without cloning `payload`.
+    pub fn encode_sdk(slot: u8, encrypted: bool, payload: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(2 + payload.len());
+        body.push(slot);
+        body.push(u8::from(encrypted));
+        body.extend_from_slice(payload);
+        wire::mesh(DataKind::Sdk.mesh_kind(), &body)
     }
 
     pub fn decode(data: &[u8]) -> Result<Self> {

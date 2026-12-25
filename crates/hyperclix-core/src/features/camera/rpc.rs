@@ -114,7 +114,7 @@ fn truncate(value: &str) -> &str {
     if value.len() <= LIMIT {
         return value;
     }
-    value.get(..LIMIT).unwrap_or(value)
+    &value[..value.floor_char_boundary(LIMIT)]
 }
 
 pub(super) fn cleanup_timeout(options: &super::CameraOptions) -> Duration {
@@ -181,7 +181,7 @@ impl std::fmt::Display for RpcRejection {
 impl std::error::Error for RpcRejection {}
 
 pub(super) fn rpc_result(method: &str, reply: &Json) -> Result<Json> {
-    let cleanup = matches!(method, "stopPreview" | "close");
+    let cleanup = method == "close";
     if let Some(error) = reply.get("error") {
         let code = error["code"].as_i64().unwrap_or(0);
         let message = error["message"].as_str().unwrap_or_default();

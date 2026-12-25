@@ -23,13 +23,6 @@ pub enum LinkKind {
     Direct,
 }
 impl LinkKind {
-    pub fn medium(self) -> u64 {
-        match self {
-            Self::Ble => MEDIUM_BLE,
-            Self::Lan => MEDIUM_LAN,
-            Self::Direct => MEDIUM_P2P,
-        }
-    }
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ble => "ble",
@@ -64,24 +57,13 @@ impl fmt::Display for LinkId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LinkCapabilities {
-    /// Medium values this link can carry, ORed together.
-    pub mediums: u64,
-    pub max_payload: usize,
-    pub rtt: Option<Duration>,
-}
-
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// One ordered message transport with batching (`queue`/`flush`).
 pub trait Link: Send + Sync {
     fn id(&self) -> LinkId;
     fn kind(&self) -> LinkKind;
-    fn capabilities(&self) -> LinkCapabilities;
-    fn medium(&self) -> u64 {
-        self.capabilities().mediums
-    }
+    fn medium(&self) -> u64;
     fn is_active(&self) -> bool;
     fn last_received(&self) -> Option<Instant>;
     fn queue(&self, message: &[u8]) -> Result<()>;
@@ -101,9 +83,6 @@ impl Link for ClosedLink {
     }
     fn kind(&self) -> LinkKind {
         LinkKind::Lan
-    }
-    fn capabilities(&self) -> LinkCapabilities {
-        LinkCapabilities::default()
     }
     fn medium(&self) -> u64 {
         0
@@ -136,7 +115,6 @@ pub(crate) async fn open_lan(
     super::lan::LanLink::new(super::lan::PhysicalIo {
         socket: std::sync::Arc::new(socket),
         peer: std::net::SocketAddr::from((endpoint.ip, endpoint.port)),
-        incoming: None,
     })
 }
 

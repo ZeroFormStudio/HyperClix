@@ -6,13 +6,13 @@ import { useI18n } from '../../lib/i18n';
 
 interface MediaSettingsSectionProps {
   config: AppConfig;
-  onSaveConfig: (next: AppConfig) => void;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => void;
   onResetViewerPositions: () => void;
 }
 
 export function MediaSettingsSection({
   config,
-  onSaveConfig,
+  onPatchConfig,
   onResetViewerPositions,
 }: MediaSettingsSectionProps) {
   const { t } = useI18n();
@@ -45,7 +45,7 @@ export function MediaSettingsSection({
       | 'viewer_right_click_back'
       | 'hw_decode_enabled'
       | 'audio_enabled',
-  ) => onSaveConfig({ ...config, [key]: !config[key] });
+  ) => onPatchConfig((cur) => ({ ...cur, [key]: !cur[key] }));
 
   const savedPositionCount = Object.keys(config.viewer_window_positions || {}).length;
 

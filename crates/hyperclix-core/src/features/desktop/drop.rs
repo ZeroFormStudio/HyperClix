@@ -45,7 +45,7 @@ impl Screen {
         );
         let session = self.session();
         let channel = session.open_cast().await?;
-        let server = ResourceServer::start(session, config.screen_id, paths).await?;
+        let server = ResourceServer::start(session, &channel, config.screen_id, paths).await?;
         let clip_data = server.clip_data();
         let mut replies = DragReplies {
             incoming: channel.subscribe(),

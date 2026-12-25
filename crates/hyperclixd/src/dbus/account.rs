@@ -213,13 +213,12 @@ impl HyperClixDaemon {
             Err(err) => (false, format!("unable to connect to System D-Bus: {err}")),
         };
 
-        let (wifi_concurrent_p2p_ok, p2p_available, wifi_concurrency_detail) =
-            resolve_p2p_env_status(
-                wifi_conc.supports_concurrent_p2p,
-                wifi_conc.detail,
-                system_bus.as_ref().ok(),
-            )
-            .await;
+        let (wifi_concurrent_p2p_ok, wifi_concurrency_detail) = resolve_p2p_env_status(
+            wifi_conc.supports_concurrent_p2p,
+            wifi_conc.detail,
+            system_bus.as_ref().ok(),
+        )
+        .await;
 
         let (wayland_clipboard_ok, raw_clipboard_detail) =
             tokio::task::spawn_blocking(NativeMonitor::probe_available)
@@ -237,7 +236,6 @@ impl HyperClixDaemon {
             max_managed_concurrent: wifi_conc.max_managed_concurrent,
             wifi_concurrent_p2p_ok,
             wifi_concurrency_detail,
-            p2p_available,
             wayland_clipboard_ok,
             wayland_clipboard_detail,
         };
@@ -320,7 +318,7 @@ async fn resolve_p2p_env_status(
     hw_concurrent_ok: bool,
     hw_detail: String,
     system_bus: Option<&zbus::Connection>,
-) -> (bool, bool, String) {
+) -> (bool, String) {
     #[cfg(feature = "flatpak")]
     if hyperclix_ipc::flatpak::is_sandboxed() {
         let host_p2pd_ok = match system_bus {
@@ -330,7 +328,6 @@ async fn resolve_p2p_env_status(
         if !host_p2pd_ok {
             return (
                 false,
-                false,
                 "Flatpak sandbox: host hyperclix-p2pd service unavailable; LAN mode (OTHER_PC) recommended"
                     .into(),
             );
@@ -338,7 +335,7 @@ async fn resolve_p2p_env_status(
     }
     #[cfg(not(feature = "flatpak"))]
     let _ = system_bus;
-    (hw_concurrent_ok, hw_concurrent_ok, hw_detail)
+    (hw_concurrent_ok, hw_detail)
 }
 
 fn annotate_clipboard_env_detail(ok: bool, detail: String) -> String {

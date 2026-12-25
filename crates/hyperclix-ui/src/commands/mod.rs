@@ -10,14 +10,18 @@ pub(crate) use connection::*;
 pub(crate) use features::*;
 pub(crate) use viewer::*;
 
-use crate::{config::AppConfig, daemon, video_server::VideoServer};
+use crate::{
+    config::{self as app_config, AppConfig},
+    daemon, events,
+    video_server::VideoServer,
+};
 use hyperclix_ipc::{DaemonClient, EnvCheckDto};
 use serde::Serialize;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 use tokio::sync::Mutex;
 
 pub(crate) struct UiState {
@@ -51,6 +55,27 @@ impl UiState {
             );
         }
         Ok(client)
+    }
+
+    /// Mutate `AppConfig` under lock; if `mutate` returns `true`, persist to disk and emit `CONFIG_UPDATED`.
+    pub(crate) async fn update_config<F>(
+        &self,
+        app: &AppHandle,
+        mutate: F,
+    ) -> Result<Option<AppConfig>, String>
+    where
+        F: FnOnce(&mut AppConfig) -> bool,
+    {
+        let updated = {
+            let mut cfg = self.config.lock().await;
+            if !mutate(&mut cfg) {
+                return Ok(None);
+            }
+            app_config::save_config(&cfg).map_err(err_str)?;
+            cfg.clone()
+        };
+        let _ = app.emit(events::CONFIG_UPDATED, &updated);
+        Ok(Some(updated))
     }
 }
 

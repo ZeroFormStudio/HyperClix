@@ -23,11 +23,6 @@ pub struct AudioFocus {
     pub client_id: String,
 }
 
-#[derive(Default)]
-pub(super) struct PhoneAudioState {
-    active_screen: Option<u32>,
-}
-
 pub(super) fn receive(
     message_type: u8,
     payload: &[u8],
@@ -118,14 +113,6 @@ impl Screen {
     /// Active desktop window selects key routing; Android owns audio focus.
     pub async fn set_audio_active(&self, active: bool) -> Result<()> {
         let id = self.configuration().screen_id;
-        {
-            let mut state = self.inner.registration.registry.audio.lock().unwrap();
-            if active {
-                state.active_screen = Some(id);
-            } else if state.active_screen == Some(id) {
-                state.active_screen = None;
-            }
-        }
         tracing::info!("[screen={id}] audio window active={active}");
         if active {
             self.sync_audio_focus().await?;

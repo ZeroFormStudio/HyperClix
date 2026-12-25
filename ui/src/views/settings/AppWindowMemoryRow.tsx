@@ -127,7 +127,10 @@ export function AppWindowMemoryRow({
                   const wVal = draft ? draft[0] : String(w);
                   const hVal = draft ? draft[1] : String(h);
                   const dirty = draft !== undefined && (wVal !== String(w) || hVal !== String(h));
-                  const friendlyName = appNameByPkg.get(rawPkg);
+                  const deviceAppName = devId
+                    ? appsByDevice[devId]?.find((a) => a.package === rawPkg)?.name
+                    : undefined;
+                  const friendlyName = deviceAppName || appNameByPkg.get(rawPkg);
                   const pkg = entryKey;
                   return (
                     <div

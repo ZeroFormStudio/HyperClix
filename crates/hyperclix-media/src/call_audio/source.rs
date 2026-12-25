@@ -1,14 +1,11 @@
 //! WFD RTSP/RTP Source loop streaming local microphone audio.
+use super::codec::{AudioTsMuxer, aes_ecb_encrypt};
 #[cfg(feature = "call-audio")]
 use super::pw_io::CallAudioInput;
-use super::{
-    codec::{AudioTsMuxer, aes_ecb_encrypt},
-    rtsp_ok,
-};
 use crate::{
     Result,
-    net::bind_udp,
-    rtsp::{RtspMessage, parse_rtsp, rtsp_request, rtsp_send},
+    rtsp::{RtspMessage, parse_rtsp, rtsp_ok, rtsp_request, rtsp_send},
+    wfd::bind_rtp_rtcp_pair,
 };
 use anyhow::{Context, ensure};
 use std::{
@@ -37,8 +34,8 @@ pub(super) async fn run_source(
     let IpAddr::V4(peer_ip) = peer_addr.ip() else {
         return Ok(());
     };
-    let udp = bind_udp(local_ip, 0, iface).await?;
-    let mut rtsp = SourceRtspState::new(local_ip, udp.local_addr()?.port());
+    let (udp, _rtcp, server_rtp_port) = bind_rtp_rtcp_pair(local_ip, iface, true).await?;
+    let mut rtsp = SourceRtspState::new(local_ip, server_rtp_port);
     let mut buf = Vec::new();
     let Some(client_rtp_port) = negotiate_source_rtsp(&mut socket, &mut rtsp, &mut buf).await?
     else {
@@ -164,8 +161,11 @@ impl SourceRtspState {
                         (
                             "Transport",
                             format!(
-                                "RTP/AVP/UDP;unicast;client_port={};server_port={}",
-                                self.client_rtp_port, self.server_rtp_port
+                                "RTP/AVP/UDP;unicast;client_port={}-{};server_port={}-{}",
+                                self.client_rtp_port,
+                                self.client_rtp_port.saturating_add(1),
+                                self.server_rtp_port,
+                                self.server_rtp_port + 1
                             ),
                         ),
                     ],
@@ -252,7 +252,7 @@ async fn stream_mic_audio(
     buf: &mut Vec<u8>,
 ) -> Result<()> {
     #[cfg(feature = "call-audio")]
-    let (_input, mut pcm_rx) = CallAudioInput::start(mic_muted)?;
+    let (_input, mut pcm_rx) = CallAudioInput::start(mic_muted).await?;
     #[cfg(not(feature = "call-audio"))]
     let (_tx, mut pcm_rx) = {
         let _ = mic_muted;

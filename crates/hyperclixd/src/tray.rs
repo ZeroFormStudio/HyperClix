@@ -1,7 +1,7 @@
 //! Pure-Rust D-Bus `StatusNotifierItem` system tray hosted inside `hyperclixd`.
 //! Keeps quick status & controls available even when `hyperclix-ui` is closed.
-use crate::{i18n, state::HyperClixDaemon};
-use hyperclix_ipc::{SessionSummary, actions, process};
+use crate::{i18n, notify, state::HyperClixDaemon};
+use hyperclix_ipc::{SessionSummary, actions};
 use ksni::{
     Category, Icon, MenuItem, Status, ToolTip, Tray, TrayMethods,
     menu::{CheckmarkItem, StandardItem, SubMenu},
@@ -52,8 +52,8 @@ impl HyperClixTray {
         self.sessions = sessions;
     }
 
-    pub(crate) fn set_language(&mut self, pref: &str) {
-        self.locale = i18n::resolve_locale(pref);
+    pub(crate) fn set_language(&mut self, locale: String) {
+        self.locale = locale;
     }
 
     fn t<'a>(&self, key: &'a str) -> &'a str {
@@ -80,8 +80,112 @@ impl HyperClixTray {
     fn spawn_ui(&self, action: String) {
         let daemon = self.daemon.clone();
         self.runtime.spawn(async move {
-            launch_or_activate_ui(&daemon, &action).await;
+            daemon.launch_or_activate_ui(&action).await;
         });
+    }
+
+    fn build_session_submenu(&self, session: &SessionSummary) -> MenuItem<Self> {
+        let dev_id = session.device_id.clone();
+        let peer = self.peer_label(session);
+        let link = self.link_label(session.link_kind.as_deref());
+        let clip_checked = session.clipboard_enabled;
+        let relay_checked = session.relay_enabled;
+        let calling_checked = session.calling_enabled;
+        let supports_calling = session.supports_calling;
+
+        let open_id = dev_id.clone();
+        let clip_id = dev_id.clone();
+        let relay_id = dev_id.clone();
+        let call_id = dev_id.clone();
+        let disc_id = dev_id;
+
+        MenuItem::SubMenu(SubMenu {
+            label: format!("● {peer} · {link}"),
+            submenu: vec![
+                MenuItem::Standard(StandardItem {
+                    label: self.t("tray.mirrorScreen").into(),
+                    activate: Box::new(move |this: &mut Self| {
+                        this.spawn_ui(actions::open_desktop(&open_id));
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Checkmark(CheckmarkItem {
+                    label: self.t("tray.clipboardSync").into(),
+                    checked: clip_checked,
+                    activate: Box::new(move |this: &mut Self| {
+                        let target = !clip_checked;
+                        let daemon = this.daemon.clone();
+                        let id = clip_id.clone();
+                        this.runtime.spawn(async move {
+                            if let Err(err) = daemon.apply_clipboard_enabled(&id, target).await {
+                                daemon
+                                    .emit_error(
+                                        Some(&id),
+                                        &format!("failed to toggle clipboard: {err:#}"),
+                                    )
+                                    .await;
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Checkmark(CheckmarkItem {
+                    label: self.t("tray.appRelay").into(),
+                    checked: relay_checked,
+                    activate: Box::new(move |this: &mut Self| {
+                        let target = !relay_checked;
+                        let daemon = this.daemon.clone();
+                        let id = relay_id.clone();
+                        this.runtime.spawn(async move {
+                            if let Err(err) = daemon.apply_relay_enabled(&id, target).await {
+                                daemon
+                                    .emit_error(
+                                        Some(&id),
+                                        &format!("failed to toggle app relay: {err:#}"),
+                                    )
+                                    .await;
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Checkmark(CheckmarkItem {
+                    label: self.t("tray.calling").into(),
+                    enabled: supports_calling,
+                    checked: calling_checked,
+                    activate: Box::new(move |this: &mut Self| {
+                        let target = !calling_checked;
+                        let daemon = this.daemon.clone();
+                        let id = call_id.clone();
+                        this.runtime.spawn(async move {
+                            if let Err(err) = daemon.apply_calling_enabled(&id, target).await {
+                                daemon
+                                    .emit_error(
+                                        Some(&id),
+                                        &format!("failed to toggle calling: {err:#}"),
+                                    )
+                                    .await;
+                            }
+                        });
+                    }),
+                    ..Default::default()
+                }),
+                MenuItem::Separator,
+                MenuItem::Standard(StandardItem {
+                    label: self.t("tray.disconnect").into(),
+                    activate: Box::new(move |this: &mut Self| {
+                        let daemon = this.daemon.clone();
+                        let id = disc_id.clone();
+                        this.runtime.spawn(async move {
+                            daemon.cancel_connect_attempt(&id).await;
+                            daemon.teardown_session_if(&id, None).await;
+                        });
+                    }),
+                    ..Default::default()
+                }),
+            ],
+            ..Default::default()
+        })
     }
 }
 
@@ -160,108 +264,7 @@ impl Tray for HyperClixTray {
         ];
 
         for session in &self.sessions {
-            let dev_id = session.device_id.clone();
-            let peer = self.peer_label(session);
-            let link = self.link_label(session.link_kind.as_deref());
-            let clip_checked = session.clipboard_enabled;
-            let relay_checked = session.relay_enabled;
-            let calling_checked = session.calling_enabled;
-            let supports_calling = session.supports_calling;
-
-            let open_id = dev_id.clone();
-            let clip_id = dev_id.clone();
-            let relay_id = dev_id.clone();
-            let call_id = dev_id.clone();
-            let disc_id = dev_id;
-
-            items.push(MenuItem::SubMenu(SubMenu {
-                label: format!("● {peer} · {link}"),
-                submenu: vec![
-                    MenuItem::Standard(StandardItem {
-                        label: self.t("tray.mirrorScreen").into(),
-                        activate: Box::new(move |this: &mut Self| {
-                            this.spawn_ui(actions::open_desktop(&open_id));
-                        }),
-                        ..Default::default()
-                    }),
-                    MenuItem::Checkmark(CheckmarkItem {
-                        label: self.t("tray.clipboardSync").into(),
-                        checked: clip_checked,
-                        activate: Box::new(move |this: &mut Self| {
-                            let target = !clip_checked;
-                            let daemon = this.daemon.clone();
-                            let id = clip_id.clone();
-                            this.runtime.spawn(async move {
-                                if let Err(err) = daemon.apply_clipboard_enabled(&id, target).await
-                                {
-                                    daemon
-                                        .emit_error(
-                                            Some(&id),
-                                            &format!("failed to toggle clipboard: {err:#}"),
-                                        )
-                                        .await;
-                                }
-                            });
-                        }),
-                        ..Default::default()
-                    }),
-                    MenuItem::Checkmark(CheckmarkItem {
-                        label: self.t("tray.appRelay").into(),
-                        checked: relay_checked,
-                        activate: Box::new(move |this: &mut Self| {
-                            let target = !relay_checked;
-                            let daemon = this.daemon.clone();
-                            let id = relay_id.clone();
-                            this.runtime.spawn(async move {
-                                if let Err(err) = daemon.apply_relay_enabled(&id, target).await {
-                                    daemon
-                                        .emit_error(
-                                            Some(&id),
-                                            &format!("failed to toggle app relay: {err:#}"),
-                                        )
-                                        .await;
-                                }
-                            });
-                        }),
-                        ..Default::default()
-                    }),
-                    MenuItem::Checkmark(CheckmarkItem {
-                        label: self.t("tray.calling").into(),
-                        enabled: supports_calling,
-                        checked: calling_checked,
-                        activate: Box::new(move |this: &mut Self| {
-                            let target = !calling_checked;
-                            let daemon = this.daemon.clone();
-                            let id = call_id.clone();
-                            this.runtime.spawn(async move {
-                                if let Err(err) = daemon.apply_calling_enabled(&id, target).await {
-                                    daemon
-                                        .emit_error(
-                                            Some(&id),
-                                            &format!("failed to toggle calling: {err:#}"),
-                                        )
-                                        .await;
-                                }
-                            });
-                        }),
-                        ..Default::default()
-                    }),
-                    MenuItem::Separator,
-                    MenuItem::Standard(StandardItem {
-                        label: self.t("tray.disconnect").into(),
-                        activate: Box::new(move |this: &mut Self| {
-                            let daemon = this.daemon.clone();
-                            let id = disc_id.clone();
-                            this.runtime.spawn(async move {
-                                daemon.cancel_connect_attempt(&id).await;
-                                daemon.teardown_session_if(&id, None).await;
-                            });
-                        }),
-                        ..Default::default()
-                    }),
-                ],
-                ..Default::default()
-            }));
+            items.push(self.build_session_submenu(session));
         }
 
         if connected {
@@ -281,24 +284,7 @@ impl Tray for HyperClixTray {
                     this.runtime.spawn(async move {
                         let dir = daemon.state.lock().await.receive.borrow().dir.clone();
                         let _ = tokio::fs::create_dir_all(&dir).await;
-                        #[cfg(feature = "flatpak")]
-                        if hyperclix_ipc::flatpak::is_sandboxed() {
-                            if let Err(err) =
-                                hyperclix_ipc::flatpak::open_uri_fd(&daemon.bus, &dir, false).await
-                            {
-                                tracing::warn!(
-                                    "[hyperclixd] failed to open directory {} via portal: {err:#}",
-                                    dir.display()
-                                );
-                            }
-                            return;
-                        }
-                        if let Err(err) = open::that_detached(&dir) {
-                            tracing::warn!(
-                                "[hyperclixd] failed to open directory {}: {err}",
-                                dir.display()
-                            );
-                        }
+                        notify::open_path_on_host(&daemon.bus, &dir, false, None).await;
                     });
                 }),
                 ..Default::default()
@@ -329,20 +315,6 @@ impl Tray for HyperClixTray {
         ]);
 
         items
-    }
-}
-
-async fn launch_or_activate_ui(daemon: &HyperClixDaemon, action: &str) {
-    if process::is_ui_running() {
-        daemon.emit_ui_action(action).await;
-        return;
-    }
-    let arg = format!("--action={action}");
-    if let Err(err) = process::spawn_sibling("hyperclix-ui", &[&arg]) {
-        tracing::warn!(
-            "[hyperclixd] failed to launch hyperclix-ui: {err:#}; falling back to D-Bus signal"
-        );
-        daemon.emit_ui_action(action).await;
     }
 }
 

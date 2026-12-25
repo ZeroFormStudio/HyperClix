@@ -173,8 +173,7 @@ async fn open_speaker(
     let key: [u8; 16] = key_vec
         .try_into()
         .map_err(|_| anyhow::anyhow!("openSpeaker encryptKey is not 16 bytes"))?;
-    let local_ip = resolve_local_ip(session, channel, peer_ip);
-    let bind_iface = session.bind_iface();
+    let (local_ip, bind_iface) = resolve_route(session, channel, peer_ip);
     tracing::info!(
         "[calling] starting speaker sink {local_ip} -> {peer_ip}:{} (rate={} ch={})",
         params.port,
@@ -196,8 +195,7 @@ async fn open_microphone(
     audio: &Arc<Mutex<AudioEndpoints>>,
     mic_muted: &Arc<AtomicBool>,
 ) -> Result<DistAudioParams> {
-    let local_ip = resolve_local_ip(session, channel, channel.peer_ip());
-    let bind_iface = session.bind_iface();
+    let (local_ip, bind_iface) = resolve_route(session, channel, channel.peer_ip());
     let source =
         CallAudioSource::start(local_ip, bind_iface.as_deref(), Arc::clone(mic_muted)).await?;
     let port = source.local_port;
@@ -220,10 +218,20 @@ async fn open_microphone(
     })
 }
 
-fn resolve_local_ip(session: &Session, channel: &Channel, peer_ip: Ipv4Addr) -> Ipv4Addr {
+fn resolve_route(
+    session: &Session,
+    channel: &Channel,
+    peer_ip: Ipv4Addr,
+) -> (Ipv4Addr, Option<String>) {
     if !channel.local_ip().is_unspecified() {
-        channel.local_ip()
+        (
+            channel.local_ip(),
+            channel
+                .bind_iface()
+                .map(str::to_owned)
+                .or_else(|| session.bind_iface_for_link(channel.link_kind())),
+        )
     } else {
-        session.local_ip_for_peer(peer_ip)
+        (session.local_ip_for_peer(peer_ip), session.bind_iface())
     }
 }

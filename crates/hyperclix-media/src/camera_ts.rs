@@ -89,63 +89,112 @@ impl PreviewTsDecoder {
         decrypt_pes(&data, &self.key, self.encrypted_bytes)
     }
     pub(crate) fn feed(&mut self, data: &[u8]) -> Result<Vec<Vec<u8>>> {
-        const MAX_PES_BYTES: usize = 4 * 1024 * 1024;
-        self.pending.extend_from_slice(data);
-        let count = self.pending.len() / 188;
-        let packets: Vec<u8> = self.pending.drain(..count * 188).collect();
         let mut result = Vec::new();
-        for packet in packets.as_chunks::<188>().0 {
-            if packet[0] != 0x47 || packet[1] & 0x80 != 0 {
-                tracing::warn!(
-                    "ignoring damaged camera TS packet (sync={:#04x}, tei={})",
-                    packet[0],
-                    packet[1] & 0x80 != 0
-                );
-                if packet[0] == 0x47 {
-                    let pid = (((packet[1] & 31) as u16) << 8) | packet[2] as u16;
-                    if self.pes.remove(&pid).is_some() {
-                        self.discarded_pes += 1;
-                    }
-                    self.continuity.remove(&pid);
-                } else {
-                    self.discarded_pes += self.pes.len() as u64;
-                    self.pes.clear();
-                    self.continuity.clear();
-                }
-                continue;
+        if self.pending.is_empty() && data.len().is_multiple_of(188) {
+            for packet in data.as_chunks::<188>().0 {
+                self.process_packet(packet, &mut result);
             }
-            let pid = (((packet[1] & 31) as u16) << 8) | packet[2] as u16;
-            if packet[3] & 0x10 == 0 {
-                continue;
-            }
-            let offset = if packet[3] & 0x20 != 0 {
-                5 + packet[4] as usize
-            } else {
-                4
-            };
-            if offset > 188 {
-                tracing::warn!(
-                    "ignoring camera TS packet on pid {pid:#x} with invalid adaptation offset {offset}"
-                );
+            return Ok(result);
+        }
+        self.pending.extend_from_slice(data);
+        let aligned = (self.pending.len() / 188) * 188;
+        let mut idx = 0;
+        while idx < aligned {
+            let packet: [u8; 188] = self.pending[idx..idx + 188].try_into().unwrap();
+            self.process_packet(&packet, &mut result);
+            idx += 188;
+        }
+        self.pending.drain(..aligned);
+        Ok(result)
+    }
+
+    fn process_packet(&mut self, packet: &[u8; 188], result: &mut Vec<Vec<u8>>) {
+        const MAX_PES_BYTES: usize = 4 * 1024 * 1024;
+        if packet[0] != 0x47 || packet[1] & 0x80 != 0 {
+            tracing::warn!(
+                "ignoring damaged camera TS packet (sync={:#04x}, tei={})",
+                packet[0],
+                packet[1] & 0x80 != 0
+            );
+            if packet[0] == 0x47 {
+                let pid = (((packet[1] & 31) as u16) << 8) | packet[2] as u16;
                 if self.pes.remove(&pid).is_some() {
                     self.discarded_pes += 1;
                 }
                 self.continuity.remove(&pid);
-                continue;
+            } else {
+                self.discarded_pes += self.pes.len() as u64;
+                self.pes.clear();
+                self.continuity.clear();
             }
-            let payload = &packet[offset..];
-            let counter = packet[3] & 15;
-            if let Some(previous) = self.continuity.get_mut(&pid) {
-                if counter != (*previous + 1) & 15 {
-                    self.continuity_gaps += 1;
-                    if self.pes.remove(&pid).is_some() {
+            return;
+        }
+        let pid = (((packet[1] & 31) as u16) << 8) | packet[2] as u16;
+        if packet[3] & 0x10 == 0 {
+            return;
+        }
+        let offset = if packet[3] & 0x20 != 0 {
+            5 + packet[4] as usize
+        } else {
+            4
+        };
+        if offset > 188 {
+            tracing::warn!(
+                "ignoring camera TS packet on pid {pid:#x} with invalid adaptation offset {offset}"
+            );
+            if self.pes.remove(&pid).is_some() {
+                self.discarded_pes += 1;
+            }
+            self.continuity.remove(&pid);
+            return;
+        }
+        let payload = &packet[offset..];
+        let counter = packet[3] & 15;
+        if let Some(previous) = self.continuity.get_mut(&pid) {
+            if counter != (*previous + 1) & 15 {
+                self.continuity_gaps += 1;
+                if self.pes.remove(&pid).is_some() {
+                    self.discarded_pes += 1;
+                }
+            }
+            *previous = counter;
+        }
+        if packet[1] & 0x40 != 0 {
+            if self.pes.contains_key(&pid) {
+                match self.finish_pid(pid) {
+                    Ok(plain) => result.push(plain),
+                    Err(err) => {
                         self.discarded_pes += 1;
+                        tracing::warn!("discarding damaged camera PES on pid {pid:#x}: {err:#}");
                     }
                 }
-                *previous = counter;
             }
-            if packet[1] & 0x40 != 0 {
-                if self.pes.contains_key(&pid) {
+            if payload.len() >= 6
+                && payload[..3] == [0, 0, 1]
+                && (0xe0..=0xef).contains(&payload[3])
+            {
+                self.pes.insert(pid, Vec::new());
+            } else {
+                self.continuity.remove(&pid);
+                return;
+            }
+        }
+        if let Some(pes) = self.pes.get_mut(&pid) {
+            self.continuity.insert(pid, counter);
+            pes.extend_from_slice(payload);
+            if pes.len() > MAX_PES_BYTES {
+                tracing::warn!(
+                    "discarding oversized camera PES on pid {pid:#x} ({} bytes)",
+                    pes.len()
+                );
+                self.pes.remove(&pid);
+                self.continuity.remove(&pid);
+                self.discarded_pes += 1;
+                return;
+            }
+            if pes.len() >= 6 {
+                let size = u16::from_be_bytes([pes[4], pes[5]]) as usize;
+                if size != 0 && pes.len() >= size + 6 {
                     match self.finish_pid(pid) {
                         Ok(plain) => result.push(plain),
                         Err(err) => {
@@ -156,46 +205,8 @@ impl PreviewTsDecoder {
                         }
                     }
                 }
-                if payload.len() >= 6
-                    && payload[..3] == [0, 0, 1]
-                    && (0xe0..=0xef).contains(&payload[3])
-                {
-                    self.pes.insert(pid, Vec::new());
-                } else {
-                    self.continuity.remove(&pid);
-                    continue;
-                }
-            }
-            if let Some(pes) = self.pes.get_mut(&pid) {
-                self.continuity.insert(pid, counter);
-                pes.extend_from_slice(payload);
-                if pes.len() > MAX_PES_BYTES {
-                    tracing::warn!(
-                        "discarding oversized camera PES on pid {pid:#x} ({} bytes)",
-                        pes.len()
-                    );
-                    self.pes.remove(&pid);
-                    self.continuity.remove(&pid);
-                    self.discarded_pes += 1;
-                    continue;
-                }
-                if pes.len() >= 6 {
-                    let size = u16::from_be_bytes([pes[4], pes[5]]) as usize;
-                    if size != 0 && pes.len() >= size + 6 {
-                        match self.finish_pid(pid) {
-                            Ok(plain) => result.push(plain),
-                            Err(err) => {
-                                self.discarded_pes += 1;
-                                tracing::warn!(
-                                    "discarding damaged camera PES on pid {pid:#x}: {err:#}"
-                                );
-                            }
-                        }
-                    }
-                }
             }
         }
-        Ok(result)
     }
 }
 

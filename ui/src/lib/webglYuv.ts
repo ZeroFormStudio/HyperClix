@@ -165,7 +165,7 @@ export class WebGlYuvRenderer {
     const cw = Math.ceil(width / 2);
     const ch = Math.ceil(height / 2);
     const ySize = width * height;
-    const chromaSize = format === 1 ? cw * ch * 2 : cw * ch * 2;
+    const chromaSize = cw * ch * 2;
     if (20 + ySize + chromaSize > buffer.byteLength) {
       return null;
     }

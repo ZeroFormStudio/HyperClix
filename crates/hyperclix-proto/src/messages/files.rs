@@ -1,8 +1,8 @@
 //! SDK FILE stream packets.
 use super::media::MediaPacket;
+use super::tlv;
 use crate::Result;
 use anyhow::{Context, ensure};
-use std::collections::BTreeMap;
 
 pub const SEND: i32 = 1;
 pub const ACCEPTED: i32 = 2;
@@ -95,20 +95,22 @@ impl FilePacket {
             detail.starts_with(&[0, 0]),
             "Unknown SDK FILE metadata alternative"
         );
-        let groups = items(&detail[2..])?;
-        let metadata = items(groups.get(&0).context("SDK FILE offer has no metadata")?)?;
-        let number = metadata.get(&0).context("SDK FILE offer has no length")?;
+        let groups = tlv::decode_items(&detail[2..])?;
+        let metadata =
+            tlv::decode_items(groups.get(&0).context("SDK FILE offer has no metadata")?.1)?;
+        let number = metadata.get(&0).context("SDK FILE offer has no length")?.1;
         let text = |tag| -> Result<String> {
             Ok(String::from_utf8(
                 metadata
                     .get(&tag)
                     .context("SDK FILE metadata text missing")?
+                    .1
                     .to_vec(),
             )?)
         };
         Ok(Some(Self::Offer(FileOffer {
             task_id,
-            content_length: i64::from_be_bytes((*number).try_into()?),
+            content_length: i64::from_be_bytes(number.try_into()?),
             content_type: text(1)?,
             filename: text(2)?,
             tag: text(3)?,
@@ -141,76 +143,37 @@ pub fn resource_list(entries: &[ResourceEntry]) -> Vec<u8> {
 }
 
 pub fn event(task: i32, event: i32) -> Vec<u8> {
-    frame(
-        2,
-        &[
-            tlv(3, 0, &task.to_be_bytes()),
-            tlv(3, 1, &event.to_be_bytes()),
-            tlv(0x101, 2, &[0xff, 0xff]),
-        ]
-        .concat(),
-    )
+    let mut fields = Vec::with_capacity(34);
+    tlv::put_i32(&mut fields, 0, task);
+    tlv::put_i32(&mut fields, 1, event);
+    tlv::put(&mut fields, tlv::ONE_OF, 2, &[0xff, 0xff]);
+    tlv::frame(2, &fields)
 }
 
 pub fn offer(task: i32, filename: &str, content_type: &str, tag: &str) -> Vec<u8> {
-    let metadata = [
-        tlv(4, 0, &(-1i64).to_be_bytes()),
-        tlv(5, 1, content_type.as_bytes()),
-        tlv(5, 2, filename.as_bytes()),
-        tlv(5, 3, tag.as_bytes()),
-    ]
-    .concat();
-    frame(
-        2,
-        &[
-            tlv(3, 0, &task.to_be_bytes()),
-            tlv(3, 1, &SEND.to_be_bytes()),
-            tlv(0x101, 2, &[vec![0, 0], tlv(0x100, 0, &metadata)].concat()),
-        ]
-        .concat(),
-    )
+    let mut metadata =
+        Vec::with_capacity(16 + 24 + content_type.len() + filename.len() + tag.len());
+    tlv::put_i64(&mut metadata, 0, -1);
+    tlv::put(&mut metadata, 5, 1, content_type.as_bytes());
+    tlv::put(&mut metadata, 5, 2, filename.as_bytes());
+    tlv::put(&mut metadata, 5, 3, tag.as_bytes());
+
+    let mut detail = Vec::with_capacity(10 + metadata.len());
+    detail.extend_from_slice(&[0, 0]);
+    tlv::put(&mut detail, tlv::STRUCT, 0, &metadata);
+
+    let mut fields = Vec::with_capacity(32 + detail.len());
+    tlv::put_i32(&mut fields, 0, task);
+    tlv::put_i32(&mut fields, 1, SEND);
+    tlv::put(&mut fields, tlv::ONE_OF, 2, &detail);
+    tlv::frame(2, &fields)
 }
 
 pub fn data(task: i32, offset: i64, bytes: &[u8]) -> Vec<u8> {
-    frame(
-        3,
-        &[
-            tlv(3, 0, &task.to_be_bytes()),
-            tlv(4, 1, &offset.to_be_bytes()),
-            tlv(3, 2, &(bytes.len() as i32).to_be_bytes()),
-            tlv(5, 3, bytes),
-        ]
-        .concat(),
-    )
-}
-
-fn tlv(kind: u16, tag: u16, value: &[u8]) -> Vec<u8> {
-    [
-        kind.to_be_bytes().as_slice(),
-        tag.to_be_bytes().as_slice(),
-        (value.len() as u32).to_be_bytes().as_slice(),
-        value,
-    ]
-    .concat()
-}
-
-fn frame(kind: u16, values: &[u8]) -> Vec<u8> {
-    tlv(
-        0x101,
-        0xffff,
-        &[kind.to_be_bytes().to_vec(), tlv(0x100, kind, values)].concat(),
-    )
-}
-
-fn items(mut bytes: &[u8]) -> Result<BTreeMap<u16, &[u8]>> {
-    let mut out = BTreeMap::new();
-    while !bytes.is_empty() {
-        ensure!(bytes.len() >= 8, "Truncated SDK FILE TLV");
-        let tag = u16::from_be_bytes(bytes[2..4].try_into()?);
-        let size = u32::from_be_bytes(bytes[4..8].try_into()?) as usize;
-        let value = bytes.get(8..8 + size).context("Truncated SDK FILE value")?;
-        out.insert(tag, value);
-        bytes = &bytes[8 + size..];
-    }
-    Ok(out)
+    let mut fields = Vec::with_capacity(48 + bytes.len());
+    tlv::put_i32(&mut fields, 0, task);
+    tlv::put_i64(&mut fields, 1, offset);
+    tlv::put_i32(&mut fields, 2, bytes.len() as i32);
+    tlv::put(&mut fields, 5, 3, bytes);
+    tlv::frame(3, &fields)
 }

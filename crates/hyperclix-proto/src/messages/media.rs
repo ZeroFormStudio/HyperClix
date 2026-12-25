@@ -1,4 +1,5 @@
 //! SDK media channel framing and association packets.
+use super::tlv;
 use crate::Result;
 use anyhow::ensure;
 use bytes::{BufMut, BytesMut};
@@ -17,17 +18,10 @@ impl MediaPacket {
     pub fn decode(data: &[u8]) -> Result<Self> {
         ensure!(data.len() >= 18 && data[..4] == MAGIC, "Invalid SDK TLV");
         let kind = u16::from_be_bytes([data[8], data[9]]);
-        let mut values = BTreeMap::new();
-        let mut offset = 18;
-        while offset < data.len() {
-            ensure!(offset + 8 <= data.len(), "Truncated SDK TLV");
-            let tag = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
-            let length = u32::from_be_bytes(data[offset + 4..offset + 8].try_into()?) as usize;
-            offset += 8;
-            ensure!(offset + length <= data.len(), "Truncated SDK value");
-            values.insert(tag, data[offset..offset + length].to_vec());
-            offset += length;
-        }
+        let values = tlv::decode_items(&data[18..])?
+            .into_iter()
+            .map(|(tag, (_, value))| (tag, value.to_vec()))
+            .collect();
         Ok(Self { kind, values })
     }
 
@@ -70,24 +64,10 @@ pub fn association(sdk_id: u32) -> Result<Vec<u8>> {
 
 /// Server response carrying the negotiated SDK id.
 pub fn server_info(sdk_id: u32) -> Vec<u8> {
-    let values = [
-        vec![0, 3, 0, 0, 0, 0, 0, 4],
-        sdk_id.to_be_bytes().to_vec(),
-        vec![0, 3, 0, 1, 0, 0, 0, 4, 0, 0, 255, 0],
-    ]
-    .concat();
-    let body = [
-        vec![0, 4, 1, 0, 0, 4],
-        (values.len() as u32).to_be_bytes().to_vec(),
-        values,
-    ]
-    .concat();
-    [
-        MAGIC.to_vec(),
-        (body.len() as u32).to_be_bytes().to_vec(),
-        body,
-    ]
-    .concat()
+    let mut values = Vec::with_capacity(24);
+    tlv::put_u32(&mut values, 0, sdk_id);
+    tlv::put_u32(&mut values, 1, 0x0000_ff00);
+    tlv::frame(4, &values)
 }
 
 /// Encrypt one SDK media payload.

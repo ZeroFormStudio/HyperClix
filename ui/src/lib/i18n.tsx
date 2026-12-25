@@ -76,17 +76,25 @@ function interpolate(template: string, params?: Record<string, string | number>)
   );
 }
 
+function lookup(
+  locale: string,
+  key: string,
+  params?: Record<string, string | number>,
+): string {
+  const text =
+    LOCALE_DICTS[locale]?.[key] ??
+    LOCALE_DICTS['en-US']?.[key] ??
+    LOCALE_DICTS['zh-CN']?.[key] ??
+    key;
+  return interpolate(text, params);
+}
+
 let activeLocale = resolveLocale(
   typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : 'auto',
 );
 
 export function translate(key: string, params?: Record<string, string | number>): string {
-  const text =
-    LOCALE_DICTS[activeLocale]?.[key] ??
-    LOCALE_DICTS['en-US']?.[key] ??
-    LOCALE_DICTS['zh-CN']?.[key] ??
-    key;
-  return interpolate(text, params);
+  return lookup(activeLocale, key, params);
 }
 
 interface I18nContextValue {
@@ -150,14 +158,7 @@ export function I18nProvider({ children }: { children: ReactNode }) {
   }, [setLanguagePref]);
 
   const t = useCallback(
-    (key: string, params?: Record<string, string | number>) => {
-      const text =
-        LOCALE_DICTS[locale]?.[key] ??
-        LOCALE_DICTS['en-US']?.[key] ??
-        LOCALE_DICTS['zh-CN']?.[key] ??
-        key;
-      return interpolate(text, params);
-    },
+    (key: string, params?: Record<string, string | number>) => lookup(locale, key, params),
     [locale],
   );
 

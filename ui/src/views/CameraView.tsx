@@ -11,8 +11,13 @@ interface CameraViewProps {
   selectedSession: SessionSummary | null;
   onSelectDevice: (deviceId: string) => void;
   config: AppConfig;
-  onUpdateConfig: (next: AppConfig) => void;
-  onOpenCamera: (cameraId: number, width: number, height: number) => void;
+  onPatchConfig: (updater: (cur: AppConfig) => AppConfig) => void;
+  onOpenCamera: (
+    cameraId: number,
+    width: number,
+    height: number,
+    virtualCameraName?: string,
+  ) => void;
 }
 
 export function CameraView({
@@ -20,7 +25,7 @@ export function CameraView({
   selectedSession,
   onSelectDevice,
   config,
-  onUpdateConfig,
+  onPatchConfig,
   onOpenCamera,
 }: CameraViewProps) {
   const { t } = useI18n();
@@ -35,8 +40,9 @@ export function CameraView({
   const commitCameraName = () => {
     const trimmed = cameraNameDraft.trim() || 'HyperClix Camera';
     if (trimmed !== config.virtual_camera_name) {
-      onUpdateConfig({ ...config, virtual_camera_name: trimmed });
+      onPatchConfig((cur) => ({ ...cur, virtual_camera_name: trimmed }));
     }
+    return trimmed;
   };
 
   const [width, height] = resolution === '1080p' ? [1920, 1080] : [1280, 720];
@@ -66,7 +72,10 @@ export function CameraView({
           <button
             type="button"
             disabled={!connected}
-            onClick={() => onOpenCamera(cameraId, width, height)}
+            onClick={() => {
+              const name = commitCameraName();
+              onOpenCamera(cameraId, width, height, name);
+            }}
             className="ln-btn-primary px-3 py-1 text-xs flex items-center gap-1.5"
           >
             <Camera size={12.5} />
@@ -137,7 +146,10 @@ export function CameraView({
             title={t('camera.virtualCameraToggle')}
             checked={config.virtual_camera_enabled}
             onToggle={() =>
-              onUpdateConfig({ ...config, virtual_camera_enabled: !config.virtual_camera_enabled })
+              onPatchConfig((cur) => ({
+                ...cur,
+                virtual_camera_enabled: !cur.virtual_camera_enabled,
+              }))
             }
           />
           {config.virtual_camera_enabled && (

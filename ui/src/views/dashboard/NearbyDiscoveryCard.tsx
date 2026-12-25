@@ -16,8 +16,8 @@ interface NearbyDiscoveryCardProps {
   onCancelConnect: (targetKey?: string) => void;
   onSelectConnectedDevice: (deviceId: string) => void;
   onConnectDevice: (dev: DiscoveredDevice) => void;
-  onConnectBleLan: (address: string, name?: string) => void;
-  onConnectBleP2p: (address: string, name?: string) => void;
+  onConnectBleLan: (address: string) => void;
+  onConnectBleP2p: (address: string) => void;
 }
 
 function matchConnectedSession(
@@ -59,7 +59,10 @@ export function NearbyDiscoveryCard({
   onConnectBleP2p,
 }: NearbyDiscoveryCardProps) {
   const { t } = useI18n();
-  const anyConnecting = Object.keys(connectingTargets).length > 0;
+  const discoveryConnectingKeys = Object.keys(connectingTargets).filter(
+    (k) => !k.startsWith('upgrade:'),
+  );
+  const anyConnecting = discoveryConnectingKeys.length > 0;
 
   return (
     <>
@@ -103,7 +106,11 @@ export function NearbyDiscoveryCard({
           {anyConnecting && (
             <button
               type="button"
-              onClick={() => onCancelConnect()}
+              onClick={() => {
+                for (const key of discoveryConnectingKeys) {
+                  onCancelConnect(key);
+                }
+              }}
               className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1.5"
             >
               <X size={12} />
@@ -127,7 +134,13 @@ export function NearbyDiscoveryCard({
         <div className="space-y-2">
           {discovered.map((dev) => {
             const connected = matchConnectedSession(dev, sessions);
-            const isConnecting = Boolean(connectingTargets[dev.key]);
+            const candidateKeys = [
+              dev.key,
+              dev.ble ? `ble:${dev.ble.address.trim().toUpperCase()}` : null,
+              dev.lan ? `lan:${dev.lan.ip}:${dev.lan.port}` : null,
+            ].filter((k): k is string => Boolean(k));
+            const activeConnectKey = candidateKeys.find((k) => connectingTargets[k]) ?? null;
+            const isConnecting = activeConnectKey !== null;
             return (
               <div
                 key={dev.key}
@@ -199,7 +212,7 @@ export function NearbyDiscoveryCard({
                       <button
                         type="button"
                         disabled={isConnecting}
-                        onClick={() => onConnectBleLan(dev.ble!.address, dev.name)}
+                        onClick={() => onConnectBleLan(dev.ble!.address)}
                         className="ln-btn-sec px-2.5 py-1.5 text-xs flex items-center gap-1"
                       >
                         <Wifi size={12} />
@@ -209,7 +222,7 @@ export function NearbyDiscoveryCard({
                         <button
                           type="button"
                           disabled={isConnecting || !selectedWifi}
-                          onClick={() => onConnectBleP2p(dev.ble!.address, dev.name)}
+                          onClick={() => onConnectBleP2p(dev.ble!.address)}
                           className="ln-btn-sec px-2.5 py-1.5 text-xs"
                         >
                           BLE → P2P
@@ -226,10 +239,10 @@ export function NearbyDiscoveryCard({
                       <Check size={12} />
                       <span>{t('dashboard.viewDevice')}</span>
                     </button>
-                  ) : isConnecting ? (
+                  ) : activeConnectKey ? (
                     <button
                       type="button"
-                      onClick={() => onCancelConnect(dev.key)}
+                      onClick={() => onCancelConnect(activeConnectKey)}
                       className="ln-btn-sec px-3 py-1.5 text-xs flex items-center gap-1"
                     >
                       <X size={12} />

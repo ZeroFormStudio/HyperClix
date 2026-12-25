@@ -12,7 +12,7 @@ use super::att::{
 use crate::{Result, transport::ble::BleDevice};
 use anyhow::{Context, bail, ensure};
 use std::{
-    io,
+    fmt, io,
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     time::Duration,
 };
@@ -42,6 +42,61 @@ struct BtSecurity {
     key_size: u8,
 }
 
+#[derive(Debug)]
+pub(crate) struct BleUnreachableError {
+    address: String,
+    address_type: String,
+    source: io::Error,
+}
+
+impl BleUnreachableError {
+    pub(super) fn timeout(address: &str, address_type: &str, message: &'static str) -> Self {
+        Self {
+            address: address.to_owned(),
+            address_type: address_type.to_owned(),
+            source: io::Error::new(io::ErrorKind::TimedOut, message),
+        }
+    }
+}
+
+impl fmt::Display for BleUnreachableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "unpaired L2CAP ATT connection to phone {} ({}) failed: {}",
+            self.address, self.address_type, self.source
+        )
+    }
+}
+
+impl std::error::Error for BleUnreachableError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+/// Returns `true` when `error` originated from an unreachable/timed-out BLE L2CAP ATT
+/// connect attempt (e.g. peer offline or random BLE MAC rotated), excluding local ATT
+/// contention (`EADDRINUSE`/`EISCONN`) and post-connect GATT/auth/LAN/P2P failures.
+pub fn is_ble_unreachable(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<BleUnreachableError>())
+}
+
+fn is_unreachable_io_error(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::TimedOut
+        || matches!(
+            error.raw_os_error(),
+            Some(
+                libc::ETIMEDOUT
+                    | libc::EHOSTDOWN
+                    | libc::EHOSTUNREACH
+                    | libc::ENETUNREACH
+                    | libc::ECONNREFUSED
+                    | libc::ECONNABORTED
+            )
+        )
+}
+
 pub(super) struct AttSocket {
     fd: AsyncFd<OwnedFd>,
 }
@@ -66,10 +121,9 @@ impl AttSocket {
         let mut last_error = None;
         for attempt in 1..=3 {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            ensure!(
-                !remaining.is_zero(),
-                "timed out connecting to phone BLE ATT"
-            );
+            if remaining.is_zero() {
+                break;
+            }
             match connect_once(local_bdaddr, local_type, peer_bdaddr, peer_type, remaining).await {
                 Ok(fd) => {
                     tracing::info!(
@@ -111,6 +165,14 @@ impl AttSocket {
                 "BLE L2CAP ATT connection timed out",
             )
         });
+        if is_unreachable_io_error(&error) {
+            return Err(BleUnreachableError {
+                address: device.address.clone(),
+                address_type: device.address_type.clone(),
+                source: error,
+            }
+            .into());
+        }
         Err(anyhow::Error::new(error).context(format!(
             "unpaired L2CAP ATT connection to phone {} ({}) failed",
             device.address, device.address_type
@@ -504,5 +566,39 @@ fn bdaddr_type_adapter(address_type: &str) -> u8 {
     match address_type {
         "random" => BDADDR_LE_RANDOM,
         _ => BDADDR_LE_PUBLIC,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_ble_unreachable_errors_precisely() {
+        let timeout_err: anyhow::Error =
+            BleUnreachableError::timeout("AA:BB:CC:DD:EE:FF", "random", "timed out").into();
+        assert!(is_ble_unreachable(&timeout_err.context("outer context")));
+
+        for errno in [
+            libc::ETIMEDOUT,
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::ENETUNREACH,
+            libc::ECONNREFUSED,
+            libc::ECONNABORTED,
+        ] {
+            assert!(is_unreachable_io_error(&io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+
+        for errno in [libc::EADDRINUSE, libc::EISCONN, libc::EACCES, libc::EBUSY] {
+            assert!(!is_unreachable_io_error(&io::Error::from_raw_os_error(
+                errno
+            )));
+        }
+
+        let p2p_timeout = anyhow::anyhow!("timed out waiting for phone P2P service config");
+        assert!(!is_ble_unreachable(&p2p_timeout));
     }
 }

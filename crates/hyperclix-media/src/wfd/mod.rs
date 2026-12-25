@@ -1,6 +1,6 @@
 //! WFD RTSP/RTP client and RTP sequence diagnostics.
 use super::{
-    Control,
+    BridgeControl,
     rtsp::{parse_rtsp, rtsp_request, rtsp_send},
 };
 use crate::Result;
@@ -38,34 +38,57 @@ pub(crate) async fn connect_tcp_bound(
     Ok(stream)
 }
 
-/// Bind an adjacent `(RTP, RTCP = RTP + 1)` UDP socket pair, retrying
-/// if the companion port happens to be in use or at 65535.
+/// Bind an RFC 3550 adjacent `(even RTP, odd RTCP = RTP + 1)` UDP socket pair, retrying
+/// if the companion port happens to be in use.
 ///
-/// When `iface` is `Some(...)` (e.g. concurrent Wi-Fi Direct `hcp2pN`), pins both
-/// sockets with `SO_BINDTODEVICE` so RTP/RTCP never cross overlapping P2P subnets.
-/// When `iface` is `None` (LAN), wildcard binding keeps media reception working on
-/// hosts with several interfaces on the same subnet.
-pub(super) async fn bind_rtp_rtcp_pair(iface: Option<&str>) -> Result<(UdpSocket, UdpSocket, u16)> {
+/// Receive-only sinks (`bind_rtp_local = false`) keep `rtp` wildcard-bound on LAN
+/// (`iface = None`) for multi-NIC hosts and pin to `iface` on concurrent Wi-Fi Direct
+/// (`hcp2pN`). Outbound sources (`bind_rtp_local = true`) bind both sockets to `local_ip`
+/// and pin both via `SO_BINDTODEVICE` so TUN proxies never hijack peer media packets.
+pub(super) async fn bind_rtp_rtcp_pair(
+    local_ip: Ipv4Addr,
+    iface: Option<&str>,
+    bind_rtp_local: bool,
+) -> Result<(UdpSocket, UdpSocket, u16)> {
+    let bind_ip = if bind_rtp_local {
+        local_ip
+    } else {
+        Ipv4Addr::UNSPECIFIED
+    };
     let mut last_err = None;
     for _ in 0..16 {
-        let rtp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
-        let rtp_port = rtp.local_addr()?.port();
-        let Some(rtcp_port) = rtp_port.checked_add(1) else {
+        let first = UdpSocket::bind((bind_ip, 0)).await?;
+        let first_port = first.local_addr()?.port();
+        let pair = if first_port % 2 == 0 {
+            UdpSocket::bind((bind_ip, first_port + 1))
+                .await
+                .map(|rtcp| (first, rtcp, first_port))
+        } else if first_port > 1 {
+            let even_port = first_port - 1;
+            UdpSocket::bind((bind_ip, even_port))
+                .await
+                .map(|rtp| (rtp, first, even_port))
+        } else {
             continue;
         };
-        match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, rtcp_port)).await {
-            Ok(rtcp) => {
-                crate::net::bind_device(&rtp, iface, Ipv4Addr::UNSPECIFIED);
-                crate::net::bind_device(&rtcp, iface, Ipv4Addr::UNSPECIFIED);
+        match pair {
+            Ok((rtp, rtcp, rtp_port)) => {
+                let rtp_pin_ip = if bind_rtp_local {
+                    local_ip
+                } else {
+                    Ipv4Addr::UNSPECIFIED
+                };
+                crate::net::bind_device(&rtp, iface, rtp_pin_ip);
+                crate::net::bind_device(&rtcp, iface, local_ip);
                 socket2::SockRef::from(&rtp).set_recv_buffer_size(2 * 1024 * 1024)?;
                 return Ok((rtp, rtcp, rtp_port));
             }
             Err(err) => last_err = Some(err),
         }
     }
-    Err(last_err
-        .map(anyhow::Error::from)
-        .unwrap_or_else(|| anyhow::anyhow!("failed to bind adjacent RTP/RTCP UDP port pair")))
+    Err(last_err.map(anyhow::Error::from).unwrap_or_else(|| {
+        anyhow::anyhow!("failed to bind adjacent even/odd RTP/RTCP UDP port pair")
+    }))
 }
 
 pub(super) async fn wfd(
@@ -75,7 +98,7 @@ pub(super) async fn wfd(
     peer: Ipv4Addr,
     camera: Option<crate::CameraFeed>,
     tx: mpsc::Sender<Vec<u8>>,
-    control: Arc<Control>,
+    control: Arc<BridgeControl>,
 ) -> Result<()> {
     let port = rtp.local_addr()?.port();
     let rtcp_port = rtcp.local_addr()?.port();
@@ -251,13 +274,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bind_rtp_rtcp_pair_binds_adjacent_wildcard_ports() {
-        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(None).await.unwrap();
+    async fn bind_rtp_rtcp_pair_binds_adjacent_even_odd_ports() {
+        let (rtp, rtcp, rtp_port) = bind_rtp_rtcp_pair(Ipv4Addr::UNSPECIFIED, None, false)
+            .await
+            .unwrap();
         let rtp_addr = rtp.local_addr().unwrap();
         let rtcp_addr = rtcp.local_addr().unwrap();
         assert_eq!(rtp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
         assert_eq!(rtcp_addr.ip(), IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        assert_eq!(rtp_port % 2, 0);
         assert_eq!(rtp_addr.port(), rtp_port);
         assert_eq!(rtcp_addr.port(), rtp_port + 1);
+
+        let (src_rtp, src_rtcp, src_port) = bind_rtp_rtcp_pair(Ipv4Addr::LOCALHOST, None, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            src_rtp.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(
+            src_rtcp.local_addr().unwrap().ip(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        );
+        assert_eq!(src_port % 2, 0);
+        assert_eq!(src_rtp.local_addr().unwrap().port(), src_port);
+        assert_eq!(src_rtcp.local_addr().unwrap().port(), src_port + 1);
     }
 }

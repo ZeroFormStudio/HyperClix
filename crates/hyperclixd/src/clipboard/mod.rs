@@ -18,15 +18,100 @@ use hyperclix_ipc::{ClipboardContentDto, ClipboardFileDto, ClipboardHistoryEntry
 use native::{NativeMonitor, SelectionData};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io::Cursor,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::{mpsc, oneshot},
     task::{AbortHandle, JoinHandle},
 };
+
+const PENDING_ECHO_TTL: Duration = Duration::from_secs(2);
+const MAX_PENDING_ECHOES: usize = 16;
+
+struct PendingRemoteWrite {
+    primary: Vec<u8>,
+    echo_fps: Vec<Vec<u8>>,
+    recorded_at: Instant,
+    observed: bool,
+}
+
+#[derive(Default)]
+struct EchoTracker {
+    current_primary: Option<Vec<u8>>,
+    current_echo_fps: Vec<Vec<u8>>,
+    pending_remote: VecDeque<PendingRemoteWrite>,
+}
+
+impl EchoTracker {
+    fn prune_expired(&mut self, now: Instant) {
+        while self
+            .pending_remote
+            .front()
+            .is_some_and(|e| now.saturating_duration_since(e.recorded_at) > PENDING_ECHO_TTL)
+        {
+            self.pending_remote.pop_front();
+        }
+    }
+
+    fn should_write_remote(&self, primary: &[u8]) -> bool {
+        self.current_primary.as_deref() != Some(primary)
+    }
+
+    fn record_remote_write(&mut self, primary: Vec<u8>, echo_fps: Vec<Vec<u8>>, now: Instant) {
+        self.prune_expired(now);
+        self.current_primary = Some(primary.clone());
+        self.current_echo_fps = echo_fps.clone();
+        if self.pending_remote.len() >= MAX_PENDING_ECHOES {
+            self.pending_remote.pop_front();
+        }
+        self.pending_remote.push_back(PendingRemoteWrite {
+            primary,
+            echo_fps,
+            recorded_at: now,
+            observed: false,
+        });
+    }
+
+    fn should_suppress_local(&mut self, fp: &[u8], now: Instant) -> bool {
+        self.prune_expired(now);
+        if let Some(idx) = self.pending_remote.iter().rposition(|e| {
+            e.echo_fps
+                .iter()
+                .any(|candidate| candidate.as_slice() == fp)
+        }) {
+            let is_latest = idx + 1 == self.pending_remote.len();
+            if let Some(entry) = self.pending_remote.get_mut(idx) {
+                entry.observed = true;
+                if is_latest {
+                    self.current_primary = Some(entry.primary.clone());
+                    self.current_echo_fps = entry.echo_fps.clone();
+                }
+            }
+            self.pending_remote.drain(..idx);
+            return true;
+        }
+        self.current_primary.as_deref() == Some(fp)
+            || self
+                .current_echo_fps
+                .iter()
+                .any(|candidate| candidate.as_slice() == fp)
+    }
+
+    fn record_local_publish(&mut self, fp: Vec<u8>) {
+        self.current_primary = Some(fp);
+        self.current_echo_fps.clear();
+        self.pending_remote.retain(|e| !e.observed);
+    }
+
+    fn reset(&mut self) {
+        self.current_primary = None;
+        self.current_echo_fps.clear();
+        self.pending_remote.clear();
+    }
+}
 
 struct PeerEntry {
     device_name: String,
@@ -150,11 +235,9 @@ async fn start_native(daemon: &HyperClixDaemon) -> Option<NativeMonitor> {
             tracing::warn!(
                 "[hyperclixd] system clipboard watcher unavailable ({err:#}); falling back to remote/manual sync only"
             );
-            daemon
-                .emit_phase(&format!(
-                    "clipboard: system clipboard monitor unavailable ({err:#}); manual/remote sync only"
-                ))
-                .await;
+            daemon.emit_phase(&format!(
+                "clipboard: system clipboard monitor unavailable ({err:#}); manual/remote sync only"
+            ));
             None
         }
     }
@@ -221,7 +304,7 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
     let (peer_tx, mut peer_rx) = mpsc::channel::<PeerMessage>(64);
     let mut peers: BTreeMap<String, PeerEntry> = BTreeMap::new();
     let mut native: Option<NativeMonitor> = None;
-    let mut last_value: Option<Vec<u8>> = None;
+    let mut echo_tracker = EchoTracker::default();
 
     loop {
         tokio::select! {
@@ -253,7 +336,7 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                     if let Some(prev) = peers.remove(&device_id) {
                         prev.task.abort();
                     }
-                    stop_native_if_idle(&peers, &mut native, &mut last_value).await;
+                    stop_native_if_idle(&peers, &mut native, &mut echo_tracker).await;
                     let _ = reply.send(());
                 }
                 Some(HubCommand::SendText { device_id, text, reply }) => {
@@ -279,7 +362,9 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                 match data {
                     Ok(Some(data)) => {
                         let fp = fingerprint(&data);
-                        if last_value.as_ref() == Some(&fp) || peers.is_empty() {
+                        if peers.is_empty()
+                            || echo_tracker.should_suppress_local(&fp, Instant::now())
+                        {
                             continue;
                         }
                         match local_content(&data, &cache).await {
@@ -300,7 +385,7 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                                     }
                                 }
                                 if !delivered_names.is_empty() {
-                                    last_value = Some(fp);
+                                    echo_tracker.record_local_publish(fp);
                                     let target_label = record_outgoing(
                                         &daemon,
                                         delivered_ids,
@@ -308,12 +393,10 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                                         content_to_dto(&content),
                                     )
                                     .await;
-                                    daemon
-                                        .emit_phase(&format!(
-                                            "clipboard: synced local -> {target_label} ({})",
-                                            summary(&content)
-                                        ))
-                                        .await;
+                                    daemon.emit_phase(&format!(
+                                        "clipboard: synced local -> {target_label} ({})",
+                                        summary(&content)
+                                    ));
                                 }
                             }
                             Err(err) => {
@@ -340,15 +423,22 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                     if let Some(mon) = native.as_ref() {
                         match remote_selection(&content).await {
                             Ok(data) => {
-                                let fp = fingerprint(&data);
-                                if last_value.as_ref() != Some(&fp) {
-                                    // Record fingerprint BEFORE writing so the local watcher never
-                                    // echoes remote clipboard content back to any peer.
-                                    last_value = Some(fp);
-                                    if let Err(err) = mon.write(data).await {
-                                        tracing::warn!(
-                                            "[hyperclixd] write system clipboard from {device_id} failed: {err:#}"
-                                        );
+                                let primary = fingerprint(&data);
+                                if echo_tracker.should_write_remote(&primary) {
+                                    let echo_fps = echo_fingerprints(&data);
+                                    match mon.write(data).await {
+                                        Ok(()) => {
+                                            echo_tracker.record_remote_write(
+                                                primary,
+                                                echo_fps,
+                                                Instant::now(),
+                                            );
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!(
+                                                "[hyperclixd] write system clipboard from {device_id} failed: {err:#}"
+                                            );
+                                        }
                                     }
                                 }
                             }
@@ -369,12 +459,10 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                             content: dto,
                         })
                         .await;
-                    daemon
-                        .emit_phase(&format!(
-                            "clipboard: synced {device_name} -> local ({})",
-                            summary(&content)
-                        ))
-                        .await;
+                    daemon.emit_phase(&format!(
+                        "clipboard: synced {device_name} -> local ({})",
+                        summary(&content)
+                    ));
                 }
                 Some(PeerMessage::Ended { device_id, generation, error }) => {
                     let matches = peers
@@ -384,7 +472,7 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                         continue;
                     }
                     peers.remove(&device_id);
-                    stop_native_if_idle(&peers, &mut native, &mut last_value).await;
+                    stop_native_if_idle(&peers, &mut native, &mut echo_tracker).await;
                     if let Some(err) = error {
                         tracing::warn!(
                             "[hyperclixd] clipboard sync ended for {device_id}: {err}"
@@ -406,13 +494,13 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
 async fn stop_native_if_idle(
     peers: &BTreeMap<String, PeerEntry>,
     native: &mut Option<NativeMonitor>,
-    last_value: &mut Option<Vec<u8>>,
+    echo_tracker: &mut EchoTracker,
 ) {
     if peers.is_empty()
         && let Some(mon) = native.take()
     {
         let _ = mon.stop().await;
-        *last_value = None;
+        echo_tracker.reset();
     }
 }
 
@@ -519,19 +607,105 @@ fn ensure_running(state: &ClipboardState) -> Result<()> {
     match state {
         ClipboardState::Running => Ok(()),
         ClipboardState::Closed(reason) => bail!("clipboard sync closed: {reason}"),
-        ClipboardState::Failed(reason) => bail!("clipboard sync failed: {reason}"),
     }
 }
 
-pub(crate) fn fingerprint(data: &SelectionData) -> Vec<u8> {
+fn update_tagged_slice(hash: &mut Sha256, tag: &[u8], bytes: &[u8]) {
+    hash.update((tag.len() as u64).to_be_bytes());
+    hash.update(tag);
+    hash.update((bytes.len() as u64).to_be_bytes());
+    hash.update(bytes);
+}
+
+fn canonical_uri_lines(uri_bytes: &[u8]) -> Option<Vec<&str>> {
+    let uris = std::str::from_utf8(uri_bytes).ok()?;
+    let lines: Vec<&str> = uris
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
+fn fingerprint_parts(
+    text: Option<&[u8]>,
+    html: Option<&[u8]>,
+    uri_list: Option<&[u8]>,
+    image: Option<(&str, &[u8])>,
+) -> Vec<u8> {
     let mut hash = Sha256::new();
-    for (mime, bytes) in &data.0 {
-        hash.update((mime.len() as u64).to_be_bytes());
-        hash.update(mime.as_bytes());
-        hash.update((bytes.len() as u64).to_be_bytes());
-        hash.update(bytes);
+    if let Some(bytes) = text {
+        update_tagged_slice(&mut hash, b"text", bytes);
+    }
+    if let Some(bytes) = html {
+        update_tagged_slice(&mut hash, b"html", bytes);
+    }
+    if let Some(bytes) = uri_list {
+        if let Some(lines) = canonical_uri_lines(bytes) {
+            hash.update((lines.len() as u64).to_be_bytes());
+            for line in lines {
+                update_tagged_slice(&mut hash, b"uri", line.as_bytes());
+            }
+        } else if std::str::from_utf8(bytes).is_err() {
+            update_tagged_slice(&mut hash, b"uri-raw", bytes);
+        }
+    }
+    if let Some((mime, bytes)) = image {
+        update_tagged_slice(&mut hash, b"image-mime", mime.as_bytes());
+        update_tagged_slice(&mut hash, b"image", bytes);
     }
     hash.finalize().to_vec()
+}
+
+pub(crate) fn fingerprint(data: &SelectionData) -> Vec<u8> {
+    let text = data.text_bytes();
+    let html = data.0.get("text/html").map(Vec::as_slice);
+    let uri_list = data.0.get("text/uri-list").map(Vec::as_slice);
+    let image = native::select_image_mime(data.0.keys())
+        .and_then(|mime| data.0.get(mime).map(|bytes| (mime, bytes.as_slice())));
+    if text.is_some() || html.is_some() || uri_list.is_some() || image.is_some() {
+        return fingerprint_parts(text, html, uri_list, image);
+    }
+    let mut hash = Sha256::new();
+    for (mime, bytes) in &data.0 {
+        update_tagged_slice(&mut hash, mime.as_bytes(), bytes);
+    }
+    hash.finalize().to_vec()
+}
+
+fn echo_fingerprints(data: &SelectionData) -> Vec<Vec<u8>> {
+    let mut out = vec![fingerprint(data)];
+    let mut push_unique = |fp: Vec<u8>| {
+        if !out.iter().any(|existing| existing == &fp) {
+            out.push(fp);
+        }
+    };
+    let text = data.text_bytes();
+    let html = data.0.get("text/html").map(Vec::as_slice);
+    let uri_list = data.0.get("text/uri-list").map(Vec::as_slice);
+
+    if text.is_some() && html.is_some() {
+        push_unique(fingerprint_parts(text, None, uri_list, None));
+    }
+
+    let images: Vec<(&str, &[u8])> = data
+        .0
+        .iter()
+        .filter(|(mime, _)| mime.starts_with("image/"))
+        .map(|(mime, bytes)| (mime.as_str(), bytes.as_slice()))
+        .collect();
+    if !images.is_empty() {
+        if uri_list.is_some() {
+            push_unique(fingerprint_parts(text, html, uri_list, None));
+        }
+        for &(mime, bytes) in &images {
+            push_unique(fingerprint_parts(text, html, None, Some((mime, bytes))));
+            if uri_list.is_some() {
+                push_unique(fingerprint_parts(text, html, uri_list, Some((mime, bytes))));
+            }
+        }
+    }
+    out
 }
 
 async fn local_content(data: &SelectionData, cache: &Path) -> Result<ClipboardContent> {
@@ -545,13 +719,9 @@ async fn local_content(data: &SelectionData, cache: &Path) -> Result<ClipboardCo
         files: Vec::new(),
     };
     if let Some(uri_bytes) = data.0.get("text/uri-list")
-        && let Ok(uris) = std::str::from_utf8(uri_bytes)
+        && let Some(lines) = canonical_uri_lines(uri_bytes)
     {
-        for line in uris.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
+        for trimmed in lines {
             if let Some(path) = file_uri_to_path(trimmed)
                 && tokio::fs::metadata(&path)
                     .await
@@ -581,6 +751,7 @@ async fn local_content(data: &SelectionData, cache: &Path) -> Result<ClipboardCo
                 tokio::fs::write(&file_path, bytes)
                     .await
                     .context("write local clipboard image cache")?;
+                prune_clip_cache(cache, 16).await;
                 content.files.push(ClipboardFile {
                     path: file_path,
                     mime_type: mime.to_owned(),
@@ -599,7 +770,6 @@ async fn remote_selection(content: &ClipboardContent) -> Result<SelectionData> {
     let mut map = BTreeMap::new();
     if let Some(text) = &content.text {
         map.insert("text/plain;charset=utf-8".into(), text.as_bytes().to_vec());
-        map.insert("text/plain".into(), text.as_bytes().to_vec());
     }
     if let Some(html) = &content.html {
         map.insert("text/html".into(), html.as_bytes().to_vec());
@@ -622,14 +792,18 @@ async fn remote_selection(content: &ClipboardContent) -> Result<SelectionData> {
                     map.insert("image/png".into(), bytes);
                 } else {
                     map.insert(file.mime_type.clone(), bytes.clone());
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let mut png_bytes = Vec::new();
-                        if img
-                            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                            .is_ok()
-                        {
-                            map.insert("image/png".into(), png_bytes);
-                        }
+                    let png_bytes = tokio::task::spawn_blocking(move || {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let mut out = Vec::new();
+                        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+                            .ok()?;
+                        Some(out)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(png_bytes) = png_bytes {
+                        map.insert("image/png".into(), png_bytes);
                     }
                 }
             }
@@ -639,6 +813,31 @@ async fn remote_selection(content: &ClipboardContent) -> Result<SelectionData> {
         bail!("empty remote clipboard content");
     }
     Ok(SelectionData(map))
+}
+
+async fn prune_clip_cache(cache: &Path, keep: usize) {
+    let Ok(mut rd) = tokio::fs::read_dir(cache).await else {
+        return;
+    };
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("clip-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await
+            && let Ok(modified) = meta.modified()
+        {
+            entries.push((modified, entry.path()));
+        }
+    }
+    if entries.len() <= keep {
+        return;
+    }
+    entries.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in entries.into_iter().rev().skip(keep) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 fn summary(content: &ClipboardContent) -> String {
@@ -718,5 +917,165 @@ mod tests {
             )]))),
             fingerprint(&SelectionData(b))
         );
+    }
+
+    #[test]
+    fn fingerprint_normalizes_text_aliases_uri_line_endings_and_images() {
+        let utf8_only = SelectionData(BTreeMap::from([(
+            "text/plain;charset=utf-8".into(),
+            b"hello".to_vec(),
+        )]));
+        let plain_only = SelectionData(BTreeMap::from([("text/plain".into(), b"hello".to_vec())]));
+        let both_text = SelectionData(BTreeMap::from([
+            ("text/plain;charset=utf-8".into(), b"hello".to_vec()),
+            ("text/plain".into(), b"hello".to_vec()),
+        ]));
+        assert_eq!(fingerprint(&utf8_only), fingerprint(&plain_only));
+        assert_eq!(fingerprint(&utf8_only), fingerprint(&both_text));
+
+        let uri_crlf = SelectionData(BTreeMap::from([(
+            "text/uri-list".into(),
+            b"file:///tmp/a.png\r\n".to_vec(),
+        )]));
+        let uri_lf = SelectionData(BTreeMap::from([(
+            "text/uri-list".into(),
+            b"# comment\nfile:///tmp/a.png\n".to_vec(),
+        )]));
+        assert_eq!(fingerprint(&uri_crlf), fingerprint(&uri_lf));
+
+        let multi_image = SelectionData(BTreeMap::from([
+            ("text/uri-list".into(), b"file:///tmp/a.jpg\r\n".to_vec()),
+            ("image/jpeg".into(), b"jpg-bytes".to_vec()),
+            ("image/png".into(), b"png-bytes".to_vec()),
+        ]));
+        let read_back_image = SelectionData(BTreeMap::from([
+            ("text/uri-list".into(), b"file:///tmp/a.jpg\r\n".to_vec()),
+            ("image/png".into(), b"png-bytes".to_vec()),
+        ]));
+        assert_eq!(fingerprint(&multi_image), fingerprint(&read_back_image));
+    }
+
+    #[tokio::test]
+    async fn remote_selection_round_trip_suppresses_direct_and_manager_echoes() {
+        let now = Instant::now();
+        let mut tracker = EchoTracker::default();
+
+        // Plain text: remote_selection emits canonical UTF-8 MIME only and matches watcher read-back.
+        let text_sel = remote_selection(&ClipboardContent {
+            text: Some("hello from phone".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(!text_sel.0.contains_key("text/plain"));
+        let text_primary = fingerprint(&text_sel);
+        tracker.record_remote_write(text_primary, echo_fingerprints(&text_sel), now);
+        let watched_text = SelectionData(BTreeMap::from([(
+            "text/plain;charset=utf-8".into(),
+            b"hello from phone".to_vec(),
+        )]));
+        assert!(tracker.should_suppress_local(&fingerprint(&watched_text), now));
+
+        // Rich text: plain-text-only clipboard manager takeover is also suppressed.
+        let rich_sel = remote_selection(&ClipboardContent {
+            text: Some("styled".into()),
+            html: Some("<b>styled</b>".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        tracker.record_remote_write(fingerprint(&rich_sel), echo_fingerprints(&rich_sel), now);
+        let stripped_text = SelectionData(BTreeMap::from([(
+            "text/plain;charset=utf-8".into(),
+            b"styled".to_vec(),
+        )]));
+        assert!(tracker.should_suppress_local(&fingerprint(&stripped_text), now));
+
+        // Non-PNG image: direct watcher (PNG + URI) and manager takeovers (PNG-only, URI LF, JPEG-only)
+        // must all be suppressed.
+        let tmp_path =
+            std::env::temp_dir().join(format!("hyperclix-clip-test-{}.jpg", uuid::Uuid::new_v4()));
+        let img = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
+        img.save(&tmp_path).unwrap();
+        let img_sel = remote_selection(&ClipboardContent {
+            files: vec![ClipboardFile {
+                path: tmp_path.clone(),
+                mime_type: "image/jpeg".into(),
+            }],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let _ = std::fs::remove_file(&tmp_path);
+
+        let png_bytes = img_sel.0.get("image/png").unwrap().clone();
+        let jpg_bytes = img_sel.0.get("image/jpeg").unwrap().clone();
+        let uri_crlf = img_sel.0.get("text/uri-list").unwrap().clone();
+        let uri_lf = String::from_utf8(uri_crlf.clone())
+            .unwrap()
+            .replace("\r\n", "\n")
+            .into_bytes();
+
+        tracker.record_remote_write(fingerprint(&img_sel), echo_fingerprints(&img_sel), now);
+        for variant in [
+            SelectionData(BTreeMap::from([
+                ("text/uri-list".into(), uri_crlf),
+                ("image/png".into(), png_bytes.clone()),
+            ])),
+            SelectionData(BTreeMap::from([("image/png".into(), png_bytes)])),
+            SelectionData(BTreeMap::from([("image/jpeg".into(), jpg_bytes)])),
+            SelectionData(BTreeMap::from([("text/uri-list".into(), uri_lf)])),
+        ] {
+            assert!(tracker.should_suppress_local(&fingerprint(&variant), now));
+        }
+    }
+
+    #[test]
+    fn echo_tracker_handles_races_and_allows_normal_bidirectional_sync() {
+        let sel = |text: &str| {
+            SelectionData(BTreeMap::from([(
+                "text/plain;charset=utf-8".into(),
+                text.as_bytes().to_vec(),
+            )]))
+        };
+        let t0 = Instant::now();
+        let mut tracker = EchoTracker::default();
+
+        // Race A: rapid consecutive remote writes B1 and B2 before monitor drains.
+        let b1 = sel("B1");
+        let b2 = sel("B2");
+        tracker.record_remote_write(fingerprint(&b1), echo_fingerprints(&b1), t0);
+        tracker.record_remote_write(fingerprint(&b2), echo_fingerprints(&b2), t0);
+        assert!(tracker.should_suppress_local(&fingerprint(&b1), t0));
+        assert!(tracker.should_suppress_local(&fingerprint(&b2), t0));
+
+        // New genuine local copy C is allowed.
+        let c = sel("C");
+        assert!(!tracker.should_suppress_local(&fingerprint(&c), t0));
+        tracker.record_local_publish(fingerprint(&c));
+
+        // Re-copying B2 after C was published (and B2 was already observed) is allowed immediately.
+        assert!(!tracker.should_suppress_local(&fingerprint(&b2), t0));
+
+        // Race B: local copy A arrives from monitor AFTER remote write D was issued.
+        let a = sel("A");
+        let d = sel("D");
+        tracker.record_remote_write(fingerprint(&d), echo_fingerprints(&d), t0);
+        assert!(!tracker.should_suppress_local(&fingerprint(&a), t0));
+        tracker.record_local_publish(fingerprint(&a));
+        // Pending unobserved remote write D is still suppressed when drained next,
+        // and restores current clipboard to D.
+        assert!(tracker.should_suppress_local(&fingerprint(&d), t0));
+        assert!(!tracker.should_write_remote(&fingerprint(&d)));
+
+        // Unobserved remote write E (e.g., dropped at Wayland/X11 source) expires after TTL
+        // so user can later re-copy E after copying F.
+        let e = sel("E");
+        let f = sel("F");
+        tracker.record_remote_write(fingerprint(&e), echo_fingerprints(&e), t0);
+        assert!(!tracker.should_suppress_local(&fingerprint(&f), t0));
+        tracker.record_local_publish(fingerprint(&f));
+        let after_ttl = t0 + PENDING_ECHO_TTL + Duration::from_millis(1);
+        assert!(!tracker.should_suppress_local(&fingerprint(&e), after_ttl));
     }
 }

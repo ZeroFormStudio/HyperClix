@@ -11,7 +11,6 @@ use crate::{
     session::{Channel, ChannelEvent, Session, TRUST_PAIR},
 };
 use anyhow::{Context, ensure};
-use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tokio::sync::{Mutex, broadcast};
 
@@ -157,8 +156,8 @@ async fn refresh(
 }
 
 async fn open_fresh(session: &Session, options: &CameraOptions) -> Result<CameraHardware> {
-    let digest = hex::encode_upper(Sha256::digest(session.account().device_id.as_bytes()));
-    let own_id = digest[..8].to_owned();
+    let digest = session.account().full_id();
+    let own_id = session.account().short_id();
     let device_type = session.account().device_type as u64;
     tracing::info!(
         "[camera] sender identity: short={own_id} full={digest} device_type={device_type}"

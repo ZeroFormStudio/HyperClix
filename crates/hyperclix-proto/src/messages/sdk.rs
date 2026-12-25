@@ -1,6 +1,6 @@
 //! SDK control packets exchanged inside a logical channel.
 use crate::Result;
-use crate::wire::{self, lyra as pb};
+use crate::wire::lyra as pb;
 use anyhow::ensure;
 use prost::Message as _;
 
@@ -27,11 +27,6 @@ pub enum ChannelBody {
 pub fn decode_quick_peer_port(data: &[u8]) -> Result<(u64, Vec<u8>)> {
     let req = pb::PeerPortRequest::decode(data)?;
     Ok((req.id(), req.key.unwrap_or_default()))
-}
-
-/// Mesh wrapper for one authenticated SDK control payload.
-pub fn wrap(remote: u8, encrypted: &[u8]) -> Vec<u8> {
-    wire::mesh(5, &[&[remote, 1], encrypted].concat())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

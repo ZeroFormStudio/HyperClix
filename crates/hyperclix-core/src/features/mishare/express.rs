@@ -62,7 +62,10 @@ impl MiShare {
             channel.id()
         );
         let mut control = Control::new(channel.clone());
-        let bind_iface = self.session.bind_iface();
+        let bind_iface = channel
+            .bind_iface()
+            .map(str::to_owned)
+            .or_else(|| self.session.bind_iface_for_link(channel.link_kind()));
         let result = async {
             let mut data = control
                 .connect_data(

@@ -24,7 +24,6 @@ daemon_cmd! {
     connect_lan(local_ip: String, peer_ip: String, port: u16, device_name: String, wifi_iface: String) -> SessionSummary => connect_lan(&local_ip, &peer_ip, port, &device_name, &wifi_iface);
     connect_ble_to_lan(ble_address: String, local_ip: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_to_lan(&ble_address, &local_ip, &device_name, &wifi_iface);
     connect_ble_to_p2p(ble_address: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_to_p2p(&ble_address, &device_name, &wifi_iface);
-    connect_ble_smart(ble_address: String, local_ip: String, device_name: String, wifi_iface: String) -> SessionSummary => connect_ble_smart(&ble_address, &local_ip, &device_name, &wifi_iface);
     cancel_connect(target: Option<String>) -> () => cancel_connect(target.as_deref().unwrap_or(""));
     upgrade_to_p2p(device_id: String, wifi_iface: String) -> SessionSummary => upgrade_to_p2p(&device_id, &wifi_iface);
     disconnect(device_id: String) -> () => disconnect(&device_id);

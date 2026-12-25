@@ -175,7 +175,7 @@ impl HyperClixDaemon {
             Some(RelayOpened::File(path)) => RelayOpenResult::File {
                 path: path.display().to_string(),
             },
-            Some(RelayOpened::App(_)) | None => {
+            None => {
                 let app = monitor.state().app.ok_or_else(|| {
                     fdo::Error::Failed("no active app or content to relay from device".into())
                 })?;
@@ -276,21 +276,8 @@ impl HyperClixDaemon {
             .values()
             .find_map(|a| a.screens.get(stream_id))
             .ok_or_else(|| fdo::Error::InvalidArgs("unknown screen stream".into()))?;
-        if let Some(bridge) = &active.bridge {
-            bridge.request_keyframe();
-        }
+        active.bridge.request_keyframe();
         Ok(())
-    }
-
-    pub(super) async fn handle_open_camera(
-        &self,
-        device_id: &str,
-        camera_id: u32,
-        width: u32,
-        height: u32,
-    ) -> fdo::Result<(String, OwnedFd)> {
-        self.open_camera_stream(device_id, camera_id, width, height)
-            .await
     }
 
     pub(super) async fn require_calling(

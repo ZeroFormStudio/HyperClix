@@ -33,6 +33,7 @@ pub struct CameraPreview {
     local_ip: std::net::Ipv4Addr,
     bind_iface: Option<String>,
     runtime: Arc<CameraRuntime>,
+    claim: std::sync::Mutex<Option<ActiveCamera>>,
     incoming: Mutex<Option<tokio::task::JoinHandle<Result<Channel>>>>,
     command_rx: Mutex<broadcast::Receiver<ChannelEvent>>,
     options: CameraOptions,
@@ -43,6 +44,15 @@ struct ActiveCamera(Arc<CameraRuntime>);
 impl Drop for ActiveCamera {
     fn drop(&mut self) {
         self.0.association.release();
+    }
+}
+
+struct AbortOnDrop(Option<tokio::task::JoinHandle<Result<Channel>>>);
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
     }
 }
 
@@ -58,7 +68,7 @@ impl CameraPreview {
         let claim = ActiveCamera(runtime.clone());
         let mut command = runtime.ensure_command(session, &options).await?;
         let mut command_rx = command.subscribe();
-        let mut incoming = if let Some(channel) = runtime.retained_p2p().await {
+        let mut incoming = AbortOnDrop(if let Some(channel) = runtime.retained_p2p().await {
             tracing::info!("[camera] reusing cameraP2P channel id={}", channel.id());
             None
         } else {
@@ -69,7 +79,7 @@ impl CameraPreview {
                 accept_runtime.store_p2p(channel.clone()).await;
                 Ok(channel)
             }))
-        };
+        });
         let streams = vec![CameraStream::preview(options.width, options.height)];
         let (mut opened, mut result) = camera_open_sequence(
             &runtime,
@@ -90,23 +100,11 @@ impl CameraPreview {
                     command_rx = command.subscribe();
                 }
                 Err(error) => {
-                    if let Some(task) = incoming.take() {
-                        task.abort();
-                    }
                     return Err(error.context("failed to rebuild phone camera command channel"));
                 }
             }
             if was_opened {
-                let id = runtime.next_id();
-                let _ = rpc_exchange(
-                    &command,
-                    &mut command_rx,
-                    "close",
-                    Some(json!([1, options.camera_id, {"isComposing":false}])),
-                    id,
-                    cleanup_timeout(&options),
-                )
-                .await;
+                let _ = close_camera_rpc(&runtime, &command, &mut command_rx, &options).await;
             }
             let (retried_open, retried) = camera_open_sequence(
                 &runtime,
@@ -123,16 +121,7 @@ impl CameraPreview {
         if result.as_ref().is_err_and(is_retryable) {
             tracing::info!("[camera] phone rejected open; reassociating and retrying once");
             if opened {
-                let id = runtime.next_id();
-                let _ = rpc_exchange(
-                    &command,
-                    &mut command_rx,
-                    "close",
-                    Some(json!([1, options.camera_id, {"isComposing":false}])),
-                    id,
-                    cleanup_timeout(&options),
-                )
-                .await;
+                let _ = close_camera_rpc(&runtime, &command, &mut command_rx, &options).await;
                 opened = false;
             }
             result = match reassociate(&hardware, reassociate_timeout(&options)).await {
@@ -155,15 +144,21 @@ impl CameraPreview {
         match result {
             Ok(config) => {
                 let p2p_channel = runtime.retained_p2p().await;
-                let local_ip = if let Some(p2p) = p2p_channel
+                let (local_ip, bind_iface) = if let Some(p2p) = p2p_channel
                     && p2p.peer_ip() == config.ip
                     && !p2p.local_ip().is_unspecified()
                 {
-                    p2p.local_ip()
+                    (p2p.local_ip(), p2p.bind_iface().map(str::to_owned))
                 } else if command.peer_ip() == config.ip && !command.local_ip().is_unspecified() {
-                    command.local_ip()
+                    (command.local_ip(), command.bind_iface().map(str::to_owned))
                 } else {
-                    session.local_ip_for_peer(config.ip)
+                    (
+                        session.local_ip_for_peer(config.ip),
+                        command
+                            .bind_iface()
+                            .map(str::to_owned)
+                            .or_else(|| session.bind_iface()),
+                    )
                 };
                 tracing::info!(
                     "[camera] feed={}:{} local_ip={} camera_id={} requested={}x{} output_streams={:?} video_format={}",
@@ -176,14 +171,13 @@ impl CameraPreview {
                     config.output_streams,
                     config.video_format,
                 );
-                let bind_iface = session.bind_iface();
-                std::mem::forget(claim);
                 Ok(Self {
                     command,
                     local_ip,
                     bind_iface,
                     runtime,
-                    incoming: Mutex::new(incoming),
+                    claim: std::sync::Mutex::new(Some(claim)),
+                    incoming: Mutex::new(incoming.0.take()),
                     command_rx: Mutex::new(command_rx),
                     options,
                     config,
@@ -191,20 +185,8 @@ impl CameraPreview {
                 })
             }
             Err(error) => {
-                if let Some(task) = incoming.take() {
-                    task.abort();
-                }
                 if opened {
-                    let id = runtime.next_id();
-                    let _ = rpc_exchange(
-                        &command,
-                        &mut command_rx,
-                        "close",
-                        Some(json!([1, options.camera_id, {"isComposing":false}])),
-                        id,
-                        cleanup_timeout(&options),
-                    )
-                    .await;
+                    let _ = close_camera_rpc(&runtime, &command, &mut command_rx, &options).await;
                 }
                 if command.is_closed() {
                     runtime.invalidate_command().await;
@@ -212,9 +194,6 @@ impl CameraPreview {
                 Err(error)
             }
         }
-    }
-    pub fn config(&self) -> &CameraMediaConfig {
-        &self.config
     }
 
     pub fn local_ip(&self) -> std::net::Ipv4Addr {
@@ -257,18 +236,8 @@ impl CameraPreview {
         if self.closed.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
-        let timeout = cleanup_timeout(&self.options);
         let mut rx = self.command_rx.lock().await;
-        let id = self.runtime.next_id();
-        let closed = rpc_exchange(
-            &self.command,
-            &mut rx,
-            "close",
-            Some(json!([1, self.options.camera_id, {"isComposing":false}])),
-            id,
-            timeout,
-        )
-        .await;
+        let closed = close_camera_rpc(&self.runtime, &self.command, &mut rx, &self.options).await;
         if self.command.is_closed() {
             self.runtime.invalidate_command().await;
         }
@@ -279,7 +248,7 @@ impl CameraPreview {
                 task.abort();
             }
         }
-        self.runtime.association.release();
+        self.claim.lock().unwrap().take();
         closed.map(|_| ())
     }
 }
@@ -292,9 +261,26 @@ impl Drop for CameraPreview {
             {
                 task.abort();
             }
-            self.runtime.association.release();
         }
     }
+}
+
+async fn close_camera_rpc(
+    runtime: &CameraRuntime,
+    command: &Channel,
+    rx: &mut broadcast::Receiver<ChannelEvent>,
+    options: &CameraOptions,
+) -> Result<serde_json::Value> {
+    let id = runtime.next_id();
+    rpc_exchange(
+        command,
+        rx,
+        "close",
+        Some(json!([1, options.camera_id, {"isComposing":false}])),
+        id,
+        cleanup_timeout(options),
+    )
+    .await
 }
 
 async fn camera_open_sequence(

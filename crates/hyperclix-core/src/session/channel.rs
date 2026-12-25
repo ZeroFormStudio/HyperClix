@@ -8,7 +8,7 @@ use std::{
 };
 use tokio::sync::{broadcast, oneshot};
 
-async fn release_cast(shared: &Arc<CastShared>) -> Result<()> {
+fn release_cast(shared: &Arc<CastShared>) {
     if shared.users.fetch_sub(1, Ordering::AcqRel) == 1 {
         // Keep one CAST channel per device session so subsequent screen opens
         // reuse the active logical channel without losing routed responses.
@@ -17,15 +17,11 @@ async fn release_cast(shared: &Arc<CastShared>) -> Result<()> {
             shared.channel.id()
         );
     }
-    Ok(())
 }
 impl Drop for CastLease {
     fn drop(&mut self) {
         if !self.released.swap(true, Ordering::AcqRel) {
-            let shared = self.shared.clone();
-            self.runtime.spawn(async move {
-                let _ = release_cast(&shared).await;
-            });
+            release_cast(&self.shared);
         }
     }
 }
@@ -53,6 +49,10 @@ impl Channel {
     pub fn peer_ip(&self) -> std::net::Ipv4Addr {
         self.inner.peer_ip
     }
+    /// Explicit Linux network interface pinned to this channel's link (e.g. `Some("hcp2p0")` for P2P, `None` for LAN).
+    pub fn bind_iface(&self) -> Option<&str> {
+        self.inner.bind_iface.as_deref()
+    }
     pub fn subscribe(&self) -> broadcast::Receiver<ChannelEvent> {
         if let Some(lease) = &self.lease {
             return lease
@@ -73,14 +73,7 @@ impl Channel {
         self.send_raw(&media::application_data(data)).await
     }
     pub async fn send_raw(&self, data: &[u8]) -> Result<()> {
-        ensure!(
-            !self.inner.closed.load(Ordering::Acquire)
-                && !self
-                    .lease
-                    .as_ref()
-                    .is_some_and(|lease| lease.released.load(Ordering::Acquire)),
-            "SDK channel is closed"
-        );
+        ensure!(!self.is_closed(), "SDK channel is closed");
         let (reply, wait) = oneshot::channel();
         self.inner
             .commands
@@ -91,10 +84,10 @@ impl Channel {
     }
     pub async fn close(&self) -> Result<()> {
         if let Some(lease) = &self.lease {
-            if lease.released.swap(true, Ordering::AcqRel) {
-                return Ok(());
+            if !lease.released.swap(true, Ordering::AcqRel) {
+                release_cast(&lease.shared);
             }
-            return release_cast(&lease.shared).await;
+            return Ok(());
         }
         self.close_transport().await
     }

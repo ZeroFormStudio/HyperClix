@@ -29,6 +29,12 @@ export type ServiceRegion = 'cn' | 'sg' | 'de' | 'ru' | 'i2' | 'us';
 
 export const SERVICE_REGIONS: ReadonlyArray<ServiceRegion> = ['cn', 'sg', 'de', 'ru', 'i2', 'us'];
 
+export function formatDeviceProfile(deviceType?: number | null): string {
+  if (deviceType === 4) return 'PC (4)';
+  if (deviceType == null) return '--';
+  return `OTHER (${deviceType})`;
+}
+
 export function formatLinkBadge(kind: LinkKind | null | undefined): string {
   switch (kind) {
     case 'Direct':
@@ -112,23 +118,10 @@ export const api = {
     }),
   connectBleToP2p: (bleAddress: string, deviceName: string, wifiIface: string) =>
     invoke<SessionSummary>('connect_ble_to_p2p', { bleAddress, deviceName, wifiIface }),
-  connectBleSmart: (
-    bleAddress: string,
-    localIp: string,
-    deviceName: string,
-    wifiIface: string,
-  ) =>
-    invoke<SessionSummary>('connect_ble_smart', {
-      bleAddress,
-      localIp,
-      deviceName,
-      wifiIface,
-    }),
   cancelConnect: (target?: string) => invoke<void>('cancel_connect', { target: target ?? null }),
   upgradeToP2p: (deviceId: string, wifiIface: string) =>
     invoke<SessionSummary>('upgrade_to_p2p', { deviceId, wifiIface }),
   disconnect: (deviceId: string) => invoke<void>('disconnect', { deviceId }),
-  disconnectAll: () => invoke<void>('disconnect_all'),
 
   setClipboardEnabled: (deviceId: string, enabled: boolean) =>
     invoke<void>('set_clipboard_enabled', { deviceId, enabled }),

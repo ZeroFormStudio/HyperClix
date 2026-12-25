@@ -1,5 +1,5 @@
 import { Check } from 'lucide-react';
-import type { AccountSummary, FullEnvCheck } from '../../lib/api';
+import { formatDeviceProfile, type AccountSummary, type FullEnvCheck } from '../../lib/api';
 import { QrLoginPanel } from '../../components/QrLoginPanel';
 import { useI18n } from '../../lib/i18n';
 
@@ -48,9 +48,7 @@ export function AccountStep({
             className="text-[11px] font-mono"
             style={{ color: 'var(--hc-text-muted)' }}
           >
-            {activeAccount.device_type === 4
-              ? 'PC (4)'
-              : `OTHER_PC (${activeAccount.device_type})`}
+            {formatDeviceProfile(activeAccount.device_type)}
             {accounts.length > 1
               ? ` · ${t('wizard.profileCount', { count: accounts.length })}`
               : ''}
