@@ -11,7 +11,7 @@
   color-scheme: dark;
   --hc-shell: #08090a;
   --hc-shell-rgb: 8, 9, 10;
-  --hc-shell-bg: rgba(8, 9, 10, 1);
+  --hc-shell-bg: rgba(var(--hc-shell-rgb), 1);
   --hc-inset: #0f1011;
   --hc-card: #141516;
   --hc-card-hover: #191a1c;
@@ -40,11 +40,25 @@
   --hc-btn-sec-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
 }
 
+[data-theme="dark"][data-amoled-dark="true"] {
+  --hc-shell: #000000;
+  --hc-shell-rgb: 0, 0, 0;
+  --hc-inset: #000000;
+  --hc-card: #000000;
+  --hc-card-hover: #0a0a0a;
+  --hc-sub: #000000;
+  --hc-nav-active: rgba(255, 255, 255, 0.08);
+  --hc-nav-hover: rgba(255, 255, 255, 0.05);
+  --hc-border: rgba(255, 255, 255, 0.1);
+  --hc-border-strong: rgba(255, 255, 255, 0.16);
+  --hc-inset-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
 [data-theme="light"] {
   color-scheme: light;
   --hc-shell: #f4f4f5;
   --hc-shell-rgb: 244, 244, 245;
-  --hc-shell-bg: rgba(244, 244, 245, 1);
+  --hc-shell-bg: rgba(var(--hc-shell-rgb), 1);
   --hc-inset: #ffffff;
   --hc-card: #ffffff;
   --hc-card-hover: #f7f7f8;

@@ -7,6 +7,10 @@ export type AppConfig = { eula_accepted: boolean, onboarding_completed: boolean,
  */
 theme: 'system' | 'dark' | 'light', 
 /**
+ * Use pure black surfaces in dark mode (AMOLED-friendly).
+ */
+amoled_dark: boolean, 
+/**
  * Blur the translucent shell behind the sidebar and window chrome (Wayland).
  */
 background_blur: boolean, auto_open_phone_mirror: boolean, audio_enabled: boolean, audio_device: string, hw_decode_enabled: boolean, virtual_camera_enabled: boolean, virtual_camera_name: string, 

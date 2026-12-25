@@ -168,6 +168,8 @@
   "camera.virtualCameraName": "Camera name",
 
   "settings.theme": "Theme",
+  "settings.amoledDark": "Pure Black Dark Mode",
+  "settings.amoledDarkHint": "Use pure black surfaces in dark mode for AMOLED displays",
   "settings.language": "Language",
   "settings.languageAuto": "System Default",
   "settings.backgroundBlur": "Background Blur",

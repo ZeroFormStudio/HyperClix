@@ -8,6 +8,7 @@ import { useLiveStore } from '../store/liveStore';
 export function useAppBootstrap() {
   const { setLanguagePref } = useI18n();
   const theme = useAppStore((s) => s.config?.theme);
+  const amoledDark = useAppStore((s) => s.config?.amoled_dark ?? false);
   const language = useAppStore((s) => s.config?.language);
   const backgroundBlur = useAppStore((s) => s.config?.background_blur);
   const backgroundBlurSupported = useAppStore((s) => s.backgroundBlurSupported);
@@ -32,14 +33,14 @@ export function useAppBootstrap() {
   // Sync theme and language preference
   useEffect(() => {
     if (!theme) return;
-    applyTheme(theme);
+    applyTheme(theme, amoledDark);
     setLanguagePref(language || 'auto');
     if (theme !== 'system') return;
     const mq = window.matchMedia('(prefers-color-scheme: light)');
-    const onChange = () => applyTheme('system');
+    const onChange = () => applyTheme('system', amoledDark);
     mq.addEventListener('change', onChange);
     return () => mq.removeEventListener('change', onChange);
-  }, [theme, language, setLanguagePref]);
+  }, [theme, amoledDark, language, setLanguagePref]);
 
   // Probe Wayland support once so the Settings switch disables itself on X11 / XWayland.
   useEffect(() => {

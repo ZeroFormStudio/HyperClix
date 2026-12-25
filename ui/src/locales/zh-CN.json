@@ -168,6 +168,8 @@
   "camera.virtualCameraName": "设备名称",
 
   "settings.theme": "外观主题",
+  "settings.amoledDark": "纯黑深色模式",
+  "settings.amoledDarkHint": "深色模式下使用纯黑背景颜色，适合 AMOLED 面板",
   "settings.language": "界面语言",
   "settings.languageAuto": "跟随系统",
   "settings.backgroundBlur": "背景模糊",

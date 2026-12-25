@@ -8,8 +8,9 @@ function resolveTheme(pref: ThemePreference): 'dark' | 'light' {
   return 'dark';
 }
 
-export function applyTheme(pref: ThemePreference): 'dark' | 'light' {
+export function applyTheme(pref: ThemePreference, amoledDark = false): 'dark' | 'light' {
   const resolved = resolveTheme(pref);
   document.documentElement.setAttribute('data-theme', resolved);
+  document.documentElement.dataset.amoledDark = String(amoledDark);
   return resolved;
 }

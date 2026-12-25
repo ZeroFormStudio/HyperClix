@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { AppConfig } from '../../lib/api';
 import { Select } from '../../components/Select';
-import { Switch } from '../../components/SettingToggleRow';
+import { SettingToggleRow, Switch } from '../../components/SettingToggleRow';
 import { useI18n } from '../../lib/i18n';
 
 interface GeneralSettingsSectionProps {
@@ -61,6 +61,14 @@ export function GeneralSettingsSection({
             ))}
           </div>
         </div>
+        <SettingToggleRow
+          title={t('settings.amoledDark')}
+          description={t('settings.amoledDarkHint')}
+          checked={config.amoled_dark}
+          onToggle={() =>
+            onPatchConfig((cur) => ({ ...cur, amoled_dark: !cur.amoled_dark }))
+          }
+        />
         <div className="p-3.5 flex items-center justify-between gap-4">
           <span className="font-medium">{t('settings.language')}</span>
           <Select

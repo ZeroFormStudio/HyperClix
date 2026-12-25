@@ -19,6 +19,8 @@ pub(crate) struct AppConfig {
     /// `"system"` | `"dark"` | `"light"`
     #[cfg_attr(feature = "ts-export", ts(type = "'system' | 'dark' | 'light'"))]
     pub theme: String,
+    /// Use pure black surfaces in dark mode (AMOLED-friendly).
+    pub amoled_dark: bool,
     /// Blur the translucent shell behind the sidebar and window chrome (Wayland).
     pub background_blur: bool,
     #[serde(flatten)]
@@ -52,6 +54,7 @@ impl Default for AppConfig {
             eula_accepted: false,
             onboarding_completed: false,
             theme: "system".into(),
+            amoled_dark: false,
             background_blur: false,
             daemon: DaemonSettings::default(),
             auto_open_phone_mirror: true,
@@ -177,6 +180,7 @@ mod tests {
             eula_accepted: true,
             onboarding_completed: true,
             theme: "dark".into(),
+            amoled_dark: true,
             daemon: DaemonSettings {
                 device_name: "Linux Workstation".into(),
                 auto_connect_on_startup: true,
