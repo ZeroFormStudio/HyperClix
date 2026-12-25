@@ -236,47 +236,72 @@ impl VideoServer {
         clamped
     }
 
-    pub(crate) async fn close_stream(&self, stream_id: &str) {
-        let removed = self.streams.lock().await.remove(stream_id);
-        let Some(active) = removed else {
-            return;
-        };
+    async fn teardown_active(
+        client: Option<DaemonClient>,
+        stream_id: String,
+        active: ActiveStream,
+    ) {
         let _ = active.stop_tx.send(true);
         active.player.set_gain_basis_points(0);
-        if let Some(client) = self.client.lock().await.clone() {
+        if let Some(client) = client {
             if active.meta.is_screen() {
-                let _ = client.close_screen(stream_id).await;
+                let _ = client.close_screen(&stream_id).await;
             } else {
-                let _ = client.close_camera(stream_id).await;
+                let _ = client.close_camera(&stream_id).await;
             }
         }
         active.player.stop();
         let _ = tokio::time::timeout(Duration::from_secs(3), active.player.close()).await;
     }
 
+    pub(crate) async fn close_stream(&self, stream_id: &str) {
+        let Some(active) = self.streams.lock().await.remove(stream_id) else {
+            return;
+        };
+        let client = self.client.lock().await.clone();
+        Self::teardown_active(client, stream_id.to_owned(), active).await;
+    }
+
+    fn spawn_teardown(self: &Arc<Self>, detached: Vec<(String, ActiveStream)>) {
+        if detached.is_empty() {
+            return;
+        }
+        let client_slot = self.client.clone();
+        tokio::spawn(async move {
+            let client = client_slot.lock().await.clone();
+            futures_util::future::join_all(detached.into_iter().map(|(id, active)| {
+                let client = client.clone();
+                Self::teardown_active(client, id, active)
+            }))
+            .await;
+        });
+    }
+
     pub(crate) async fn close_inactive_device_streams(
-        &self,
+        self: &Arc<Self>,
         active_device_ids: &HashSet<&str>,
     ) -> Vec<String> {
-        let ids: Vec<String> = self
-            .streams
-            .lock()
-            .await
+        let mut streams = self.streams.lock().await;
+        let ids: Vec<String> = streams
             .iter()
             .filter(|(_, s)| !active_device_ids.contains(s.meta.device_id()))
             .map(|(id, _)| id.clone())
             .collect();
-        for id in &ids {
-            self.close_stream(id).await;
-        }
+        let detached: Vec<(String, ActiveStream)> = ids
+            .iter()
+            .filter_map(|id| streams.remove(id).map(|s| (id.clone(), s)))
+            .collect();
+        drop(streams);
+        self.spawn_teardown(detached);
         ids
     }
 
-    pub(crate) async fn close_all(&self) -> Vec<String> {
-        let ids: Vec<String> = self.streams.lock().await.keys().cloned().collect();
-        for id in &ids {
-            self.close_stream(id).await;
-        }
+    pub(crate) async fn close_all(self: &Arc<Self>) -> Vec<String> {
+        let detached: Vec<(String, ActiveStream)> = std::mem::take(&mut *self.streams.lock().await)
+            .into_iter()
+            .collect();
+        let ids: Vec<String> = detached.iter().map(|(id, _)| id.clone()).collect();
+        self.spawn_teardown(detached);
         ids
     }
 

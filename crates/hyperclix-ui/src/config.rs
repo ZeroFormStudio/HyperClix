@@ -38,10 +38,10 @@ pub(crate) struct AppConfig {
     pub floating_viewer_window: bool,
     /// Preferred non-zero viewer playback gain (`1000..=10000`) restored on unmute (new windows always start muted at 0).
     pub viewer_volume_bp: u32,
-    /// Last user-resized canvas dimensions per Android package (`package -> (width, height)`).
+    /// Last user-resized canvas dimensions keyed by `"<device_id>:<package>"` (with legacy `"<package>"` fallback).
     #[cfg_attr(feature = "ts-export", ts(type = "Record<string, [number, number]>"))]
     pub app_window_sizes: BTreeMap<String, (u32, u32)>,
-    /// Last viewer window logical positions keyed by viewer (`"desktop"`, `"camera"`, `"app:<pkg>"`).
+    /// Last viewer window logical positions keyed by `"<device_id>:desktop"`, `"<device_id>:camera"`, or `"<device_id>:app:<pkg>"`.
     #[cfg_attr(feature = "ts-export", ts(type = "Record<string, [number, number]>"))]
     pub viewer_window_positions: BTreeMap<String, (i32, i32)>,
 }

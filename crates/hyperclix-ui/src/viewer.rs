@@ -1,17 +1,15 @@
 //! Viewer window sizing, position persistence, Wayland floating-parent integration, and aspect-ratio fitting.
 use crate::{
     commands::UiState,
-    config,
     video_server::{VideoServer, ViewerBootstrap},
 };
-use hyperclix_ipc::events;
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex as StdMutex},
 };
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent,
+    AppHandle, LogicalPosition, LogicalSize, Manager, Position, Size, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent,
 };
 
 pub(crate) const VIEWER_MIN_SIDE: f64 = 140.0;
@@ -317,21 +315,20 @@ async fn persist_viewer_position(app: AppHandle, window_key: String, pos: (i32, 
     let Some(state) = app.try_state::<UiState>() else {
         return;
     };
-    let updated = {
-        let mut cfg = state.config.lock().await;
-        if !cfg.remember_viewer_position
-            || cfg.viewer_window_positions.get(&window_key) == Some(&pos)
-        {
-            return;
-        }
-        cfg.viewer_window_positions.insert(window_key, pos);
-        if let Err(err) = config::save_config(&cfg) {
-            tracing::debug!("[ui] failed to persist viewer position: {err:#}");
-            return;
-        }
-        cfg.clone()
-    };
-    let _ = app.emit(events::CONFIG_UPDATED, &updated);
+    if let Err(err) = state
+        .update_config(&app, |cfg| {
+            if !cfg.remember_viewer_position
+                || cfg.viewer_window_positions.get(&window_key) == Some(&pos)
+            {
+                return false;
+            }
+            cfg.viewer_window_positions.insert(window_key, pos);
+            true
+        })
+        .await
+    {
+        tracing::debug!("[ui] failed to persist viewer position: {err}");
+    }
 }
 
 struct ViewerWindowSpec<'a> {

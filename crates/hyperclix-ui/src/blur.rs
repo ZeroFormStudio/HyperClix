@@ -11,7 +11,7 @@ use tauri::{AppHandle, Manager};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum,
     backend::{Backend, ObjectId},
-    globals::{GlobalListContents, registry_queue_init},
+    globals::{GlobalList, GlobalListContents, registry_queue_init},
     protocol::{
         wl_compositor::WlCompositor, wl_region::WlRegion, wl_registry::WlRegistry,
         wl_surface::WlSurface,
@@ -136,8 +136,18 @@ impl Dispatch<ExtBackgroundEffectSurfaceV1, ()> for BlurState {
 }
 
 /// Bind `ext-background-effect-v1` on a temporary Wayland guest connection and
-/// wait for the compositor's `capabilities` event to verify `Capability::Blur`.
-fn probe_blur_capability(display_ptr: *mut wl_display) -> Result<(), String> {
+/// verify the compositor advertises `Capability::Blur`.
+fn connect_blur_manager(
+    display_ptr: *mut wl_display,
+) -> Result<
+    (
+        Connection,
+        EventQueue<BlurState>,
+        GlobalList,
+        ExtBackgroundEffectManagerV1,
+    ),
+    String,
+> {
     let backend = unsafe { Backend::from_foreign_display(display_ptr) };
     let connection = Connection::from_backend(backend);
     let (globals, mut queue) = registry_queue_init::<BlurState>(&connection)
@@ -154,14 +164,20 @@ fn probe_blur_capability(display_ptr: *mut wl_display) -> Result<(), String> {
         .roundtrip(&mut state)
         .map_err(|err| format!("Wayland capabilities roundtrip failed: {err}"))?;
 
-    manager.destroy();
-    let _ = connection.flush();
-
     if !state.blur_capable {
+        manager.destroy();
+        let _ = connection.flush();
         return Err(
             "compositor does not advertise ext-background-effect-v1 blur capability".into(),
         );
     }
+    Ok((connection, queue, globals, manager))
+}
+
+fn probe_blur_capability(display_ptr: *mut wl_display) -> Result<(), String> {
+    let (connection, _queue, _globals, manager) = connect_blur_manager(display_ptr)?;
+    manager.destroy();
+    let _ = connection.flush();
     Ok(())
 }
 
@@ -175,32 +191,16 @@ struct BlurContext {
 
 impl BlurContext {
     fn new(handles: &WaylandWindowHandles) -> Result<Self, String> {
-        let backend = unsafe { Backend::from_foreign_display(handles.display_ptr) };
-        let connection = Connection::from_backend(backend);
-        let (globals, mut queue) = registry_queue_init::<BlurState>(&connection)
-            .map_err(|err| format!("Wayland registry init failed: {err}"))?;
+        let (connection, queue, globals, manager) = connect_blur_manager(handles.display_ptr)?;
         let queue_handle = queue.handle();
-
-        let manager: ExtBackgroundEffectManagerV1 = globals
-            .bind(&queue_handle, 1..=1, ())
-            .map_err(|err| format!("ext-background-effect-v1 unavailable: {err}"))?;
-        let compositor: WlCompositor = globals
-            .bind(&queue_handle, 1..=1, ())
-            .map_err(|err| format!("wl_compositor unavailable: {err}"))?;
-
-        let mut state = BlurState {
-            blur_capable: false,
+        let compositor: WlCompositor = match globals.bind(&queue_handle, 1..=1, ()) {
+            Ok(c) => c,
+            Err(err) => {
+                manager.destroy();
+                let _ = connection.flush();
+                return Err(format!("wl_compositor unavailable: {err}"));
+            }
         };
-        queue
-            .roundtrip(&mut state)
-            .map_err(|err| format!("Wayland capabilities roundtrip failed: {err}"))?;
-        if !state.blur_capable {
-            manager.destroy();
-            let _ = connection.flush();
-            return Err(
-                "compositor does not advertise ext-background-effect-v1 blur capability".into(),
-            );
-        }
 
         let surface_id =
             unsafe { ObjectId::from_ptr(<WlSurface as Proxy>::interface(), handles.surface_ptr) }
