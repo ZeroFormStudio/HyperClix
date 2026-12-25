@@ -321,7 +321,6 @@ function MainApp() {
         selectedDeviceId={selectedDeviceId}
         accounts={accounts}
         activeAccount={activeAccount}
-        relayByDevice={relayByDevice}
         onSelectDevice={selectDevice}
         onAddDevice={() => {
           setActiveTab('dashboard');
@@ -339,7 +338,6 @@ function MainApp() {
         onQuickMirror={() => {
           if (selectedDeviceId) void openDesktop(selectedDeviceId);
         }}
-        onOpenRelay={(deviceId) => void openRelay(deviceId)}
       />
 
       {activeTab === 'dashboard' && <DashboardView />}

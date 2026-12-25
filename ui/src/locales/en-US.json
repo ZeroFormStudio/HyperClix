@@ -84,7 +84,6 @@
   "sidebar.addDevice": "Connect Device",
   "sidebar.refreshCert": "Refresh certificate",
   "sidebar.removeAccount": "Remove account",
-  "sidebar.openRelayHint": "Open active phone relay item",
 
   "qr.title": "Sign In with QR Code",
   "qr.region": "Account Region",

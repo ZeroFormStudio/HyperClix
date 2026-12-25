@@ -84,7 +84,6 @@
   "sidebar.addDevice": "连接设备",
   "sidebar.refreshCert": "刷新当前证书",
   "sidebar.removeAccount": "删除当前账号",
-  "sidebar.openRelayHint": "点击打开手机当前接力内容",
 
   "qr.title": "扫码登录账号",
   "qr.region": "账号地区",
