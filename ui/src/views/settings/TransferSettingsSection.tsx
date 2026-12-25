@@ -111,7 +111,6 @@ export function TransferSettingsSection({
 
         <SettingToggleRow
           title={t('settings.notifyOnReceive')}
-          description={t('settings.notifyOnReceiveHint')}
           checked={config.notify_on_receive}
           onToggle={() =>
             onPatchConfig((cur) => ({ ...cur, notify_on_receive: !cur.notify_on_receive }))

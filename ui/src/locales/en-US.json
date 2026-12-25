@@ -180,7 +180,6 @@
   "settings.receivedFlat": "Save received files flat",
   "settings.receivedFlatHint": "Save directly in the folder (auto-numbering duplicates); disable to create a subfolder per transfer",
   "settings.notifyOnReceive": "Notify when files are received",
-  "settings.notifyOnReceiveHint": "Show a desktop notification with quick open actions after receiving files",
   "settings.lanNic": "LAN Interface",
   "settings.noLanNic": "No LAN interface available",
   "settings.wifiNic": "Wi-Fi Direct Adapter",

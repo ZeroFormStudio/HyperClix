@@ -180,7 +180,6 @@
   "settings.receivedFlat": "扁平化保存接收文件",
   "settings.receivedFlatHint": "直接保存到接收目录（重名自动编号）；关闭后每次传输新建独立子文件夹",
   "settings.notifyOnReceive": "接收文件时发送桌面通知",
-  "settings.notifyOnReceiveHint": "手机传完文件后弹出系统通知，支持一键定位目录或打开文件",
   "settings.lanNic": "局域网网卡",
   "settings.noLanNic": "无可用局域网接口",
   "settings.wifiNic": "Wi-Fi Direct 无线网卡",
