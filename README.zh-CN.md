@@ -150,7 +150,7 @@ sudo ./packaging/uninstall.sh
 
 ### Arch Linux（AUR）
 
-由 [@Nixie24](https://github.com/Nixie24/aur-hyperclix) 维护的社区包：
+由 [@Nixie24](https://github.com/Nixie24/hyperclix-aur) 维护的社区包：
 
 - [`hyperclix`](https://aur.archlinux.org/packages/hyperclix) — 从源码构建
 - [`hyperclix-bin`](https://aur.archlinux.org/packages/hyperclix-bin) — 预编译二进制包
