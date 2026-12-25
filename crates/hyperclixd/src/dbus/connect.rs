@@ -1,9 +1,7 @@
 //! D-Bus discovery, multi-device connection, and per-device link-upgrade handlers.
 
 use super::dbus_err;
-use crate::state::{
-    ConnectGuard, ConnectOrigin, HyperClixDaemon, is_peer_short_id, wait_cancelled,
-};
+use crate::state::{ConnectGuard, ConnectOrigin, HyperClixDaemon, wait_cancelled};
 use hyperclix_core::{
     Account, ConnectOptions, DeviceProfile, LinkKind, Session,
     discovery::{self, DeviceEndpoint},
@@ -1091,11 +1089,13 @@ async fn verify_rotated_session(
     saved: &SavedDeviceConfig,
     rotated_mac: &str,
 ) -> fdo::Result<()> {
-    if !is_peer_short_id(&saved.device_id) {
+    let expected = saved.device_id.trim();
+    if !hyperclix_ipc::is_short_id(expected) {
         return Ok(());
     }
     let actual_id = session.peer_device_id();
-    if is_peer_short_id(&actual_id) && !actual_id.eq_ignore_ascii_case(saved.device_id.trim()) {
+    let actual = actual_id.trim();
+    if hyperclix_ipc::is_short_id(actual) && !actual.eq_ignore_ascii_case(expected) {
         tracing::warn!(
             "[hyperclixd] rotated BLE candidate {rotated_mac} authenticated as device_id={actual_id} instead of expected {}; closing",
             saved.device_id,

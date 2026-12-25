@@ -142,6 +142,11 @@ impl SavedDeviceConfig {
     }
 }
 
+/// Return `true` when `id` is a strict 8-character hexadecimal short device ID.
+pub fn is_short_id(id: &str) -> bool {
+    id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 pub fn default_hostname() -> String {
     for path in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
         if let Ok(name) = std::fs::read_to_string(path) {
@@ -841,5 +846,14 @@ mod tests {
         assert_eq!(actions::parse_open_desktop(&act), Some("dev12345"));
         assert_eq!(actions::parse_open_desktop("open_desktop:"), None);
         assert_eq!(actions::parse_open_desktop(actions::SHOW), None);
+    }
+
+    #[test]
+    fn short_id_validation() {
+        assert!(is_short_id("A1B2C3D4"));
+        assert!(is_short_id("0123abcd"));
+        for bad in ["", "A1B2C3D", "A1B2C3D4E", "A1B2C3DG", " A1B2C3D4"] {
+            assert!(!is_short_id(bad), "expected invalid short ID: {bad:?}");
+        }
     }
 }

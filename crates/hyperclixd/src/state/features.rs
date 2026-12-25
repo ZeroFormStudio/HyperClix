@@ -163,7 +163,7 @@ impl HyperClixDaemon {
     /// Resolve a `BleDevice` by MAC address for one-click reconnect:
     /// 1. Check fresh in-memory `ble_cache` (TTL aligned with BlueZ temporary devices).
     /// 2. Query BlueZ `GetManagedObjects` without scanning (fast, preserves `AddressType`).
-    /// 3. Short cancellable BLE scan (exiting early on exact MAC or saved device Tier-1 ID match;
+    /// 3. Short cancellable BLE scan (exiting early on exact MAC or saved device advertising ID match;
     ///    if `old_mac` is absent, switches to a strong rotated-MAC match when `saved` is known).
     /// 4. Fall back to a minimal `BleDevice::from_address` constructed from the MAC.
     pub(crate) async fn resolve_ble_device(
@@ -218,7 +218,7 @@ impl HyperClixDaemon {
                     return Some(exact.clone());
                 }
                 let (s, ctx) = (saved?, rot_ctx.as_ref()?);
-                find_rotated_ble_device_tier1(devices, s, target, ctx).cloned()
+                match_rotated_by_advertising_id(devices, s, target, ctx).cloned()
             })
             .await?;
         if let Some(device) = matched {
@@ -274,7 +274,7 @@ impl HyperClixDaemon {
             .await;
         let (matched, live_devices) = self
             .scan_ble_until(account, BLE_ROTATION_SCAN_TIMEOUT, cancelled, |devices| {
-                find_rotated_ble_device_tier1(devices, saved, old_mac, &ctx).cloned()
+                match_rotated_by_advertising_id(devices, saved, old_mac, &ctx).cloned()
             })
             .await?;
         if matched.is_some() {
@@ -663,11 +663,6 @@ pub(crate) fn call_snapshot_to_dto(device_id: &str, call: &CallSnapshot) -> Acti
     }
 }
 
-pub(crate) fn is_peer_short_id(id: &str) -> bool {
-    let s = id.trim();
-    s.len() == 8 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn adv_short_id(device: &BleDevice) -> Option<String> {
     (device.advertisement.advertising_id != 0)
         .then(|| format!("{:08X}", device.advertisement.advertising_id))
@@ -742,16 +737,16 @@ fn is_eligible_rotated_candidate(
         || u32::from(device.advertisement.device_type) == saved.device_type
 }
 
-fn find_rotated_ble_device_tier1<'a>(
+fn match_rotated_by_advertising_id<'a>(
     devices: &'a [BleDevice],
     saved: &SavedDeviceConfig,
     old_mac: &str,
     ctx: &RotationMatchContext,
 ) -> Option<&'a BleDevice> {
-    if !is_peer_short_id(&saved.device_id) {
+    let expected = saved.device_id.trim();
+    if !hyperclix_ipc::is_short_id(expected) {
         return None;
     }
-    let expected = saved.device_id.trim();
     devices
         .iter()
         .filter(|d| is_eligible_rotated_candidate(d, saved, old_mac, ctx))
@@ -777,8 +772,8 @@ pub(crate) fn find_rotated_ble_device<'a>(
     ctx: &RotationMatchContext,
     allow_renamed_type_fallback: bool,
 ) -> Option<&'a BleDevice> {
-    if let Some(tier1) = find_rotated_ble_device_tier1(devices, saved, old_mac, ctx) {
-        return Some(tier1);
+    if let Some(by_id) = match_rotated_by_advertising_id(devices, saved, old_mac, ctx) {
+        return Some(by_id);
     }
 
     let mut eligible: Vec<&BleDevice> = devices

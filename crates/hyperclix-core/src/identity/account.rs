@@ -312,7 +312,7 @@ impl Account {
 
     fn peer_certificate_path(&self, peer_short: &str, peer_type: u32) -> Result<PathBuf> {
         ensure!(
-            peer_short.len() == 8 && peer_short.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            hyperclix_ipc::is_short_id(peer_short),
             "invalid cached phone certificate identity"
         );
         Ok(self

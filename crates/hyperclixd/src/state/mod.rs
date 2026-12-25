@@ -5,9 +5,9 @@ mod session;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use features::call_snapshot_to_dto;
 #[cfg(test)]
 pub(crate) use features::{RotationMatchContext, find_rotated_ble_device};
-pub(crate) use features::{call_snapshot_to_dto, is_peer_short_id};
 pub(crate) use session::transfer_event_to_dto;
 
 use crate::{clipboard::ClipboardHub, i18n, tray::HyperClixTray};
