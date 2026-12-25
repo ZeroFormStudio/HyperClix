@@ -1,7 +1,7 @@
 //! One authenticated Physical connection, routed logical services and SDK handles.
 use crate::{
-    Result, discovery::DeviceEndpoint, identity::Account, protocol::capabilities::CastCapabilities,
-    proximity::WifiCapabilities, transport::upgrade::DirectGroup,
+    Result, WifiCapabilities, discovery::DeviceEndpoint, identity::Account,
+    protocol::capabilities::CastCapabilities, transport::upgrade::DirectGroup,
 };
 use rand::RngCore;
 use std::{
@@ -173,7 +173,6 @@ struct CastLease {
     shared: Arc<CastShared>,
     released: AtomicBool,
     initial: Mutex<Option<broadcast::Receiver<ChannelEvent>>>,
-    runtime: tokio::runtime::Handle,
 }
 
 struct ChannelInner {
@@ -182,6 +181,7 @@ struct ChannelInner {
     link_kind: LinkKind,
     local_ip: Ipv4Addr,
     peer_ip: Ipv4Addr,
+    bind_iface: Option<String>,
     commands: mpsc::Sender<MediaCommand>,
     control: mpsc::Sender<Command>,
     events: broadcast::Sender<ChannelEvent>,
@@ -197,6 +197,7 @@ pub(crate) struct UpgradePhysicalParams {
     pub(crate) tunnel_port: Option<u16>,
     pub(crate) local: Ipv4Addr,
     pub(crate) peer: Ipv4Addr,
+    pub(crate) direct_group: Option<DirectGroup>,
     pub(crate) timeout: Duration,
 }
 
@@ -214,7 +215,7 @@ enum Command {
         reply: oneshot::Sender<Result<()>>,
     },
     UpgradePhysical {
-        params: UpgradePhysicalParams,
+        params: Box<UpgradePhysicalParams>,
         reply: oneshot::Sender<Result<()>>,
     },
     Open {

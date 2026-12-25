@@ -482,6 +482,68 @@ fn resolve_ble_device_name(
     }
 }
 
+fn parse_service_data(
+    properties: &Properties,
+    account_filter: [u8; 2],
+) -> (Option<Advertisement>, usize) {
+    let Some(value) = properties
+        .get("ServiceData")
+        .and_then(|v| v.try_clone().ok())
+    else {
+        return (None, 0);
+    };
+    let Ok(services) = std::collections::HashMap::<String, OwnedValue>::try_from(value) else {
+        return (None, 0);
+    };
+    let mut fcc0_failures = 0;
+    let mut parsed = None;
+    for (uuid, value) in services {
+        if uuid != FCC0 && uuid != FC66 {
+            continue;
+        }
+        let Ok(bytes) = Vec::<u8>::try_from(value) else {
+            fcc0_failures += usize::from(uuid == FCC0);
+            continue;
+        };
+        match Advertisement::parse(&bytes, account_filter) {
+            Ok(adv) => parsed = Some(adv),
+            Err(_) => fcc0_failures += usize::from(uuid == FCC0),
+        }
+    }
+    (parsed, fcc0_failures)
+}
+
+fn build_ble_device(
+    path: &OwnedObjectPath,
+    properties: &Properties,
+    adapter_address: String,
+    adapter_address_type: String,
+    address: String,
+    fallback_name: &str,
+    advertisement: Advertisement,
+) -> BleDevice {
+    let name = resolve_ble_device_name(
+        advertisement.name.as_deref(),
+        prop_string(properties, "Name").as_deref(),
+        fallback_name,
+    );
+    let paired = properties
+        .get("Paired")
+        .and_then(|v| bool::try_from(v).ok())
+        .unwrap_or(false);
+    BleDevice {
+        path: path.to_string(),
+        adapter_address,
+        adapter_address_type,
+        address,
+        address_type: prop_string(properties, "AddressType").unwrap_or_default(),
+        paired,
+        name,
+        rssi: properties.get("RSSI").and_then(|v| i16::try_from(v).ok()),
+        advertisement,
+    }
+}
+
 fn snapshot(
     objects: &Objects,
     seen: &BTreeSet<String>,
@@ -498,76 +560,28 @@ fn snapshot(
         let Some(properties) = interfaces.get(DEVICE) else {
             continue;
         };
-        let Some(value) = properties.get("ServiceData") else {
+        let (parsed, failures) = parse_service_data(properties, account_filter);
+        fcc0_decode_failures += failures;
+        let Some(advertisement) = parsed else {
             continue;
         };
-        let Ok(value) = value.try_clone() else {
+        let Some(address) = prop_string(properties, "Address") else {
             continue;
         };
-        let Ok(services) = std::collections::HashMap::<String, OwnedValue>::try_from(value) else {
-            continue;
-        };
-        for (uuid, value) in services {
-            if uuid != FCC0 && uuid != FC66 {
-                continue;
-            }
-            let Ok(bytes) = Vec::<u8>::try_from(value) else {
-                fcc0_decode_failures += usize::from(uuid == FCC0);
-                continue;
-            };
-            let Ok(advertisement) = Advertisement::parse(&bytes, account_filter) else {
-                fcc0_decode_failures += usize::from(uuid == FCC0);
-                continue;
-            };
-            let Some(address) = prop_string(properties, "Address") else {
-                continue;
-            };
-            let name = resolve_ble_device_name(
-                advertisement.name.as_deref(),
-                prop_string(properties, "Name").as_deref(),
+        devices.insert(
+            path.to_string(),
+            build_ble_device(
+                path,
+                properties,
+                adapter_address.to_owned(),
+                adapter_address_type.to_owned(),
+                address,
                 "Xiaomi Device",
-            );
-            let paired = properties
-                .get("Paired")
-                .and_then(|v| bool::try_from(v).ok())
-                .unwrap_or(false);
-            devices.insert(
-                path.to_string(),
-                BleDevice {
-                    path: path.to_string(),
-                    adapter_address: adapter_address.to_owned(),
-                    adapter_address_type: adapter_address_type.to_owned(),
-                    address,
-                    address_type: prop_string(properties, "AddressType").unwrap_or_default(),
-                    paired,
-                    name,
-                    rssi: properties.get("RSSI").and_then(|v| i16::try_from(v).ok()),
-                    advertisement,
-                },
-            );
-        }
+                advertisement,
+            ),
+        );
     }
     (devices.into_values().collect(), fcc0_decode_failures)
-}
-
-fn parse_service_data_advertisement(
-    properties: &Properties,
-    account_filter: [u8; 2],
-) -> Option<Advertisement> {
-    let value = properties.get("ServiceData")?.try_clone().ok()?;
-    let services = std::collections::HashMap::<String, OwnedValue>::try_from(value).ok()?;
-    for (uuid, value) in services {
-        if uuid != FCC0 && uuid != FC66 {
-            continue;
-        }
-        let Ok(bytes) = Vec::<u8>::try_from(value) else {
-            continue;
-        };
-        if let Ok(adv) = Advertisement::parse(&bytes, account_filter) {
-            return Some(adv);
-        }
-    }
-    None
 }
 
 fn lookup_bluez_device_in_objects(
@@ -607,17 +621,9 @@ fn lookup_bluez_device_in_objects(
         if !dev_addr.eq_ignore_ascii_case(target) {
             continue;
         }
-        let advertisement = parse_service_data_advertisement(properties, account_filter)
+        let advertisement = parse_service_data(properties, account_filter)
+            .0
             .unwrap_or_else(Advertisement::empty);
-        let name = resolve_ble_device_name(
-            advertisement.name.as_deref(),
-            prop_string(properties, "Name").as_deref(),
-            &dev_addr,
-        );
-        let paired = properties
-            .get("Paired")
-            .and_then(|v| bool::try_from(v).ok())
-            .unwrap_or(false);
         let on_selected = path.as_str().starts_with(&adapter_prefix);
         let (dev_adapter_address, dev_adapter_address_type, parent_powered) = if on_selected {
             (adapter_address.clone(), adapter_address_type.clone(), true)
@@ -636,17 +642,16 @@ fn lookup_bluez_device_in_objects(
                 .cloned()
                 .unwrap_or_else(|| (String::new(), "public".into(), false))
         };
-        let device = BleDevice {
-            path: path.to_string(),
-            adapter_address: dev_adapter_address,
-            adapter_address_type: dev_adapter_address_type,
-            address: dev_addr,
-            address_type: prop_string(properties, "AddressType").unwrap_or_default(),
-            paired,
-            name,
-            rssi: properties.get("RSSI").and_then(|v| i16::try_from(v).ok()),
+        let fallback_name = dev_addr.clone();
+        let device = build_ble_device(
+            path,
+            properties,
+            dev_adapter_address,
+            dev_adapter_address_type,
+            dev_addr,
+            &fallback_name,
             advertisement,
-        };
+        );
         if on_selected {
             return Ok(Some(device));
         }

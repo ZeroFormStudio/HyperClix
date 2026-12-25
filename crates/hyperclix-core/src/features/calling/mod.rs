@@ -17,14 +17,15 @@ use crate::{
 use anyhow::{Context, ensure};
 use dist_audio::{AudioEndpoints, run_dist_audio_server};
 use std::{
+    collections::HashMap,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
 use tokio::{
-    sync::{Mutex, watch},
+    sync::{Mutex, oneshot, watch},
     task::JoinHandle,
 };
 
@@ -65,10 +66,21 @@ struct Inner {
     session: Session,
     state_tx: watch::Sender<Option<CallSnapshot>>,
     relay_channel: Mutex<Option<Channel>>,
+    pending: Mutex<HashMap<u32, oneshot::Sender<RelayResponse>>>,
     audio: Arc<Mutex<AudioEndpoints>>,
     mic_muted: Arc<AtomicBool>,
     next_method_id: AtomicU32,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
+    tasks: std::sync::Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for handle in tasks.drain(..) {
+                handle.abort();
+            }
+        }
+    }
 }
 
 impl CallController {
@@ -82,18 +94,19 @@ impl CallController {
             session: session.clone(),
             state_tx,
             relay_channel: Mutex::new(None),
+            pending: Mutex::new(HashMap::new()),
             audio: Arc::clone(&audio),
             mic_muted: Arc::clone(&mic_muted),
             next_method_id: AtomicU32::new(10_000),
-            tasks: Mutex::new(Vec::new()),
+            tasks: std::sync::Mutex::new(Vec::new()),
         });
-        let relay_inner = Arc::clone(&inner);
+        let relay_inner = Arc::downgrade(&inner);
         let relay_task = tokio::spawn(async move { run_relay_server(relay_inner).await });
         let audio_session = session.clone();
         let audio_task = tokio::spawn(async move {
             run_dist_audio_server(audio_session, audio, mic_muted).await;
         });
-        inner.tasks.lock().await.extend([relay_task, audio_task]);
+        inner.tasks.lock().unwrap().extend([relay_task, audio_task]);
         tracing::info!("[calling] cross-device calling controller started");
         Ok(Self { inner })
     }
@@ -145,9 +158,13 @@ impl CallController {
             request_device_id: self.local_device_id(),
             release_type: release_reason::RELAY_END,
         };
-        let frame = RelayFrame::request("release", self.next_id(), &req)?;
+        let method_id = self.next_id();
+        let frame = RelayFrame::request("release", method_id, &req)?;
         tracing::info!("[calling] relayCall -> release (transfer_to_phone)");
-        let res = self.send_on_relay(&frame.encode()).await.map(|_| ());
+        let res = self
+            .send_on_relay(method_id, &frame.encode())
+            .await
+            .map(|_| ());
         self.clear_call().await;
         res
     }
@@ -169,15 +186,16 @@ impl CallController {
             request_device_id: self.local_device_id(),
             video_state: 0,
         };
-        let encoded = RelayFrame::request("dial", self.next_id(), &req)?.encode();
+        let method_id = self.next_id();
+        let encoded = RelayFrame::request("dial", method_id, &req)?.encode();
         tracing::info!("[calling] relayCall -> dial");
 
         let host_device_name = self
-            .send_on_relay(&encoded)
+            .send_on_relay(method_id, &encoded)
             .await?
             .and_then(|resp| resp.host_device_name)
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.inner.session.peer_name().to_owned());
+            .unwrap_or_else(|| self.inner.session.peer_display_name());
 
         self.inner.mic_muted.store(false, Ordering::Release);
         let _ = self.inner.state_tx.send(Some(CallSnapshot {
@@ -204,9 +222,11 @@ impl CallController {
 
     /// Stop background loops, release audio streams, and withdraw Lyra calling services.
     pub async fn stop(&self) {
-        for handle in self.inner.tasks.lock().await.drain(..) {
+        let tasks: Vec<_> = self.inner.tasks.lock().unwrap().drain(..).collect();
+        for handle in tasks {
             handle.abort();
         }
+        self.inner.pending.lock().await.clear();
         self.clear_call().await;
         if let Some(ch) = self.inner.relay_channel.lock().await.take() {
             let _ = ch.close().await;
@@ -225,18 +245,39 @@ impl CallController {
             request_device_id: self.local_device_id(),
             operate_type: op as i32,
         };
-        let frame = RelayFrame::request("operate", self.next_id(), &req)?;
+        let method_id = self.next_id();
+        let frame = RelayFrame::request("operate", method_id, &req)?;
         tracing::info!("[calling] relayCall -> operate({op:?})");
-        self.send_on_relay(&frame.encode()).await.map(|_| ())
+        self.send_on_relay(method_id, &frame.encode())
+            .await
+            .map(|_| ())
     }
 
-    async fn send_on_relay(&self, text: &str) -> Result<Option<RelayResponse>> {
+    async fn send_on_relay(&self, method_id: u32, text: &str) -> Result<Option<RelayResponse>> {
         let existing = self.inner.relay_channel.lock().await.clone();
         if let Some(channel) = existing
             && !channel.is_closed()
         {
-            channel.send(text.as_bytes()).await?;
-            return Ok(None);
+            let (tx, rx) = oneshot::channel();
+            self.inner.pending.lock().await.insert(method_id, tx);
+            if let Err(err) = channel.send(text.as_bytes()).await {
+                self.inner.pending.lock().await.remove(&method_id);
+                return Err(err);
+            }
+            let resp = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(_)) => anyhow::bail!("relayCall channel closed before phone replied"),
+                Err(_) => {
+                    self.inner.pending.lock().await.remove(&method_id);
+                    anyhow::bail!("timed out waiting for phone relay response");
+                }
+            };
+            ensure!(
+                resp.code == 200,
+                "phone rejected relay request: {}",
+                resp.msg
+            );
+            return Ok(Some(resp));
         }
         tracing::info!("[calling] relayCall not open; falling back to relayPhoneCall");
         let resp = self.send_via_phone_channel(text).await?;
@@ -290,28 +331,79 @@ impl CallController {
     }
 }
 
-async fn run_relay_server(inner: Arc<Inner>) {
+async fn run_relay_server(weak: Weak<Inner>) {
+    let mut active: Option<(Channel, tokio::sync::broadcast::Receiver<ChannelEvent>)> = None;
     loop {
-        let channel = match inner.session.accept_channel(CALL_RELAY_PC).await {
-            Ok(ch) => ch,
-            Err(err) => {
-                tracing::debug!("[calling] relayCall accept loop ended: {err:#}");
-                break;
-            }
+        let Some(inner) = weak.upgrade() else {
+            break;
         };
-        tracing::info!("[calling] relayCall channel connected id={}", channel.id());
-        if let Some(old) = inner.relay_channel.lock().await.replace(channel.clone())
-            && old.id() != channel.id()
-        {
-            let _ = old.close().await;
+        let session = inner.session.clone();
+        if let Some((channel, rx)) = active.as_mut() {
+            let next_channel = tokio::select! {
+                accepted = session.accept_channel(CALL_RELAY_PC) => match accepted {
+                    Ok(ch) => Some(ch),
+                    Err(err) => {
+                        tracing::debug!("[calling] relayCall accept loop ended: {err:#}");
+                        break;
+                    }
+                },
+                event = rx.recv() => match event {
+                    Ok(ChannelEvent::Data(data)) => {
+                        if !handle_relay_data(&inner, channel, &data).await {
+                            let closed_id = channel.id();
+                            active = None;
+                            on_relay_channel_closed(&inner, closed_id).await;
+                        }
+                        continue;
+                    }
+                    Ok(ChannelEvent::Closed(_))
+                    | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let closed_id = channel.id();
+                        active = None;
+                        on_relay_channel_closed(&inner, closed_id).await;
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                },
+            };
+            if let Some(new_ch) = next_channel {
+                tracing::info!("[calling] relayCall channel superseded id={}", new_ch.id());
+                inner.pending.lock().await.clear();
+                if let Some(old) = inner.relay_channel.lock().await.replace(new_ch.clone())
+                    && old.id() != new_ch.id()
+                {
+                    let _ = old.close().await;
+                }
+                let new_rx = new_ch.subscribe();
+                active = Some((new_ch, new_rx));
+            }
+        } else {
+            let channel = match session.accept_channel(CALL_RELAY_PC).await {
+                Ok(ch) => ch,
+                Err(err) => {
+                    tracing::debug!("[calling] relayCall accept loop ended: {err:#}");
+                    break;
+                }
+            };
+            tracing::info!("[calling] relayCall channel connected id={}", channel.id());
+            if let Some(old) = inner.relay_channel.lock().await.replace(channel.clone())
+                && old.id() != channel.id()
+            {
+                let _ = old.close().await;
+            }
+            let rx = channel.subscribe();
+            active = Some((channel, rx));
         }
-        handle_relay_channel(&inner, &channel).await;
-        let mut slot = inner.relay_channel.lock().await;
-        if slot.as_ref().is_some_and(|c| c.id() == channel.id()) {
-            *slot = None;
-            drop(slot);
-            clear_call_inner(&inner).await;
-        }
+    }
+}
+
+async fn on_relay_channel_closed(inner: &Inner, closed_id: u32) {
+    let mut slot = inner.relay_channel.lock().await;
+    if slot.as_ref().is_some_and(|c| c.id() == closed_id) {
+        *slot = None;
+        drop(slot);
+        inner.pending.lock().await.clear();
+        clear_call_inner(inner).await;
     }
 }
 
@@ -321,49 +413,45 @@ async fn clear_call_inner(inner: &Inner) {
     let _ = inner.state_tx.send(None);
 }
 
-async fn handle_relay_channel(inner: &Arc<Inner>, channel: &Channel) {
-    let mut rx = channel.subscribe();
-    loop {
-        let data = match rx.recv().await {
-            Ok(ChannelEvent::Data(data)) => data,
-            Ok(ChannelEvent::Closed(_)) | Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                break;
-            }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-        };
-        let Ok(text) = std::str::from_utf8(&data) else {
-            tracing::warn!(
-                "[calling] ignoring non-UTF-8 relayCall frame ({} B) head={}",
-                data.len(),
-                hex::encode(&data[..data.len().min(32)])
-            );
-            continue;
-        };
-        let frame = match RelayFrame::decode(text) {
-            Ok(f) => f,
-            Err(err) => {
-                tracing::warn!("[calling] ignoring malformed relay message: {err:#}");
-                continue;
-            }
-        };
-        if frame.is_response {
-            tracing::debug!(
-                "[calling] relayCall response method={} id={}",
-                frame.method,
-                frame.method_id
-            );
-            continue;
+async fn handle_relay_data(inner: &Arc<Inner>, channel: &Channel, data: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(data) else {
+        tracing::warn!(
+            "[calling] ignoring non-UTF-8 relayCall frame ({} B) head={}",
+            data.len(),
+            hex::encode(&data[..data.len().min(32)])
+        );
+        return true;
+    };
+    let frame = match RelayFrame::decode(text) {
+        Ok(f) => f,
+        Err(err) => {
+            tracing::warn!("[calling] ignoring malformed relay message: {err:#}");
+            return true;
         }
-        let own_id = inner.session.account().short_id();
-        let reply_addr = dispatch_request(inner, &frame).await;
-        let resp = RelayResponse::ok(reply_addr, own_id);
-        if let Ok(reply) = RelayFrame::response(&frame.method, frame.method_id, &resp)
-            && let Err(err) = channel.send(reply.encode().as_bytes()).await
+    };
+    if frame.is_response {
+        tracing::debug!(
+            "[calling] relayCall response method={} id={}",
+            frame.method,
+            frame.method_id
+        );
+        if let Some(tx) = inner.pending.lock().await.remove(&frame.method_id)
+            && let Ok(resp) = serde_json::from_str::<RelayResponse>(&frame.payload_json)
         {
-            tracing::warn!("[calling] failed to send relay response: {err:#}");
-            break;
+            let _ = tx.send(resp);
         }
+        return true;
     }
+    let own_id = inner.session.account().short_id();
+    let reply_addr = dispatch_request(inner, &frame).await;
+    let resp = RelayResponse::ok(reply_addr, own_id);
+    if let Ok(reply) = RelayFrame::response(&frame.method, frame.method_id, &resp)
+        && let Err(err) = channel.send(reply.encode().as_bytes()).await
+    {
+        tracing::warn!("[calling] failed to send relay response: {err:#}");
+        return false;
+    }
+    true
 }
 
 async fn dispatch_request(inner: &Arc<Inner>, frame: &RelayFrame) -> String {
@@ -468,7 +556,7 @@ async fn apply_call_state(inner: &Arc<Inner>, req: RelayCallStateRequest) {
             *slot = Some(CallSnapshot {
                 number: req.address,
                 contact_name: None,
-                host_device_name: inner.session.peer_name().to_owned(),
+                host_device_name: inner.session.peer_display_name(),
                 phase: next_phase,
                 direction: CallDirection::Incoming,
                 connected_at_ms: (next_phase == CallPhase::Active).then(epoch_ms),

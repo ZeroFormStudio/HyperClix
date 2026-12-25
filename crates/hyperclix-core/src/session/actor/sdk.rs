@@ -105,6 +105,7 @@ impl PhysicalActor {
     ) -> Result<Channel> {
         let (local_ip, peer_ip) = self.route_for(c.physical);
         let link_kind = self.link_kind_for(c.physical);
+        let bind_iface = self.bind_iface_for(c.physical);
         let (commands, receiver) = mpsc::channel(64);
         let (events, initial) = broadcast::channel(256);
         let channel = Channel {
@@ -114,6 +115,7 @@ impl PhysicalActor {
                 link_kind,
                 local_ip,
                 peer_ip,
+                bind_iface,
                 commands,
                 control: self.session.inner.commands.clone(),
                 events,

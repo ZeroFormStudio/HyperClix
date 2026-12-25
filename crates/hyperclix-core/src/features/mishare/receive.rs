@@ -21,7 +21,7 @@ use uuid::Uuid;
 use super::express::{Control, REPLY_TIMEOUT, Reply, SETUP_TIMEOUT};
 use super::{
     FileInfo, MiShare, PC_TRANSFER_SERVICE, TRANSFER_SERVICE, TaskContext, TransferEvent,
-    TransferSummary, TransferredFile, safe_name, task_directory,
+    TransferSummary, TransferredFile, task_directory,
 };
 use crate::{
     LinkKind, Result,
@@ -212,93 +212,103 @@ async fn receive_express_task(
         fs::create_dir(&dir).await?;
         dir
     };
-    context.emit(TransferEvent::Offer(offer_files.to_vec()));
-    control
-        .send_bytes(&mishare::request_response(request_id))
-        .await?;
     let mut transferred = 0;
     let mut files = Vec::with_capacity(count);
-    while !remaining.is_empty() {
-        let Reply::StreamSend { id, length, tag } = control
-            .next(context, Instant::now() + REPLY_TIMEOUT)
-            .await?
-        else {
-            bail!("phone did not send expected MiExpress file stream");
-        };
-        let info = remaining
-            .remove(tag.as_str())
-            .context("file stream not found in accepted manifest")?;
-        ensure!(
-            length == -1 || u64::try_from(length).ok() == Some(info.size),
-            "file stream size does not match manifest"
-        );
-        let filename = safe_name(&info.name);
-        let temporary = directory.join(format!(".{}.partial", Uuid::new_v4()));
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
+    let outcome: Result<()> = async {
+        context.emit(TransferEvent::Offer(offer_files.to_vec()));
+        control
+            .send_bytes(&mishare::request_response(request_id))
             .await?;
-        let mut receiver = FileReceiver {
-            file,
-            id,
-            size: info.size,
-            written: 0,
-            eof: false,
-            ranges: BTreeMap::new(),
-        };
-        let result = async {
-            control.begin_receive(id).await?;
-            let mut last_progress = Instant::now();
-            while !receiver.complete() {
-                let chunk = tokio::select! {
-                    chunk = lanes.chunks.recv() => chunk.context("MiExpress TCP receiver ended")??,
-                    event = control.next(context, Instant::now() + REPLY_TIMEOUT) => {
-                        let _ = event?;
-                        bail!("unexpected MiExpress control message received during file transfer");
+        while !remaining.is_empty() {
+            let Reply::StreamSend { id, length, tag } = control
+                .next(context, Instant::now() + REPLY_TIMEOUT)
+                .await?
+            else {
+                bail!("phone did not send expected MiExpress file stream");
+            };
+            let info = remaining
+                .remove(tag.as_str())
+                .context("file stream not found in accepted manifest")?;
+            ensure!(
+                length == -1 || u64::try_from(length).ok() == Some(info.size),
+                "file stream size does not match manifest"
+            );
+            let filename = crate::common::safe_filename(&info.name, "file");
+            let temporary = directory.join(format!(".{}.partial", Uuid::new_v4()));
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary)
+                .await?;
+            let mut receiver = FileReceiver {
+                file,
+                id,
+                size: info.size,
+                written: 0,
+                eof: false,
+                ranges: BTreeMap::new(),
+            };
+            let result = async {
+                control.begin_receive(id).await?;
+                let mut last_progress = Instant::now();
+                while !receiver.complete() {
+                    let chunk = tokio::select! {
+                        chunk = lanes.chunks.recv() => chunk.context("MiExpress TCP receiver ended")??,
+                        event = control.next(context, Instant::now() + REPLY_TIMEOUT) => {
+                            let _ = event?;
+                            bail!("unexpected MiExpress control message received during file transfer");
+                        }
+                    };
+                    let written = receiver.write_chunk(chunk).await?;
+                    transferred += written;
+                    if last_progress.elapsed() >= Duration::from_millis(80) || receiver.complete() {
+                        context.emit(TransferEvent::Progress {
+                            filename: info.name.clone(),
+                            transferred,
+                            total,
+                            file_index: files.len() + 1,
+                            file_count: count,
+                        });
+                        last_progress = Instant::now();
                     }
-                };
-                let written = receiver.write_chunk(chunk).await?;
-                transferred += written;
-                if last_progress.elapsed() >= Duration::from_millis(80) || receiver.complete() {
-                    context.emit(TransferEvent::Progress {
-                        filename: info.name.clone(),
-                        transferred,
-                        total,
-                        file_index: files.len() + 1,
-                        file_count: count,
-                    });
-                    last_progress = Instant::now();
                 }
+                receiver.file.flush().await?;
+                drop(receiver);
+                let path = finalize_received_file(&directory, &temporary, &filename).await?;
+                control.end_receive(id).await?;
+                Ok::<PathBuf, anyhow::Error>(path)
             }
-            receiver.file.flush().await?;
-            drop(receiver);
-            let path = finalize_received_file(&directory, &temporary, &filename).await?;
-            control.end_receive(id).await?;
-            Ok::<PathBuf, anyhow::Error>(path)
+            .await;
+            let path = match result {
+                Ok(path) => path,
+                Err(error) => {
+                    let _ = fs::remove_file(&temporary).await;
+                    return Err(error);
+                }
+            };
+            let file = TransferredFile {
+                info: info.clone(),
+                path,
+            };
+            context.emit(TransferEvent::FileComplete(file.clone()));
+            files.push(file);
         }
-        .await;
-        let path = match result {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = fs::remove_file(&temporary).await;
-                return Err(error);
-            }
-        };
-        let file = TransferredFile {
-            info: info.clone(),
-            path,
-        };
-        context.emit(TransferEvent::FileComplete(file.clone()));
-        files.push(file);
+        control.wait_message(TAG_COMPLETE, context).await?;
+        control
+            .send_bytes(&mishare::complete_response(request_id))
+            .await?;
+        // Give the sender time to receive FileSendCompleteResponse over KCP and
+        // close the channel cleanly before we send LogicalClose.
+        control.wait_peer_close(Duration::from_secs(2)).await;
+        Ok(())
     }
-    control.wait_message(TAG_COMPLETE, context).await?;
-    control
-        .send_bytes(&mishare::complete_response(request_id))
-        .await?;
-    // Give the sender time to receive FileSendCompleteResponse over KCP and
-    // close the channel cleanly before we send LogicalClose.
-    control.wait_peer_close(Duration::from_secs(2)).await;
+    .await;
+    if let Err(error) = outcome {
+        if !flat && files.is_empty() {
+            let _ = fs::remove_dir(&directory).await;
+        }
+        return Err(error);
+    }
     Ok(TransferSummary {
         files,
         bytes: transferred,

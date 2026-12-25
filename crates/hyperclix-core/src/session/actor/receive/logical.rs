@@ -482,6 +482,10 @@ impl PhysicalActor {
         encrypted: bool,
         full: u32,
     ) -> Result<bool> {
+        ensure!(
+            encrypted && connection.auth.complete(),
+            "rejected unauthenticated ServiceResponse full={full}"
+        );
         let status = response.status();
         tracing::info!(
             target: "session",
@@ -500,6 +504,14 @@ impl PhysicalActor {
             if connection.upgrade.is_client() {
                 connection.upgrade = UpgradeState::None;
                 self.fail_upgrade(full, format!("phone rejected upgrade service: {status}"));
+                if full != self.network_full {
+                    let close = super::super::command::close_frame(
+                        connection.local,
+                        connection.remote,
+                        full,
+                    );
+                    let _ = self.queue_on(connection.physical, &close);
+                }
                 return Ok(false);
             }
             if connection.service == NETWORKING {
@@ -510,10 +522,6 @@ impl PhysicalActor {
         if connection.upgrade.is_client() {
             connection.phase = 3;
             if let Some(frame) = upgrade {
-                ensure!(
-                    encrypted && connection.auth.complete(),
-                    "rejected unauthenticated link upgrade response"
-                );
                 self.upgrade_event(
                     full,
                     connection.local,
@@ -564,14 +572,14 @@ impl PhysicalActor {
         encrypted: bool,
         full: u32,
     ) -> Result<bool> {
+        ensure!(
+            encrypted && connection.auth.complete(),
+            "rejected unauthenticated logical ACK full={full}"
+        );
         // A zero or omitted `status_code` in the logical ACK means accepted;
         // any non-zero value means rejected by the peer.
         let status = status_code.unwrap_or(0);
         if connection.upgrade.is_client() {
-            ensure!(
-                encrypted && connection.auth.complete(),
-                "rejected unauthenticated link upgrade ACK"
-            );
             if status != 0 {
                 tracing::warn!(
                     target: "session",
@@ -579,6 +587,14 @@ impl PhysicalActor {
                 );
                 connection.upgrade = UpgradeState::None;
                 self.fail_upgrade(full, format!("phone rejected link upgrade: {status}"));
+                if full != self.network_full {
+                    let close = super::super::command::close_frame(
+                        connection.local,
+                        connection.remote,
+                        full,
+                    );
+                    let _ = self.queue_on(connection.physical, &close);
+                }
                 return Ok(false);
             }
             if let Some(frame) = upgrade {

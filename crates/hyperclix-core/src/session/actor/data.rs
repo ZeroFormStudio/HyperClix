@@ -99,7 +99,7 @@ impl PhysicalActor {
             return Ok(());
         };
         let mut c = self.connections.remove(&full).unwrap();
-        let result = self.dispatch_data(&mut c, full, physical_id, &clear).await;
+        let result = self.dispatch_data(&mut c, full, &clear).await;
         self.connections.insert(full, c);
         result
     }
@@ -108,18 +108,8 @@ impl PhysicalActor {
         &mut self,
         c: &mut LogicalConnection,
         full: u32,
-        physical_id: u8,
         clear: &[u8],
     ) -> Result<()> {
-        if c.physical != physical_id {
-            tracing::warn!(
-                target: "session",
-                "[session] ignoring data frame on mismatched physical={physical_id} expected={} full={full} service={}",
-                c.physical,
-                c.service
-            );
-            return Ok(());
-        }
         if c.service == NETWORKING {
             let payload = match NetworkingPayload::decode(clear) {
                 Ok(payload) => payload,
@@ -158,18 +148,7 @@ impl PhysicalActor {
                             self.phase(&format!(
                                 "inbound Networking sync request authenticated, reply queued full={full}"
                             ));
-                            if let Some(ready) = self.ready.take() {
-                                self.phase("Connected");
-                                self.session
-                                    .lifecycle()
-                                    .transition(crate::session::SessionState::NetworkingReady);
-                                if let Some(kind) = self.session.link_kind() {
-                                    self.session
-                                        .lifecycle()
-                                        .transition(crate::session::SessionState::Active { kind });
-                                }
-                                let _ = ready.send(Ok(()));
-                            }
+                            self.mark_networking_ready();
                         }
                     }
                     NetworkingMessage::Reply { status, device, .. } => {
@@ -188,18 +167,7 @@ impl PhysicalActor {
                             let sync = encode_networking_sync(1, &self.own_device);
                             self.queue_on(c.physical, &network_transport(c, 0, &sync)?)?;
                         }
-                        if let Some(ready) = self.ready.take() {
-                            self.phase("Connected");
-                            self.session
-                                .lifecycle()
-                                .transition(crate::session::SessionState::NetworkingReady);
-                            if let Some(kind) = self.session.link_kind() {
-                                self.session
-                                    .lifecycle()
-                                    .transition(crate::session::SessionState::Active { kind });
-                            }
-                            let _ = ready.send(Ok(()));
-                        }
+                        self.mark_networking_ready();
                     }
                     _ => {}
                 }
@@ -209,7 +177,7 @@ impl PhysicalActor {
                 data: payload.body,
             });
         } else if c.service == crate::protocol::service::CAMERA_METADATA {
-            self.receive_hardware_service(c, clear).await;
+            self.receive_hardware_service(c, full, clear).await;
         } else {
             let control = match ChannelControl::decode(clear) {
                 Ok(control) => control,
@@ -222,145 +190,123 @@ impl PhysicalActor {
                     return Ok(());
                 }
             };
-            match control.body {
-                ChannelBody::PeerPortResponse {
-                    request_id,
-                    sdk_id,
-                    port,
-                    ..
-                } if c.outgoing => {
-                    if request_id != c.sdk_id as u64 {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] ignoring mismatched PeerPortResponse full={full} service={} expected={} got={request_id}",
-                            c.service,
-                            c.sdk_id
-                        );
-                        return Ok(());
-                    }
-                    if c.channel.is_some() {
-                        tracing::debug!(
-                            target: "session",
-                            "[session] duplicate PeerPortResponse ignored full={full} service={}",
-                            c.service
-                        );
-                    } else {
-                        let (local_ip, peer_ip) = self.route_for(c.physical);
-                        let iface = self.bind_iface_for(c.physical);
-                        match hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref())
-                            .await
-                            .map_err(anyhow::Error::from)
-                            .and_then(|socket| {
-                                self.spawn_media(
-                                    c,
-                                    socket,
-                                    Some(SocketAddr::from((peer_ip, port))),
-                                    sdk_id,
-                                    false,
-                                )
-                            }) {
-                            Ok(channel) => c.channel = Some(channel),
-                            Err(error) => {
-                                tracing::warn!(
-                                    target: "session",
-                                    "[session] failed to open media channel full={full} service={}: {error:#}",
-                                    c.service
-                                );
-                                if let Some(reply) = c.reply.take() {
-                                    let _ = reply.send(Err(error));
-                                }
-                            }
-                        }
-                    }
-                }
-                ChannelBody::PeerPortRequest { id, key, .. } if !c.outgoing => {
-                    if let Err(error) = self.respond_peer_port(c, id, &key).await {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] respond_peer_port failed full={full} service={}: {error:#}",
-                            c.service
-                        );
-                    }
-                }
-                _ => {}
-            }
+            self.handle_sdk_control(c, full, control).await;
         }
         Ok(())
     }
-    /// Minimal PC-side hardware metadata responder so the phone keeps this peer
-    /// online. The PC exposes no distributable hardware, so the response carries
-    /// an empty list.
-    async fn receive_hardware_service(&mut self, c: &mut LogicalConnection, data: &[u8]) {
+
+    fn mark_networking_ready(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            self.phase("Connected");
+            self.session
+                .lifecycle()
+                .transition(crate::session::SessionState::NetworkingReady);
+            if let Some(kind) = self.session.link_kind() {
+                self.session
+                    .lifecycle()
+                    .transition(crate::session::SessionState::Active { kind });
+            }
+            let _ = ready.send(Ok(()));
+        }
+    }
+
+    /// Handles `PeerPortRequest` / `PeerPortResponse` SDK control messages.
+    /// Returns `true` if a known control variant was handled.
+    async fn handle_sdk_control(
+        &mut self,
+        c: &mut LogicalConnection,
+        full: u32,
+        control: ChannelControl,
+    ) -> bool {
+        match control.body {
+            ChannelBody::PeerPortResponse {
+                request_id,
+                sdk_id,
+                port,
+                ..
+            } if c.outgoing => {
+                if request_id != c.sdk_id as u64 {
+                    tracing::warn!(
+                        target: "session",
+                        "[session] ignoring mismatched PeerPortResponse full={full} service={} expected={} got={request_id}",
+                        c.service,
+                        c.sdk_id
+                    );
+                    return true;
+                }
+                if c.channel.is_some() {
+                    tracing::debug!(
+                        target: "session",
+                        "[session] duplicate PeerPortResponse ignored full={full} service={}",
+                        c.service
+                    );
+                    return true;
+                }
+                let (local_ip, peer_ip) = self.route_for(c.physical);
+                let iface = self.bind_iface_for(c.physical);
+                match hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref())
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|socket| {
+                        self.spawn_media(
+                            c,
+                            socket,
+                            Some(SocketAddr::from((peer_ip, port))),
+                            sdk_id,
+                            false,
+                        )
+                    }) {
+                    Ok(channel) => {
+                        c.channel = Some(channel);
+                        tracing::debug!(
+                            target: "session",
+                            "[session] PeerPortResponse full={full} service={} port={port} sdk_id={sdk_id}",
+                            c.service
+                        );
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            target: "session",
+                            "[session] failed to open media channel full={full} service={}: {error:#}",
+                            c.service
+                        );
+                        if let Some(reply) = c.reply.take() {
+                            let _ = reply.send(Err(error));
+                        }
+                    }
+                }
+                true
+            }
+            ChannelBody::PeerPortRequest { id, key, .. } if !c.outgoing => {
+                if let Err(error) = self.respond_peer_port(c, id, &key).await {
+                    tracing::warn!(
+                        target: "session",
+                        "[session] respond_peer_port failed full={full} service={}: {error:#}",
+                        c.service
+                    );
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Minimal PC-side hardware metadata responder so the phone keeps this peer online.
+    async fn receive_hardware_service(
+        &mut self,
+        c: &mut LogicalConnection,
+        full: u32,
+        data: &[u8],
+    ) {
         tracing::debug!(
             target: "session",
             "[session] hardware-service bytes={}",
             data.len(),
         );
-        if let Ok(control) = ChannelControl::decode(data) {
-            match control.body {
-                ChannelBody::PeerPortRequest { id, key, .. } if !c.outgoing => {
-                    if let Err(error) = self.respond_peer_port(c, id, &key).await {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] hardware-service respond_peer_port failed: {error:#}"
-                        );
-                    }
-                    return;
-                }
-                ChannelBody::PeerPortResponse {
-                    request_id,
-                    sdk_id,
-                    port,
-                    ..
-                } if c.outgoing => {
-                    if request_id != c.sdk_id as u64 {
-                        tracing::warn!(
-                            target: "session",
-                            "[session] hardware-service ignoring mismatched PeerPortResponse expected={} got={request_id}",
-                            c.sdk_id
-                        );
-                        return;
-                    }
-                    if c.channel.is_some() {
-                        return;
-                    }
-                    let (local_ip, peer_ip) = self.route_for(c.physical);
-                    let iface = self.bind_iface_for(c.physical);
-                    match hyperclix_media::net::bind_udp(local_ip, 0, iface.as_deref())
-                        .await
-                        .map_err(anyhow::Error::from)
-                        .and_then(|socket| {
-                            self.spawn_media(
-                                c,
-                                socket,
-                                Some(SocketAddr::from((peer_ip, port))),
-                                sdk_id,
-                                false,
-                            )
-                        }) {
-                        Ok(channel) => {
-                            c.channel = Some(channel);
-                            tracing::info!(
-                                target: "session",
-                                "[session] hardware-service PeerPortResponse port={} sdk_id={}",
-                                port,
-                                sdk_id
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                target: "session",
-                                "[session] hardware-service failed to open media channel: {error:#}"
-                            );
-                            if let Some(reply) = c.reply.take() {
-                                let _ = reply.send(Err(error));
-                            }
-                        }
-                    }
-                    return;
-                }
-                _ => {}
-            }
+        if let Ok(control) = ChannelControl::decode(data)
+            && self.handle_sdk_control(c, full, control).await
+        {
+            return;
         }
         let response = match CameraEnvelope::decode(data) {
             Ok(response) => response,

@@ -36,7 +36,7 @@ impl PhysicalActor {
             }
             Command::UpgradePhysical { params, reply } => {
                 let mut reply = Some(reply);
-                if let Err(error) = self.start_upgrade_physical(params, &mut reply) {
+                if let Err(error) = self.start_upgrade_physical(*params, &mut reply) {
                     self.phase(&format!("P2P Physical setup failed: {error:#}"));
                     if let Some(reply) = reply {
                         let _ = reply.send(Err(error));
@@ -134,7 +134,7 @@ impl PhysicalActor {
             self.session.sdk_platform(),
             "",
             timeout,
-            None,
+            &mut None,
         )?;
         tracing::debug!(
             target: "session",
@@ -215,58 +215,77 @@ impl PhysicalActor {
             tunnel_port,
             local,
             peer,
+            direct_group,
             timeout,
         } = params;
-        let connection = self
-            .connections
-            .get(&full)
-            .context("upgrade Logical not found")?;
-        ensure!(
-            connection.upgrade.is_client() && connection.phase == 3,
-            "upgrade Logical has not received service response"
-        );
-        ensure!(
-            self.secondary.is_none(),
-            "secondary Physical already exists"
-        );
-        let kind = if medium == crate::session::MEDIUM_P2P {
-            crate::session::LinkKind::Direct
-        } else {
-            crate::session::LinkKind::Lan
-        };
-        let secondary: Box<dyn Link> = Box::new(crate::transport::lan::LanLink::with_medium(
-            io, kind, medium,
-        )?);
-        secondary.queue(
-            &physical_sync(
-                self.session.account(),
-                &self.session.inner.options.device_name,
-                self.session.account().device_type,
-                medium,
-                self.session.inner.options.wifi_capabilities.as_ref(),
-            )
-            .encode(),
-        )?;
-        let reply = reply.take().context("missing upgrade reply channel")?;
-        self.session
-            .lifecycle()
-            .transition(crate::session::SessionState::Migrating {
-                from: self.transport.kind(),
-                to: kind,
+        let result = (|| -> Result<()> {
+            let connection = self
+                .connections
+                .get(&full)
+                .context("upgrade Logical not found")?;
+            ensure!(
+                connection.upgrade.is_client() && connection.phase == 3,
+                "upgrade Logical has not received service response"
+            );
+            ensure!(
+                self.secondary.is_none(),
+                "secondary Physical already exists"
+            );
+            let kind = if medium == crate::session::MEDIUM_P2P {
+                crate::session::LinkKind::Direct
+            } else {
+                crate::session::LinkKind::Lan
+            };
+            let secondary: Box<dyn Link> = Box::new(crate::transport::lan::LanLink::with_medium(
+                io, kind, medium,
+            )?);
+            secondary.queue(
+                &physical_sync(
+                    self.session.account(),
+                    &self.session.inner.options.device_name,
+                    self.session.account().device_type,
+                    medium,
+                    self.session.inner.options.wifi_capabilities.as_ref(),
+                )
+                .encode(),
+            )?;
+            let reply = reply.take().context("missing upgrade reply channel")?;
+            self.session
+                .lifecycle()
+                .transition(crate::session::SessionState::Migrating {
+                    from: self.transport.kind(),
+                    to: kind,
+                });
+            self.secondary = Some(secondary);
+            self.upgrade = Some(PendingPhysical {
+                full,
+                introduction,
+                tunnel_port,
+                local,
+                peer,
+                previous_route: (self.session.local_ip(), self.session.peer_ip()),
+                deadline: Instant::now() + timeout,
+                introduced: false,
+                reply,
             });
-        self.secondary = Some(secondary);
-        self.upgrade = Some(PendingPhysical {
-            full,
-            introduction,
-            tunnel_port,
-            local,
-            peer,
-            previous_route: (self.session.local_ip(), self.session.peer_ip()),
-            deadline: Instant::now() + timeout,
-            introduced: false,
-            reply,
-        });
-        Ok(())
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                if let Some(group) = direct_group {
+                    self.session.retain_p2p_link(group);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                if let Some(group) = direct_group {
+                    tokio::spawn(async move {
+                        let _ = group.close().await;
+                    });
+                }
+                Err(error)
+            }
+        }
     }
 
     fn open_logical(
@@ -292,15 +311,19 @@ impl PhysicalActor {
             let _ = reply.send(Ok(channel));
             return;
         }
+        let mut reply = Some(reply);
         if let Err(error) = self.start_logical(
             &service,
             trust,
             platform,
             &user_data,
             Duration::from_secs(10),
-            Some(reply),
+            &mut reply,
         ) {
             self.phase(&format!("failed to create service channel: {error}"));
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            }
         }
     }
 
@@ -455,7 +478,7 @@ impl PhysicalActor {
     }
 }
 
-fn close_frame(local: u8, remote: u8, full: u32) -> Vec<u8> {
+pub(super) fn close_frame(local: u8, remote: u8, full: u32) -> Vec<u8> {
     LogicalFrame {
         local,
         remote,

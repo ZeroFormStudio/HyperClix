@@ -18,13 +18,7 @@ use crate::{
 const RECENT_APPS_SERVICE: &str = crate::protocol::service::RECENT_APPS;
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct PhoneApp {
-    pub package: String,
-    pub name: String,
-    /// Encoded image bytes supplied by the phone.
-    pub icon: Vec<u8>,
-}
+pub use hyperclix_ipc::PhoneAppDto as PhoneApp;
 
 #[derive(Default)]
 struct AppRuntime {
@@ -32,8 +26,7 @@ struct AppRuntime {
 }
 
 impl AppRuntime {
-    async fn channel(&self, session: &Session) -> Result<Channel> {
-        let mut slot = self.channel.lock().await;
+    async fn ensure_channel(slot: &mut Option<Channel>, session: &Session) -> Result<Channel> {
         if let Some(channel) = slot.as_ref().filter(|channel| !channel.is_closed()) {
             return Ok(channel.clone());
         }
@@ -54,8 +47,7 @@ impl AppRuntime {
         Ok(channel)
     }
 
-    async fn invalidate(&self, channel: &Channel) {
-        let mut slot = self.channel.lock().await;
+    async fn invalidate_slot(slot: &mut Option<Channel>, channel: &Channel) {
         if slot
             .as_ref()
             .is_some_and(|value| value.id() == channel.id())
@@ -71,10 +63,12 @@ impl AppRuntime {
         packet: Vec<u8>,
         response_type: u8,
     ) -> Result<Vec<u8>> {
+        let mut slot = self.channel.lock().await;
         for attempt in 0..2 {
-            let channel = tokio::time::timeout(RESPONSE_TIMEOUT, self.channel(session))
-                .await
-                .context("timed out opening apps channel")??;
+            let channel =
+                tokio::time::timeout(RESPONSE_TIMEOUT, Self::ensure_channel(&mut slot, session))
+                    .await
+                    .context("timed out opening apps channel")??;
             let mut incoming = channel.subscribe();
             tracing::info!(
                 "[apps] session={} send type={} bytes={} channel={}",
@@ -84,7 +78,7 @@ impl AppRuntime {
                 channel.id()
             );
             if let Err(error) = channel.send(&packet).await {
-                self.invalidate(&channel).await;
+                Self::invalidate_slot(&mut slot, &channel).await;
                 if attempt == 0 {
                     continue;
                 }
@@ -126,7 +120,7 @@ impl AppRuntime {
                 Ok(payload) => return Ok(payload),
                 Err(error) => {
                     let closed = channel.is_closed();
-                    self.invalidate(&channel).await;
+                    Self::invalidate_slot(&mut slot, &channel).await;
                     if attempt == 0 && closed {
                         continue;
                     }

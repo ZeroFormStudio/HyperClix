@@ -5,12 +5,13 @@ use crate::{
     Result,
     protocol::messages::{
         camera::CameraEnvelope,
+        data::DataFrame,
         device::{NetworkDevice, NetworkDeviceExt},
         lyra::{
             LogicalBody, LogicalEnvelope, LogicalFrame, LogicalSync, ServiceRequest,
             decode_quick_peer_port, encode_user_info, make_service_response, uid_feature,
         },
-        sdk::{self, ChannelControl},
+        sdk::ChannelControl,
         upgrade,
     },
     session::ChannelEvent,
@@ -28,7 +29,7 @@ impl PhysicalActor {
         platform: SdkPlatform,
         user_data: &str,
         timeout: Duration,
-        reply: Option<oneshot::Sender<Result<Channel>>>,
+        reply: &mut Option<oneshot::Sender<Result<Channel>>>,
     ) -> Result<u32> {
         let local = self
             .allocate_local()
@@ -69,7 +70,7 @@ impl PhysicalActor {
                 auth,
                 outgoing: true,
                 timeout_ms,
-                reply,
+                reply: reply.take(),
                 quick_request: None,
             }),
         );
@@ -265,7 +266,7 @@ impl PhysicalActor {
         if c.upgrade == UpgradeState::None
             && let Some(request) = c.quick_peer_port.take()
         {
-            let (id, key) = sdk::decode_quick_peer_port(&request)?;
+            let (id, key) = crate::protocol::messages::sdk::decode_quick_peer_port(&request)?;
             self.respond_peer_port(c, id, &key).await?;
         }
         Ok(true)
@@ -280,7 +281,7 @@ impl PhysicalActor {
             let reply = ChannelControl::peer_port_response(request_id, c.sdk_id, port);
             self.queue_on(
                 c.physical,
-                &sdk::wrap(c.peer_local, &c.auth.encrypt(&reply.encode())?),
+                &DataFrame::encode_sdk(c.peer_local, true, &c.auth.encrypt(&reply.encode())?),
             )?;
             self.phase(&format!(
                 "duplicate inbound SDK port request, reusing full={} service={} port={port}",
@@ -361,7 +362,7 @@ impl PhysicalActor {
         let reply = ChannelControl::peer_port_response(request_id, c.sdk_id, port);
         self.queue_on(
             c.physical,
-            &sdk::wrap(c.peer_local, &c.auth.encrypt(&reply.encode())?),
+            &DataFrame::encode_sdk(c.peer_local, true, &c.auth.encrypt(&reply.encode())?),
         )?;
         self.phase(&format!(
             "responded to inbound SDK port request: full={} service={} port={port}, awaiting association",
@@ -390,12 +391,13 @@ impl PhysicalActor {
             hex::encode(&clear)
         );
         let encrypted = c.auth.encrypt(&clear)?;
-        let wrapped = sdk::wrap(
+        let wrapped = DataFrame::encode_sdk(
             if c.peer_local != 0 {
                 c.peer_local
             } else {
                 c.remote
             },
+            true,
             &encrypted,
         );
         tracing::debug!(

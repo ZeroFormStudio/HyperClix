@@ -2155,6 +2155,7 @@ dependencies = [
  "tokio",
  "tokio-openssl",
  "tracing",
+ "url",
  "uuid",
  "zbus 5.19.0",
 ]

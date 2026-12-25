@@ -4,6 +4,6 @@ pub(crate) mod gatt;
 pub(crate) mod link;
 pub(crate) mod scan;
 
-pub use gatt::{BleChannel, BleSender};
+pub(crate) use gatt::BleChannel;
 pub use link::BleLink;
 pub use scan::{Advertisement, BleDevice, NearbyOptions, NearbyScanner};

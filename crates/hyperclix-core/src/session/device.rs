@@ -2,11 +2,12 @@
 use super::{ConnectOptions, MEDIUM_LAN, MEDIUM_LAN1, MEDIUM_P2P, random_key};
 use crate::common::epoch_ms;
 use crate::protocol::messages::{
-    camera::{CameraEnvelope, dist_audio_hardware, hardware_association_reply, metadata_response},
+    calling::dist_audio_hardware,
+    camera::{CameraEnvelope, hardware_association_reply, metadata_response},
     device::{DeviceCredential, NetworkDevice, PhysicalDevice, device_group, device_service},
     lyra::PhysicalFrame,
 };
-use crate::{Result, identity::Account, proximity::WifiCapabilities};
+use crate::{Result, WifiCapabilities, identity::Account};
 use openssl::{hash::MessageDigest, sign::Signer};
 
 pub(super) fn physical_device(

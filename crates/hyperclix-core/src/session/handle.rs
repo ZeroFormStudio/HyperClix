@@ -123,13 +123,11 @@ impl Session {
             .transition(crate::session::SessionState::Linking { kind });
         let (ready, waiting) = oneshot::channel();
         let actor = PhysicalActor::new(session.clone(), link, receiver, ready)?;
-        let task_session = session.clone();
         tokio::spawn(async move {
+            // `PhysicalActor::run` unconditionally broadcasts `SessionEvent::Disconnected`
+            // before returning, so do not emit a duplicate event here.
             if let Err(error) = actor.run().await {
-                let _ = task_session
-                    .inner
-                    .events
-                    .send(SessionEvent::Disconnected(error.to_string()));
+                tracing::debug!(target: "session", "[session] actor exited with error: {error:#}");
             }
         });
         Ok((session, waiting))
@@ -638,13 +636,17 @@ impl Session {
         let dtype = self.peer_device_type();
         dtype == 0 || dtype == 1
     }
+    /// Explicit Linux network interface name for a specific link kind (`Some("hcp2pN")` for P2P, `None` for LAN).
+    pub fn bind_iface_for_link(&self, kind: crate::session::LinkKind) -> Option<String> {
+        (kind == crate::session::LinkKind::Direct)
+            .then(|| self.p2p_iface())
+            .flatten()
+    }
     /// Explicit Linux network interface name for the active P2P link (e.g. `hcp2p0`),
     /// avoiding subnet collisions when multiple concurrent P2P groups share `192.168.49.0/24`.
     pub fn bind_iface(&self) -> Option<String> {
-        if self.link_kind() == Some(crate::session::LinkKind::Direct) {
-            return self.p2p_iface();
-        }
-        None
+        self.link_kind()
+            .and_then(|kind| self.bind_iface_for_link(kind))
     }
     pub(crate) fn p2p_iface(&self) -> Option<String> {
         self.inner
@@ -757,7 +759,6 @@ impl Session {
                 shared,
                 released: AtomicBool::new(false),
                 initial: Mutex::new(Some(initial)),
-                runtime: tokio::runtime::Handle::current(),
             })),
         })
     }
@@ -868,7 +869,10 @@ impl Session {
         let (reply, wait) = oneshot::channel();
         self.inner
             .commands
-            .send(Command::UpgradePhysical { params, reply })
+            .send(Command::UpgradePhysical {
+                params: Box::new(params),
+                reply,
+            })
             .await?;
         wait.await?
     }
@@ -919,9 +923,6 @@ impl Session {
     }
     pub(crate) fn device_name(&self) -> &str {
         &self.inner.options.device_name
-    }
-    pub(crate) fn peer_name(&self) -> &str {
-        &self.inner.endpoint.name
     }
     /// Publish or withdraw the Lyra services required for cross-device calling.
     pub async fn set_calling_services(&self, enabled: bool) -> Result<()> {

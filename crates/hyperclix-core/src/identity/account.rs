@@ -18,8 +18,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
 };
 
@@ -330,25 +329,8 @@ impl Account {
         peer_type: u32,
     ) -> Result<()> {
         let path = self.peer_certificate_path(peer_short, peer_type)?;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(path.parent().unwrap())?;
-        let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
-        let result = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temporary)?;
-            file.write_all(&cert.to_pem()?)?;
-            std::fs::rename(&temporary, &path)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = std::fs::remove_file(&temporary);
-        }
-        result.context("save verified phone certificate cache")
+        crate::common::save_private_sync(&path, &cert.to_pem()?)
+            .context("save verified phone certificate cache")
     }
 
     pub(crate) fn load_peer_public_key(
@@ -408,7 +390,7 @@ impl Account {
             "device registration requires miconnect credentials"
         );
         let device_path = directory.join("device.json");
-        if device_path.exists() {
+        let existing_device_id = if device_path.exists() {
             let existing: serde_json::Value =
                 serde_json::from_slice(&tokio::fs::read(&device_path).await?)?;
             let existing_type = existing["device_type"]
@@ -419,7 +401,10 @@ impl Account {
                 "directory is already registered as device type {existing_type} and cannot be overwritten with {}; use a separate profile directory",
                 profile.label()
             );
-        }
+            Some(required(&existing, "device_id")?.to_owned())
+        } else {
+            None
+        };
         let client = Client::new();
         let cert2 = account_post(
             &client,
@@ -433,27 +418,20 @@ impl Account {
             required(&cert2, "cert")?.as_bytes(),
         )
         .await?;
-        if !device_path.exists() {
-            let value = serde_json::json!({
-                "device_id": format!("linux-{}", uuid::Uuid::new_v4().simple()),
-                "device_type": profile.device_type(),
-                "created_epoch": epoch_secs()
-            });
-            save_private(&device_path, &serde_json::to_vec_pretty(&value)?).await?;
-        }
-        let device: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(&device_path).await?)?;
-        let device_id = required(&device, "device_id")?;
-        let device_type = device["device_type"]
-            .as_u64()
-            .context("missing device_type")? as u32;
-        ensure!(
-            matches!(
-                device_type,
-                Self::PC_DEVICE_TYPE | Self::OTHER_PC_DEVICE_TYPE
-            ),
-            "local profile must be PC (4) or OTHER_PC (21)"
-        );
+        let device_type = profile.device_type();
+        let device_id = match existing_device_id {
+            Some(id) => id,
+            None => {
+                let id = format!("linux-{}", uuid::Uuid::new_v4().simple());
+                let value = serde_json::json!({
+                    "device_id": &id,
+                    "device_type": device_type,
+                    "created_epoch": epoch_secs()
+                });
+                save_private(&device_path, &serde_json::to_vec_pretty(&value)?).await?;
+                id
+            }
+        };
         let key_path = directory.join("device-key.pem");
         let pkey = if key_path.exists() {
             PKey::private_key_from_pem(&tokio::fs::read(&key_path).await?)?
@@ -467,7 +445,7 @@ impl Account {
         // The native CN exceeds X.520's 64-character display-string bound.
         subject.append_entry_by_nid_with_type(
             Nid::COMMONNAME,
-            &device_subject(&credentials.user_id, device_id, device_type),
+            &device_subject(&credentials.user_id, &device_id, device_type),
             Asn1Type::UTF8STRING,
         )?;
         let mut csr = X509Req::builder()?;
@@ -545,10 +523,6 @@ impl AccountStore {
         Self { root: root.into() }
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
     pub fn account_dir(&self, id: &str) -> Result<PathBuf> {
         validate_account_id(id)?;
         Ok(self.root.join(id))
@@ -571,27 +545,9 @@ impl AccountStore {
     }
 
     fn save_index(&self, index: &AccountIndex) -> Result<()> {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&self.root)?;
-        let path = self.index_path();
-        let tmp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4().simple()));
         let json = serde_json::to_vec_pretty(index)?;
-        let res = (|| -> Result<()> {
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            file.write_all(&json)?;
-            std::fs::rename(&tmp, &path)?;
-            Ok(())
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&tmp);
-        }
-        res.context("failed to save multi-account index")
+        crate::common::save_private_sync(&self.index_path(), &json)
+            .context("failed to save multi-account index")
     }
 
     pub fn list(&self) -> Result<Vec<AccountRecord>> {
@@ -677,16 +633,18 @@ impl AccountStore {
             region: credentials.region,
             label: String::new(),
         };
-        if let Some(existing) = index.accounts.iter_mut().find(|r| r.id == id) {
-            existing.user_id = record.user_id.clone();
+        let saved = if let Some(existing) = index.accounts.iter_mut().find(|r| r.id == id) {
+            existing.user_id = record.user_id;
             existing.profile = profile;
             existing.region = credentials.region;
+            existing.clone()
         } else {
             index.accounts.push(record.clone());
-        }
+            record
+        };
         index.active_id = Some(id);
         self.save_index(&index)?;
-        Ok(record)
+        Ok(saved)
     }
 
     /// Commit QR credentials and immediately issue/refresh device certificates.

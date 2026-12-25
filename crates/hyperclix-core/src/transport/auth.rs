@@ -45,9 +45,8 @@ pub struct Auth {
     shared: Vec<u8>,
     pending: Vec<u8>,
     private_data: Option<Vec<u8>>,
-    pub key: Option<Vec<u8>>,
+    key: Option<Vec<u8>>,
     pub peer_key: Option<PKey<Public>>,
-    pub peer_short_id: String,
     expected_short: Option<String>,
     peer_type: u32,
 }
@@ -81,7 +80,6 @@ impl Auth {
             private_data: None,
             key: None,
             peer_key: None,
-            peer_short_id: String::new(),
             expected_short,
             peer_type,
         })
@@ -98,14 +96,8 @@ impl Auth {
         short: String,
         peer_key: PKey<Public>,
     ) -> Result<Self> {
-        let mut a = Self::new(
-            account,
-            Mode::CertificateServer,
-            peer_type,
-            Some(short.clone()),
-        )?;
+        let mut a = Self::new(account, Mode::CertificateServer, peer_type, Some(short))?;
         a.peer_key = Some(peer_key);
-        a.peer_short_id = short;
         Ok(a)
     }
     pub fn complete(&self) -> bool {
@@ -195,7 +187,6 @@ impl Auth {
             "[auth] verified peer certificate cached: peer_type={}",
             self.peer_type
         );
-        self.peer_short_id = short;
         self.peer_key = Some(public);
         Ok(())
     }
@@ -236,8 +227,9 @@ impl Auth {
             }
             (Mode::PairClient, 1, AuthFrame::PairServerFinished { encrypted_proof }) => {
                 let proof = aes_decrypt(&self.pending, &encrypted_proof)?;
+                let expected = joined(&[&self.shared, &self.peer_point]);
                 ensure!(
-                    openssl::memcmp::eq(&proof, &joined(&[&self.shared, &self.peer_point])),
+                    proof.len() == expected.len() && openssl::memcmp::eq(&proof, &expected),
                     "account authentication completion proof mismatch"
                 );
                 self.key = Some(self.pending.clone());

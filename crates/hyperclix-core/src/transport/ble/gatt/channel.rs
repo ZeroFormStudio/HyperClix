@@ -177,13 +177,7 @@ impl BleChannel {
         }
     }
 
-    pub async fn close(self) -> Result<()> {
-        self.sender.lease.close();
-        Ok(())
-    }
-
-    /// Non-consuming close for `Link`, which only has `&self`.
-    pub async fn close_shared(&self) -> Result<()> {
+    pub async fn close(&self) -> Result<()> {
         self.sender.lease.close();
         Ok(())
     }

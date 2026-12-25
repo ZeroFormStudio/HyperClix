@@ -1,5 +1,6 @@
 //! Cross-device calling relay and distributed audio JSON-RPC wire formats.
 use crate::Result;
+use crate::messages::camera::HardwareInfo;
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 
@@ -267,12 +268,40 @@ pub fn parse_dist_audio_param(params: &serde_json::Value) -> Result<DistAudioObj
     serde_json::from_value(target.clone()).context("invalid DistAudioObject JSON-RPC param")
 }
 
+/// Local virtual microphone (type 3) and speaker (type 4) descriptors for distributed audio.
+pub fn dist_audio_hardware(own_id: &str, device_name: &str, device_type: u64) -> Vec<HardwareInfo> {
+    const OWNER: &str = "com.xiaomi.distaudio";
+    const SPEAKER_ATTR: &str =
+        r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000}]}}"#;
+    const MIC_ATTR: &str = r#"{"version":1,"defaults":{"params":[{"channels":1,"bitDepth":16,"sampleRate":16000},{"channels":2,"bitDepth":16,"sampleRate":8000}]}}"#;
+    vec![
+        HardwareInfo {
+            id: Some(format!("{own_id}_speaker")),
+            owner: Some(OWNER.to_owned()),
+            kind: Some(4),
+            property: Some(String::new()),
+            attributes: Some(SPEAKER_ATTR.to_owned()),
+            device_id: Some(own_id.to_owned()),
+            device_name: Some(device_name.to_owned()),
+            device_type: Some(device_type),
+        },
+        HardwareInfo {
+            id: Some(format!("{own_id}_mic")),
+            owner: Some(OWNER.to_owned()),
+            kind: Some(3),
+            property: Some(String::new()),
+            attributes: Some(MIC_ATTR.to_owned()),
+            device_id: Some(own_id.to_owned()),
+            device_name: Some(device_name.to_owned()),
+            device_type: Some(device_type),
+        },
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::messages::camera::{
-        CameraEnvelope, dist_audio_hardware, hardware_association_reply, metadata_response,
-    };
+    use crate::messages::camera::{CameraEnvelope, hardware_association_reply, metadata_response};
     use prost::Message as _;
 
     #[test]

@@ -20,13 +20,13 @@ const CHUNK_SIZE: usize = 0xfc50;
 static NEXT_TASK: AtomicI32 = AtomicI32::new(1);
 
 #[derive(Clone, Debug)]
-pub(crate) struct ReceivedFile {
-    pub(crate) path: PathBuf,
-    pub(crate) bytes: u64,
+pub(super) struct ReceivedFile {
+    pub(super) path: PathBuf,
+    pub(super) bytes: u64,
 }
 
 /// Returns None for application BYTES or non-FILE SDK frames.
-pub(crate) fn decode(bytes: &[u8]) -> Result<Option<FilePacket>> {
+pub(super) fn decode(bytes: &[u8]) -> Result<Option<FilePacket>> {
     FilePacket::decode(bytes)
 }
 
@@ -34,6 +34,7 @@ async fn next_packet(
     incoming: &mut broadcast::Receiver<ChannelEvent>,
     task_id: Option<i32>,
     timeout: Duration,
+    mut on_app_data: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<FilePacket> {
     tokio::time::timeout(timeout, async {
         loop {
@@ -44,10 +45,12 @@ async fn next_packet(
             {
                 ChannelEvent::Closed(reason) => bail!("SDK FILE channel closed: {reason}"),
                 ChannelEvent::Data(bytes) => {
-                    if let Some(packet) = decode(&bytes)?
-                        && task_id.is_none_or(|id| packet.task_id() == id)
-                    {
-                        return Ok(packet);
+                    if let Some(packet) = decode(&bytes)? {
+                        if task_id.is_none_or(|id| packet.task_id() == id) {
+                            return Ok(packet);
+                        }
+                    } else {
+                        on_app_data(&bytes)?;
                     }
                 }
             }
@@ -59,7 +62,7 @@ async fn next_packet(
 
 /// Sends one file stream transfer. SDK acknowledgement is distinct from
 /// the application's protobuf response; `tag` may be empty.
-pub(crate) async fn send_file(
+pub(super) async fn send_file(
     channel: &Channel,
     path: &Path,
     filename: &str,
@@ -74,7 +77,7 @@ pub(crate) async fn send_file(
         .send_raw(&files::offer(task, filename, content_type, tag))
         .await?;
     let result = async {
-        match next_packet(&mut incoming, Some(task), timeout).await? {
+        match next_packet(&mut incoming, Some(task), timeout, |_| Ok(())).await? {
             FilePacket::Event {
                 event: ACCEPTED, ..
             } => {}
@@ -117,7 +120,7 @@ pub(crate) async fn send_file(
             }
             offset += size as u64;
         }
-        match next_packet(&mut incoming, Some(task), timeout).await? {
+        match next_packet(&mut incoming, Some(task), timeout, |_| Ok(())).await? {
             FilePacket::Event {
                 event: SUCCEEDED, ..
             } => Ok(offset),
@@ -137,13 +140,15 @@ pub(crate) async fn send_file(
 /// Receive the next FILE offer using a receiver created before the application
 /// request. Destination is chosen by the caller, never by an untrusted filename.
 /// One outstanding file request per channel is required when offer tags are empty.
-pub(crate) async fn receive_file(
+pub(super) async fn receive_file(
     channel: &Channel,
     incoming: &mut broadcast::Receiver<ChannelEvent>,
     destination: &Path,
     timeout: Duration,
+    mut on_app_data: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<ReceivedFile> {
-    let FilePacket::Offer(offer) = next_packet(incoming, None, timeout).await? else {
+    let FilePacket::Offer(offer) = next_packet(incoming, None, timeout, &mut on_app_data).await?
+    else {
         bail!("Expected SDK FILE offer");
     };
     let task = offer.task_id;
@@ -165,7 +170,7 @@ pub(crate) async fn receive_file(
         let mut total = 0u64;
         if offer.content_length != 0 {
             loop {
-                match next_packet(incoming, Some(task), timeout).await? {
+                match next_packet(incoming, Some(task), timeout, &mut on_app_data).await? {
                     FilePacket::Data { offset, data, .. } => {
                         ensure!(
                             offset >= 0,

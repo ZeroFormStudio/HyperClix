@@ -1,12 +1,11 @@
 //! MiExpress control messages and encrypted TCP streamlets.
 
-use std::collections::BTreeMap;
-
 use anyhow::{Context, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use bytes::{BufMut, BytesMut};
 use openssl::symm::{Cipher, decrypt_aead, encrypt_aead};
 
+use super::tlv::{ONE_OF, ROOT, STRUCT, decode_items as fields, frame, put, put_i32 as put_int};
 use crate::Result;
 
 const HANDSHAKE: u16 = 1;
@@ -15,9 +14,6 @@ const STREAM_SEND: u16 = 3;
 const STREAM_RECEIVE_BEGIN: u16 = 4;
 const STREAM_RECEIVE_END: u16 = 5;
 const STREAMLET: u16 = 0x100;
-const STRUCT: u16 = 0x100;
-const ONE_OF: u16 = 0x101;
-const ROOT: u16 = u16::MAX;
 
 pub fn initial_link() -> String {
     let mut fields = Vec::new();
@@ -260,49 +256,4 @@ pub fn tcp_packet(key: &[u8; 16], id: i32, offset: i64, data: &[u8]) -> Result<V
     packet.put_slice(&tag);
     packet.put_slice(&ciphertext);
     Ok(packet.to_vec())
-}
-
-fn frame(kind: u16, fields: &[u8]) -> Vec<u8> {
-    let mut group = BytesMut::with_capacity(10 + fields.len());
-    group.put_u16(kind);
-    put_buf(&mut group, STRUCT, kind, fields);
-    let mut out = BytesMut::with_capacity(8 + group.len());
-    put_buf(&mut out, ONE_OF, ROOT, &group);
-    out.to_vec()
-}
-
-fn put_int(out: &mut Vec<u8>, tag: u16, value: i32) {
-    put(out, 3, tag, &value.to_be_bytes());
-}
-
-fn put(out: &mut Vec<u8>, kind: u16, tag: u16, value: &[u8]) {
-    out.extend_from_slice(&kind.to_be_bytes());
-    out.extend_from_slice(&tag.to_be_bytes());
-    out.extend_from_slice(&(value.len() as u32).to_be_bytes());
-    out.extend_from_slice(value);
-}
-
-fn put_buf(out: &mut BytesMut, kind: u16, tag: u16, value: &[u8]) {
-    out.put_u16(kind);
-    out.put_u16(tag);
-    out.put_u32(value.len() as u32);
-    out.put_slice(value);
-}
-
-fn fields(mut data: &[u8]) -> Result<BTreeMap<u16, (u16, &[u8])>> {
-    let mut result = BTreeMap::new();
-    while !data.is_empty() {
-        let Some((header, tail)) = data.split_at_checked(8) else {
-            bail!("incomplete MiExpress TLV header");
-        };
-        let kind = u16::from_be_bytes(header[..2].try_into()?);
-        let tag = u16::from_be_bytes(header[2..4].try_into()?);
-        let size = u32::from_be_bytes(header[4..8].try_into()?) as usize;
-        let Some((value, next)) = tail.split_at_checked(size) else {
-            bail!("incomplete MiExpress TLV body");
-        };
-        result.insert(tag, (kind, value));
-        data = next;
-    }
-    Ok(result)
 }

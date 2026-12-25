@@ -1,5 +1,5 @@
 //! UniversalClipboard content pulling.
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering};
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 
 use crate::Result;
 use anyhow::{Context, bail, ensure};
@@ -47,9 +47,11 @@ async fn receive_message(
 ) -> Result<ClipboardEnvelope> {
     tokio::time::timeout(TIMEOUT, async {
         loop {
-            match incoming.recv().await? {
-                ChannelEvent::Closed(reason) => bail!("clipboard content channel closed: {reason}"),
-                ChannelEvent::Data(data) => {
+            match incoming.recv().await {
+                Ok(ChannelEvent::Closed(reason)) => {
+                    bail!("clipboard content channel closed: {reason}")
+                }
+                Ok(ChannelEvent::Data(data)) => {
                     if channel_file::decode(&data)?.is_some() {
                         continue;
                     }
@@ -57,6 +59,15 @@ async fn receive_message(
                     if message.kind() == expected {
                         return Ok(message);
                     }
+                }
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    tracing::warn!(
+                        "[clipboard] content channel lagged by {skipped} events; continuing"
+                    );
+                    continue;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    bail!("clipboard content channel ended");
                 }
             }
         }
@@ -268,14 +279,10 @@ async fn fetch_files(
         let (name, size) = info
             .get(&item)
             .context("phone clipboard missing file metadata for item")?;
-        let basename = Path::new(name)
-            .file_name()
-            .context("phone clipboard filename is empty")?;
+        let basename = crate::common::safe_filename(name, "file");
         let directory = context.cache.join(uuid::Uuid::new_v4().to_string());
         tokio::fs::create_dir(&directory).await?;
         let destination = directory.join(basename);
-        let mut file_rx = channel.subscribe();
-        let mut failed_rx = channel.subscribe();
         let content_req = ClipboardEnvelope {
             kind: Some(KIND_FILE_CONTENT_REQUEST),
             file_content_request: Some(ClipboardFileContentRequest {
@@ -285,13 +292,25 @@ async fn fetch_files(
             ..Default::default()
         };
         channel.send(&content_req.encode_to_vec()).await?;
-        let received = tokio::select! {
-            result = channel_file::receive_file(channel, &mut file_rx, &destination, TIMEOUT) => result.with_context(|| format!("UniversalClipboard file receive sequence={} item={item}", metadata.sequence))?,
-            failure = receive_message(&mut failed_rx, KIND_FILE_FAILURE) => {
-                let failure = failure?.file_failure.unwrap_or_default();
-                bail!("phone rejected clipboard file content request: status={}", failure.status());
-            },
-        };
+        let received =
+            channel_file::receive_file(channel, incoming, &destination, TIMEOUT, |data| {
+                let message = ClipboardEnvelope::decode(data)?;
+                if message.kind() == KIND_FILE_FAILURE {
+                    let failure = message.file_failure.unwrap_or_default();
+                    bail!(
+                        "phone rejected clipboard file content request: status={}",
+                        failure.status()
+                    );
+                }
+                Ok(())
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "UniversalClipboard file receive sequence={} item={item}",
+                    metadata.sequence
+                )
+            })?;
         ensure!(
             received.bytes == *size,
             "clipboard file size does not match phone metadata"

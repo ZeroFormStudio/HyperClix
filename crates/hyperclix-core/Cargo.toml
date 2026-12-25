@@ -36,6 +36,7 @@ tracing.workspace = true
 prost.workspace = true
 bytes.workspace = true
 open.workspace = true
+url.workspace = true
 mime_guess.workspace = true
 netlink-packet-core.workspace = true
 netlink-sys.workspace = true

@@ -1,10 +1,9 @@
 //! LAN (and Wi-Fi Direct) KCP link.
-use super::link::{BoxFuture, Link, LinkCapabilities, LinkId, LinkKind, MEDIUM_LAN};
+use super::link::{BoxFuture, Link, LinkId, LinkKind, MEDIUM_LAN};
 use crate::Result;
 use crate::transport::kcp::Kcp;
 use std::{
     collections::VecDeque,
-    io,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -12,22 +11,16 @@ use std::{
     },
     time::Instant,
 };
-use tokio::{net::UdpSocket, sync::mpsc};
+use tokio::net::UdpSocket;
 
-/// Socket handles for one UDP/KCP peer. `incoming` is set on the listen side,
-/// where a shared listener socket already owns the receive path.
+/// Socket handles for one UDP/KCP peer.
 pub struct PhysicalIo {
     pub socket: Arc<UdpSocket>,
     pub peer: SocketAddr,
-    pub incoming: Option<mpsc::Receiver<Vec<u8>>>,
 }
 
-struct State {
-    socket: Arc<UdpSocket>,
-    peer: SocketAddr,
-    incoming: Option<mpsc::Receiver<Vec<u8>>>,
+struct KcpState {
     kcp: Kcp,
-    buffer: Vec<u8>,
     started: Instant,
 }
 
@@ -35,10 +28,13 @@ pub struct LanLink {
     id: LinkId,
     kind: LinkKind,
     medium: u64,
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    recv_buf: Vec<u8>,
     closed: AtomicBool,
     last_received: Mutex<Instant>,
     pending: Mutex<VecDeque<Vec<u8>>>,
-    state: tokio::sync::Mutex<State>,
+    state: tokio::sync::Mutex<KcpState>,
 }
 
 impl LanLink {
@@ -52,15 +48,14 @@ impl LanLink {
             id: LinkId::new(kind, io.peer.to_string()),
             kind,
             medium,
+            socket: io.socket,
+            peer: io.peer,
+            recv_buf: vec![0; 65535],
             closed: AtomicBool::new(false),
             last_received: Mutex::new(Instant::now()),
             pending: Mutex::new(VecDeque::new()),
-            state: tokio::sync::Mutex::new(State {
-                socket: io.socket,
-                peer: io.peer,
-                incoming: io.incoming,
+            state: tokio::sync::Mutex::new(KcpState {
                 kcp: Kcp::new()?,
-                buffer: vec![0; 65535],
                 started: Instant::now(),
             }),
         })
@@ -73,13 +68,6 @@ impl Link for LanLink {
     }
     fn kind(&self) -> LinkKind {
         self.kind
-    }
-    fn capabilities(&self) -> LinkCapabilities {
-        LinkCapabilities {
-            mediums: self.medium,
-            max_payload: 65535,
-            rtt: None,
-        }
     }
     fn medium(&self) -> u64 {
         self.medium
@@ -103,46 +91,30 @@ impl Link for LanLink {
             if self.closed.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let mut state = self.state.lock().await;
-            for message in self.pending.lock().unwrap().drain(..) {
-                state.kcp.send(&message)?;
-            }
-            let elapsed = state.started.elapsed().as_millis() as u32;
-            state.kcp.update(elapsed);
-            let output = state.kcp.output();
+            let output = {
+                let mut state = self.state.lock().await;
+                for message in self.pending.lock().unwrap().drain(..) {
+                    state.kcp.send(&message)?;
+                }
+                let elapsed = state.started.elapsed().as_millis() as u32;
+                state.kcp.update(elapsed);
+                state.kcp.output()
+            };
             for packet in output {
-                state.socket.send_to(&packet, state.peer).await?;
+                self.socket.send_to(&packet, self.peer).await?;
             }
             Ok(())
         })
     }
     fn recv(&mut self) -> BoxFuture<'_, Result<Vec<u8>>> {
         Box::pin(async move {
-            let mut state = self.state.lock().await;
             loop {
-                if let Some(message) = state.kcp.receive()? {
+                if let Some(message) = self.state.lock().await.kcp.receive()? {
                     *self.last_received.lock().unwrap() = Instant::now();
                     return Ok(message);
                 }
-                let count = match &mut state.incoming {
-                    Some(incoming) => {
-                        let packet = incoming.recv().await.ok_or_else(|| {
-                            io::Error::new(io::ErrorKind::UnexpectedEof, "listener stopped")
-                        })?;
-                        anyhow::ensure!(
-                            packet.len() <= state.buffer.len(),
-                            "UDP datagram exceeds link buffer"
-                        );
-                        state.buffer[..packet.len()].copy_from_slice(&packet);
-                        packet.len()
-                    }
-                    None => {
-                        let State { socket, buffer, .. } = &mut *state;
-                        socket.recv(buffer).await?
-                    }
-                };
-                let State { kcp, buffer, .. } = &mut *state;
-                kcp.input(&buffer[..count])?;
+                let count = self.socket.recv(&mut self.recv_buf).await?;
+                self.state.lock().await.kcp.input(&self.recv_buf[..count])?;
             }
         })
     }

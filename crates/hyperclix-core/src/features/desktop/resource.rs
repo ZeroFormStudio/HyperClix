@@ -36,7 +36,7 @@ use tokio_openssl::SslStream;
 use crate::{
     Result,
     protocol::messages::files::{ResourceEntry, resource_list},
-    session::Session,
+    session::{Channel, Session},
 };
 
 struct Resource {
@@ -64,6 +64,7 @@ pub(crate) struct ResourceServer {
 impl ResourceServer {
     pub(crate) async fn start(
         session: &Session,
+        channel: &Channel,
         screen_id: u32,
         paths: Vec<PathBuf>,
     ) -> Result<Self> {
@@ -90,9 +91,12 @@ impl ResourceServer {
                 }),
             );
         }
-        let bind_iface = session.bind_iface();
-        let listener =
-            hyperclix_media::net::bind_tcp_listener(session.local_ip(), 0, bind_iface.as_deref())?;
+        let local_ip = channel.local_ip();
+        let bind_iface = channel
+            .bind_iface()
+            .map(str::to_owned)
+            .or_else(|| session.bind_iface_for_link(channel.link_kind()));
+        let listener = hyperclix_media::net::bind_tcp_listener(local_ip, 0, bind_iface.as_deref())?;
         let port = listener.local_addr()?.port();
         let mut tls = SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server())?;
         tls.set_min_proto_version(Some(SslVersion::TLS1_2))?;
@@ -108,7 +112,7 @@ impl ResourceServer {
             screen_id,
         });
         let (stop, mut stopped) = watch::channel(false);
-        let peer_ip = session.peer_ip();
+        let peer_ip = channel.peer_ip();
         let state = shared.clone();
         let task = tokio::spawn(async move {
             let mut connections = JoinSet::new();
@@ -151,7 +155,7 @@ impl ResourceServer {
         Ok(Self {
             shared,
             port,
-            address: session.local_ip(),
+            address: local_ip,
             stop,
             task: Some(task),
         })

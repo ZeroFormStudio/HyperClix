@@ -136,12 +136,14 @@ impl QrLogin {
             "QR authorization not completed, code={}",
             authorized["code"]
         );
+        let user_id = match &authorized["userId"] {
+            serde_json::Value::String(s) if !s.trim().is_empty() => s.trim().to_owned(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("authorization response missing userId"),
+        };
         let mut credentials = Credentials {
             sid: self.sid.clone(),
-            user_id: authorized["userId"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| authorized["userId"].to_string()),
+            user_id,
             c_user_id: authorized["cUserId"].as_str().unwrap_or_default().into(),
             security: required(&authorized, "ssecurity")?.into(),
             service_token: String::new(),

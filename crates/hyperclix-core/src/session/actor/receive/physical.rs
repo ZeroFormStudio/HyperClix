@@ -121,7 +121,7 @@ impl PhysicalActor {
                 self.session.sdk_platform(),
                 "",
                 Duration::from_secs(10),
-                None,
+                &mut None,
             )?;
         }
         Ok(())
