@@ -1038,34 +1038,6 @@ async fn handle_incoming_call_action(
     }
 }
 
-fn is_ringing(controller: &CallController) -> bool {
-    controller
-        .subscribe()
-        .borrow()
-        .as_ref()
-        .is_some_and(|c| c.phase == CallPhase::Ringing)
-}
-
-async fn wait_ringing_ended(controller: &CallController) {
-    let mut rx = controller.subscribe();
-    if !rx
-        .borrow_and_update()
-        .as_ref()
-        .is_some_and(|c| c.phase == CallPhase::Ringing)
-    {
-        return;
-    }
-    while rx.changed().await.is_ok() {
-        if !rx
-            .borrow_and_update()
-            .as_ref()
-            .is_some_and(|c| c.phase == CallPhase::Ringing)
-        {
-            break;
-        }
-    }
-}
-
 fn format_with_device(device_name: &str, body: &str) -> String {
     let trimmed = device_name.trim();
     if trimmed.is_empty() {
