@@ -217,6 +217,37 @@ impl Session {
             runtime: runtime.clone(),
         })
     }
+
+    /// Recycle the shared CAST transport when no mirror screens remain open so the peer
+    /// exits mirror-active call suppression, transparently re-attaching App Relay if active.
+    pub(crate) async fn reset_cast_for_idle_mirror(&self) {
+        let runtime = self.extension::<RelayRuntime>();
+        let reattach = {
+            let _start = runtime.start.lock().await;
+            let had_channel = runtime.channel.lock().await.take();
+            if let Some(old_reader) = runtime.reader.lock().unwrap().take() {
+                old_reader.abort();
+            }
+            if let Some(ch) = had_channel {
+                let _ = ch.close().await;
+                true
+            } else {
+                false
+            }
+        };
+        self.close_cast_transport().await;
+        if reattach && let Err(err) = self.relay_monitor().await {
+            tracing::warn!("[relay] failed to re-attach CAST after mirror close: {err:#}");
+            {
+                let mut state = runtime.state.write().unwrap();
+                state.channel_id = None;
+                state.link_kind = None;
+            }
+            runtime.emit(RelayEvent::Closed(format!(
+                "failed to re-attach CAST after mirror close: {err:#}"
+            )));
+        }
+    }
 }
 
 async fn read_loop(

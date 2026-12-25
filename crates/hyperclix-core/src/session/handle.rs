@@ -762,6 +762,18 @@ impl Session {
             })),
         })
     }
+    /// Close the cached shared CAST transport so the peer clears mirror-active state
+    /// (such as incoming call relay suppression after a desktop mirror closes).
+    pub(crate) async fn close_cast_transport(&self) {
+        let shared = self.inner.cast.current.lock().await.take();
+        if let Some(shared) = shared {
+            tracing::info!(
+                "[cast={}] closing shared CAST transport to clear peer mirror state",
+                shared.channel.id()
+            );
+            let _ = shared.channel.close_transport().await;
+        }
+    }
     /// Ask the actor to resend the SDK port request for a channel that the
     /// phone confirmed only after our first attempt.
     pub(crate) async fn retry_sdk(&self, full: u32) {

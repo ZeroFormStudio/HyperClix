@@ -407,6 +407,26 @@ impl Screen {
                 self.inner.channel.id()
             ),
         }
+        // Closing a PC main-screen mirror (`screen_id == 0`) leaves peer-side mirror
+        // call-relay suppression active until the CAST channel itself closes; recycle
+        // CAST once no mirror screens remain so incoming calls ring on the PC again.
+        if self.inner.package.is_none()
+            && cfg.screen_id == 0
+            && self.inner.session.calling_enabled()
+        {
+            let _creating = self.inner.registration.registry.creating.lock().await;
+            if self
+                .inner
+                .registration
+                .registry
+                .active
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                self.inner.session.reset_cast_for_idle_mirror().await;
+            }
+        }
         let _ = self
             .inner
             .events
