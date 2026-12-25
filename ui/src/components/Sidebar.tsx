@@ -5,12 +5,12 @@ import {
   ChevronDown,
   Clipboard,
   FileUp,
+  Info,
   Plus,
   RefreshCw,
   Search,
   Settings,
   Smartphone,
-  SquareArrowOutUpRight,
   Terminal,
   Trash2,
   Zap,
@@ -40,7 +40,6 @@ interface SidebarProps {
   onRemoveAccount: (id: string) => void;
   onOpenQrLogin: () => void;
   onQuickScan: () => void;
-  onQuickMirror: () => void;
 }
 
 export function Sidebar({
@@ -58,7 +57,6 @@ export function Sidebar({
   onRemoveAccount,
   onOpenQrLogin,
   onQuickScan,
-  onQuickMirror,
 }: SidebarProps) {
   const { t } = useI18n();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -116,15 +114,6 @@ export function Sidebar({
             title={t('sidebar.scanNearby')}
           >
             <Search size={13.5} strokeWidth={1.75} />
-          </button>
-          <button
-            type="button"
-            onClick={onQuickMirror}
-            disabled={!selectedDeviceId}
-            className="ln-icon-btn disabled:opacity-35"
-            title={t('sidebar.openDesktop')}
-          >
-            <SquareArrowOutUpRight size={13.5} strokeWidth={1.75} />
           </button>
         </div>
 
@@ -347,6 +336,15 @@ export function Sidebar({
             >
               <Terminal size={14} strokeWidth={1.75} className="opacity-80 shrink-0" />
               <span>{t('nav.logs')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onSelectTab('about')}
+              data-active={activeTab === 'about'}
+              className="ln-nav"
+            >
+              <Info size={14} strokeWidth={1.75} className="opacity-80 shrink-0" />
+              <span>{t('nav.about')}</span>
             </button>
           </div>
         )}

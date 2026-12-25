@@ -32,7 +32,8 @@ export type NavTab =
   | 'clipboard'
   | 'camera'
   | 'settings'
-  | 'logs';
+  | 'logs'
+  | 'about';
 
 export function resolveLanInterface(
   ifaces: InterfaceDto[],

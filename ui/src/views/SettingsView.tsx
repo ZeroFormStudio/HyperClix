@@ -24,7 +24,6 @@ export function SettingsView() {
     receivedDir,
     interfaces,
     wifiInterfaces,
-    versionInfo,
     restartingDaemon,
   } = useAppStore(
     useShallow((s) => ({
@@ -35,7 +34,6 @@ export function SettingsView() {
       receivedDir: s.receivedDir,
       interfaces: s.interfaces,
       wifiInterfaces: s.wifiInterfaces,
-      versionInfo: s.versionInfo,
       restartingDaemon: s.restartingDaemon,
     })),
   );
@@ -103,7 +101,6 @@ export function SettingsView() {
           config={config}
           sessions={sessions}
           appsByDevice={appsByDevice}
-          versionInfo={versionInfo}
           restartingDaemon={restartingDaemon}
           onRestartDaemon={() => void restartDaemon()}
           onSetAppWindowSize={(pkg, w, h) => void setAppWindowSize(pkg, w, h)}
