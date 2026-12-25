@@ -178,7 +178,6 @@ daemon_rpc! {
     json   connect_lan(local_ip: &str, peer_ip: &str, port: u16, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectLan";
     json   connect_ble_to_lan(ble_address: &str, local_ip: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToLan";
     json   connect_ble_to_p2p(ble_address: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleToP2p";
-    json   connect_ble_smart(ble_address: &str, local_ip: &str, device_name: &str, wifi_iface: &str) -> SessionSummary => "ConnectBleSmart";
     unit   cancel_connect(target: &str) -> () => "CancelConnect";
     json   upgrade_to_p2p(device_id: &str, wifi_iface: &str) -> SessionSummary => "UpgradeToP2p";
     unit   disconnect(device_id: &str) -> () => "Disconnect";

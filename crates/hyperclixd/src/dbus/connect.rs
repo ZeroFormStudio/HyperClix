@@ -173,20 +173,20 @@ impl HyperClixDaemon {
         let (guard, mut cancelled) = self.begin_connect(target_key, origin).await?;
         let mut lan_err = None;
         if let Some((peer_ip, port)) = lan_peer {
-            match dial_lan(
-                &account,
-                requested_local,
-                peer_ip,
-                port,
-                &name,
-                &wifi_iface,
-                &mut cancelled,
-            )
-            .await
+            match self
+                .dial_lan(
+                    &account,
+                    requested_local,
+                    (peer_ip, port),
+                    &name,
+                    &wifi_iface,
+                    &mut cancelled,
+                )
+                .await
             {
                 Ok((session, upgrader)) => {
                     return self
-                        .finalize_connect(session, name, None, &cancelled, guard, upgrader)
+                        .finalize_connect(session, name, ble_addr, &cancelled, guard, upgrader)
                         .await;
                 }
                 Err(err) => {
@@ -247,16 +247,16 @@ impl HyperClixDaemon {
         let requested_local = parse_optional_ipv4(&local_ip, "local_ip")?;
         let target_key = format!("lan:{peer_ip}:{port}");
         let (guard, mut cancelled) = self.begin_connect(target_key, origin).await?;
-        let (session, upgrader) = dial_lan(
-            &account,
-            requested_local,
-            peer_ip,
-            port,
-            &name,
-            &wifi_iface,
-            &mut cancelled,
-        )
-        .await?;
+        let (session, upgrader) = self
+            .dial_lan(
+                &account,
+                requested_local,
+                (peer_ip, port),
+                &name,
+                &wifi_iface,
+                &mut cancelled,
+            )
+            .await?;
         self.finalize_connect(session, name, None, &cancelled, guard, upgrader)
             .await
     }
@@ -276,7 +276,9 @@ impl HyperClixDaemon {
         let mut ctx = self
             .begin_ble_connect(&account, ble_address, ConnectOrigin::Manual)
             .await?;
-        let upgrader = prepare_upgrader(&account, &wifi_iface, &mut ctx.cancelled).await?;
+        let upgrader = self
+            .prepare_p2p_upgrader(&account, &wifi_iface, &mut ctx.cancelled)
+            .await?;
         let options = connect_options(&name, upgrader.as_deref());
         let session = Session::connect_ble_to_lan(
             &account,
@@ -310,10 +312,16 @@ impl HyperClixDaemon {
         let (_, name, wifi_iface) = self
             .resolve_connect_prefs("", device_name, wifi_iface)
             .await;
+        let effective_wifi_iface = resolve_effective_wifi_iface(&account, &wifi_iface);
+        if !self.p2p_slot_available(&effective_wifi_iface).await {
+            return Err(fdo::Error::Failed(
+                "Wi-Fi adapter concurrent P2P limit reached; disconnect or downgrade another Direct session first".into(),
+            ));
+        }
         let mut ctx = self
             .begin_ble_connect(&account, ble_address, ConnectOrigin::Manual)
             .await?;
-        let upgrader = open_upgrader(&wifi_iface, &mut ctx.cancelled).await?;
+        let upgrader = open_upgrader(&effective_wifi_iface, &mut ctx.cancelled).await?;
         let options = connect_options(&name, Some(&upgrader));
         let session = Session::connect_ble(&account, &ctx.device, options, ctx.cancelled.clone())
             .await
@@ -342,42 +350,42 @@ impl HyperClixDaemon {
         .await
     }
 
-    pub(crate) async fn handle_connect_ble_smart(
+    async fn dial_lan(
         &self,
-        ble_address: &str,
-        local_ip: &str,
-        device_name: &str,
+        account: &Account,
+        requested_local: Option<Ipv4Addr>,
+        (peer_ip, port): (Ipv4Addr, u16),
+        name: &str,
         wifi_iface: &str,
-        origin: ConnectOrigin,
-    ) -> fdo::Result<SessionSummary> {
-        let account = self.require_account().await?;
-        let (local_ip, name, wifi_iface) = self
-            .resolve_connect_prefs(local_ip, device_name, wifi_iface)
-            .await;
-        let preferred_local_ip = parse_optional_ipv4(&local_ip, "local_ip")?;
-        let norm_ble = ble_address.trim().to_ascii_uppercase();
-        let (guard, mut cancelled) = self
-            .begin_connect(format!("ble:{norm_ble}"), origin)
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>)> {
+        let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
+        let upgrader = self
+            .prepare_p2p_upgrader(account, wifi_iface, cancelled)
             .await?;
-        let (session, inbound_upgrader) = self
-            .dial_ble_smart(
-                &account,
-                &norm_ble,
-                preferred_local_ip,
-                &name,
-                &wifi_iface,
-                &mut cancelled,
-            )
-            .await?;
-        self.finalize_connect(
-            session,
-            name,
-            Some(norm_ble),
-            &cancelled,
-            guard,
-            inbound_upgrader,
-        )
-        .await
+        let options = connect_options(name, upgrader.as_deref());
+        let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
+        let session = Session::connect(account, &endpoint, options, cancelled.clone())
+            .await
+            .map_err(dbus_err)?;
+        Ok((session, upgrader))
+    }
+
+    async fn prepare_p2p_upgrader(
+        &self,
+        account: &Account,
+        wifi_iface: &str,
+        cancelled: &mut watch::Receiver<bool>,
+    ) -> fdo::Result<Option<Arc<UpgradeClient>>> {
+        let effective_wifi_iface = resolve_effective_wifi_iface(account, wifi_iface);
+        if self.p2p_slot_available(&effective_wifi_iface).await {
+            prepare_upgrader(account, &effective_wifi_iface, cancelled).await
+        } else {
+            tracing::info!(
+                "[hyperclixd] Wi-Fi concurrent P2P slot already saturated; staying on LAN"
+            );
+            Ok(None)
+        }
     }
 
     async fn dial_ble_smart(
@@ -400,15 +408,9 @@ impl HyperClixDaemon {
         let device = self
             .resolve_ble_device(account, norm_ble, cancelled)
             .await?;
-        let effective_wifi_iface = resolve_effective_wifi_iface(account, wifi_iface);
-        let upgrader = if self.p2p_slot_available(&effective_wifi_iface).await {
-            prepare_upgrader(account, &effective_wifi_iface, cancelled).await?
-        } else {
-            tracing::info!(
-                "[hyperclixd] Wi-Fi concurrent P2P slot already saturated; preferring LAN for {norm_ble}"
-            );
-            None
-        };
+        let upgrader = self
+            .prepare_p2p_upgrader(account, wifi_iface, cancelled)
+            .await?;
         let options = ConnectOptions {
             device_name: name.to_owned(),
             ..Default::default()
@@ -622,14 +624,17 @@ impl HyperClixDaemon {
                     else {
                         continue;
                     };
+                    let req = ConnectDeviceRequest {
+                        target_key: String::new(),
+                        lan_ip: None,
+                        lan_port: None,
+                        ble_address: Some(ble.to_owned()),
+                        local_ip: lan_ip.clone(),
+                        device_name: settings.device_name.clone(),
+                        wifi_iface: settings.preferred_wifi_iface.clone(),
+                    };
                     if let Err(err) = daemon
-                        .handle_connect_ble_smart(
-                            ble,
-                            &lan_ip,
-                            &settings.device_name,
-                            &settings.preferred_wifi_iface,
-                            ConnectOrigin::StartupReconnect,
-                        )
+                        .handle_connect_device(req, ConnectOrigin::StartupReconnect)
                         .await
                     {
                         tracing::info!(
@@ -782,25 +787,6 @@ impl HyperClixDaemon {
     }
 }
 
-async fn dial_lan(
-    account: &Account,
-    requested_local: Option<Ipv4Addr>,
-    peer_ip: Ipv4Addr,
-    port: u16,
-    name: &str,
-    wifi_iface: &str,
-    cancelled: &mut watch::Receiver<bool>,
-) -> fdo::Result<(Session, Option<Arc<UpgradeClient>>)> {
-    let local_ip = resolve_lan_local_ip(peer_ip, requested_local)?;
-    let upgrader = prepare_upgrader(account, wifi_iface, cancelled).await?;
-    let options = connect_options(name, upgrader.as_deref());
-    let endpoint = DeviceEndpoint::new(local_ip, peer_ip, port);
-    let session = Session::connect(account, &endpoint, options, cancelled.clone())
-        .await
-        .map_err(dbus_err)?;
-    Ok((session, upgrader))
-}
-
 fn fallback_trimmed(requested: &str, configured: &str) -> String {
     let trimmed = requested.trim();
     if trimmed.is_empty() {
@@ -901,7 +887,7 @@ async fn prepare_upgrader(
 }
 
 /// Resolve the live IPv4 of `preferred_lan_iface`, falling back to legacy `preferred_lan_ip`.
-pub(crate) fn resolve_preferred_lan_ip(settings: &hyperclix_ipc::DaemonSettings) -> String {
+fn resolve_preferred_lan_ip(settings: &hyperclix_ipc::DaemonSettings) -> String {
     let iface_name = settings.preferred_lan_iface.trim();
     if !iface_name.is_empty()
         && let Ok(ifaces) = discovery::interfaces()

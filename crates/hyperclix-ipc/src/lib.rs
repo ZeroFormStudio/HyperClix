@@ -64,21 +64,6 @@ pub mod signals {
     ];
 }
 
-/// Tauri frontend event channel names emitted by `hyperclix-ui`.
-pub mod events {
-    pub const SESSIONS: &str = "daemon://sessions";
-    pub const DAEMON_RECONNECTED: &str = "daemon://reconnected";
-    pub const CLIPBOARD_HISTORY: &str = "daemon://clipboard-history";
-    pub const TRANSFER: &str = "daemon://transfer";
-    pub const RELAY: &str = "daemon://relay";
-    pub const ERROR: &str = "daemon://error";
-    pub const LOGIN_FINISHED: &str = "daemon://login-finished";
-    pub const SCREEN_CONFIG: &str = "daemon://screen-config";
-    pub const CALL_STATE: &str = "daemon://call-state";
-    pub const CONFIG_UPDATED: &str = "config://updated";
-    pub const LOG_ENTRIES: &str = "log://entries";
-}
-
 /// Freedesktop / GTK4 Application ID.
 pub const APP_ID: &str = "xyz.zeroform.HyperClix";
 
@@ -517,7 +502,6 @@ pub struct EnvCheckDto {
     pub max_managed_concurrent: u32,
     pub wifi_concurrent_p2p_ok: bool,
     pub wifi_concurrency_detail: String,
-    pub p2p_available: bool,
     pub wayland_clipboard_ok: bool,
     pub wayland_clipboard_detail: String,
 }

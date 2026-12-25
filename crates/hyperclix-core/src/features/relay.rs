@@ -19,9 +19,7 @@ use tokio::{
 };
 
 use crate::{
-    Result,
-    features::desktop::{AppOptions, Screen},
-    paths,
+    Result, paths,
     protocol::messages::mirror::{
         FrameDecoder, RelayAppIntent, RelayApplication, RelayBrowser, RelayOffice, SimpleEventMsg,
         TYPE_RELAY_APP, TYPE_RELAY_APP_INTENT, TYPE_RELAY_BROWSER, TYPE_RELAY_OFFICE,
@@ -69,9 +67,9 @@ pub enum RelayEvent {
     Closed(String),
 }
 
-/// What `RelayMonitor::open` did for the current relay state.
+/// What `RelayMonitor::open_external_content` opened locally.
+#[derive(Debug)]
 pub enum RelayOpened {
-    App(Screen),
     External(String),
     File(PathBuf),
 }
@@ -106,7 +104,6 @@ impl RelayRuntime {
 #[derive(Clone)]
 pub struct RelayMonitor {
     runtime: Arc<RelayRuntime>,
-    session: Session,
 }
 
 impl RelayMonitor {
@@ -116,22 +113,6 @@ impl RelayMonitor {
 
     pub fn subscribe(&self) -> broadcast::Receiver<RelayEvent> {
         self.runtime.events.subscribe()
-    }
-
-    /// Open the current application in a standalone Mirror app window.
-    pub async fn open_app(&self, options: AppOptions) -> Result<Screen> {
-        let app = self
-            .state()
-            .app
-            .context("no relayable app currently available on phone")?;
-        ensure!(!app.package.is_empty(), "relay app package name is empty");
-        tracing::info!(
-            "[relay] open app package={} name={} kind={:?}",
-            app.package,
-            app.name,
-            app.kind
-        );
-        Screen::open_app(&self.session, &app.package, options).await
     }
 
     /// Handle the last relayed Browser/Office/Intent payload locally via the system opener.
@@ -179,18 +160,9 @@ impl RelayMonitor {
         Ok(None)
     }
 
-    /// Open the last relayed payload locally. Browser URLs and Office files are
-    /// launched with the system opener; ordinary apps fall back to an app screen.
-    pub async fn open(&self, options: AppOptions) -> Result<RelayOpened> {
-        if let Some(opened) = self.open_external_content().await? {
-            return Ok(opened);
-        }
-        let screen = self.open_app(options).await?;
-        Ok(RelayOpened::App(screen))
-    }
-
     /// Stop the reader and release this feature's CAST lease.
     pub async fn close(&self) {
+        let _start = self.runtime.start.lock().await;
         if let Some(channel) = self.runtime.channel.lock().await.take() {
             tracing::info!("[relay] closing cast channel id={}", channel.id());
             let _ = channel.close().await;
@@ -220,7 +192,6 @@ impl Session {
         {
             return Ok(RelayMonitor {
                 runtime: runtime.clone(),
-                session: self.clone(),
             });
         }
         let channel = self.open_cast().await?;
@@ -239,10 +210,11 @@ impl Session {
             channel.service()
         );
         let reader = tokio::spawn(read_loop(runtime.clone(), channel, incoming));
-        *runtime.reader.lock().unwrap() = Some(reader);
+        if let Some(old) = runtime.reader.lock().unwrap().replace(reader) {
+            old.abort();
+        }
         Ok(RelayMonitor {
             runtime: runtime.clone(),
-            session: self.clone(),
         })
     }
 }
@@ -291,22 +263,27 @@ async fn read_loop(
             dispatch_relay_frame(&runtime, &channel, frame.message_type, &frame.payload).await;
         }
     };
-    {
+    let was_current = {
         let mut guard = runtime.channel.lock().await;
         if guard
             .as_ref()
             .is_some_and(|current| current.id() == channel.id())
         {
             guard.take();
+            true
+        } else {
+            false
         }
-    }
+    };
     let _ = channel.close().await;
-    {
-        let mut state = runtime.state.write().unwrap();
-        state.channel_id = None;
-        state.link_kind = None;
+    if was_current {
+        {
+            let mut state = runtime.state.write().unwrap();
+            state.channel_id = None;
+            state.link_kind = None;
+        }
+        runtime.emit(RelayEvent::Closed(close_reason));
     }
-    runtime.emit(RelayEvent::Closed(close_reason));
 }
 
 async fn dispatch_relay_frame(
@@ -533,13 +510,10 @@ fn log_ignored_frame(message_type: u8, payload: &[u8]) {
         return;
     }
     let preview_len = payload.len().min(64);
-    let hex: String = payload[..preview_len]
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
     tracing::debug!(
-        "[relay] ignore cast message type={message_type} bytes={} hex={hex}",
-        payload.len()
+        "[relay] ignore cast message type={message_type} bytes={} hex={}",
+        payload.len(),
+        hex::encode(&payload[..preview_len])
     );
 }
 
@@ -803,10 +777,7 @@ fn office_file_name(download_path: &str, office_type: u32, session_id: u64) -> S
         4 => "txt",
         _ => "bin",
     };
-    let base = Path::new(download_path)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("");
+    let base = crate::common::safe_filename(download_path, "");
     let sanitized: String = base
         .chars()
         .map(|character| {
@@ -844,19 +815,6 @@ fn office_file_name(download_path: &str, office_type: u32, session_id: u64) -> S
 impl Default for RelayRuntime {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl std::fmt::Debug for RelayOpened {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::App(screen) => formatter
-                .debug_tuple("App")
-                .field(&screen.configuration().screen_id)
-                .finish(),
-            Self::External(value) => formatter.debug_tuple("External").field(value).finish(),
-            Self::File(path) => formatter.debug_tuple("File").field(path).finish(),
-        }
     }
 }
 

@@ -105,7 +105,7 @@ impl HyperClixDaemon {
             loop {
                 match events.recv().await {
                     Ok(SessionEvent::State(_)) => daemon.emit_sessions_state().await,
-                    Ok(SessionEvent::Phase(phase)) => daemon.emit_phase(&phase).await,
+                    Ok(SessionEvent::Phase(phase)) => daemon.emit_phase(&phase),
                     Ok(SessionEvent::Disconnected(reason)) => {
                         let still_current = daemon
                             .state
@@ -130,7 +130,14 @@ impl HyperClixDaemon {
                         break;
                     }
                     Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                        let d = daemon.clone();
+                        let dev = device_id.clone();
+                        tokio::spawn(async move {
+                            d.teardown_session_if(&dev, Some(my_generation)).await;
+                        });
+                        break;
+                    }
                 }
             }
         })

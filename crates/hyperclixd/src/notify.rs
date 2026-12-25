@@ -17,6 +17,54 @@ use zbus::{Connection, zvariant::Value};
 
 const ACTION_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Open a file or directory on the host, routing through the XDG OpenURI portal when sandboxed.
+pub(crate) async fn open_path_on_host(bus: &Connection, path: &Path, highlight_in_dir: bool) {
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed() {
+        if let Err(err) = hyperclix_ipc::flatpak::open_uri_fd(bus, path, highlight_in_dir).await {
+            tracing::warn!(
+                "[hyperclixd] failed to open {} via portal: {err:#}",
+                path.display()
+            );
+        }
+        return;
+    }
+    if highlight_in_dir && show_item_via_file_manager(bus, path).await.is_ok() {
+        return;
+    }
+    let target = if highlight_in_dir {
+        path.parent().unwrap_or(path)
+    } else {
+        path
+    };
+    if let Err(err) = open::that_detached(target) {
+        tracing::warn!("[hyperclixd] failed to open {}: {err}", target.display());
+    }
+}
+
+async fn handle_files_received_action(
+    bus: &Connection,
+    chosen: Option<&str>,
+    single_file: Option<&Path>,
+    dir: &Path,
+) {
+    match chosen {
+        None => {}
+        Some("open-file") => {
+            if let Some(file) = single_file {
+                open_path_on_host(bus, file, false).await;
+            }
+        }
+        Some(_) => {
+            if let Some(file) = single_file {
+                open_path_on_host(bus, file, true).await;
+            } else {
+                open_path_on_host(bus, dir, false).await;
+            }
+        }
+    }
+}
+
 /// Spawn a non-blocking desktop notification for a completed incoming file transfer.
 pub(crate) fn spawn_files_received(
     bus: Connection,
@@ -119,26 +167,7 @@ async fn send_files_received(
     )
     .await;
 
-    match chosen.as_deref() {
-        None => {}
-        Some("open-file") => {
-            if let Some(file) = single_file
-                && let Err(err) = open::that_detached(file)
-            {
-                tracing::warn!("[hyperclixd] failed to open {}: {err}", file.display());
-            }
-        }
-        Some(_) => {
-            if let Some(file) = single_file
-                && show_item_via_file_manager(&bus, file).await.is_ok()
-            {
-                return;
-            }
-            if let Err(err) = open::that_detached(&dir) {
-                tracing::warn!("[hyperclixd] failed to open {}: {err}", dir.display());
-            }
-        }
-    }
+    handle_files_received_action(&bus, chosen.as_deref(), single_file, &dir).await;
 }
 
 async fn show_item_via_file_manager(bus: &Connection, file: &Path) -> anyhow::Result<()> {
@@ -176,7 +205,7 @@ async fn send_files_received_portal(
     single_file: Option<&Path>,
     dir: &Path,
 ) {
-    use hyperclix_ipc::flatpak::{NotificationButton, open_uri_fd, show_notification_and_wait};
+    use hyperclix_ipc::flatpak::{NotificationButton, show_notification_and_wait};
     let buttons = if single_file.is_some() {
         vec![NotificationButton {
             label: open_file_label,
@@ -203,32 +232,7 @@ async fn send_files_received_portal(
         }
     };
 
-    match chosen.as_deref() {
-        None => {}
-        Some("open-file") => {
-            if let Some(file) = single_file
-                && let Err(err) = open_uri_fd(bus, file, false).await
-            {
-                tracing::warn!(
-                    "[hyperclixd] failed to open {} via portal: {err:#}",
-                    file.display()
-                );
-            }
-        }
-        Some(_) => {
-            if let Some(file) = single_file
-                && open_uri_fd(bus, file, true).await.is_ok()
-            {
-                return;
-            }
-            if let Err(err) = open_uri_fd(bus, dir, false).await {
-                tracing::warn!(
-                    "[hyperclixd] failed to open {} via portal: {err:#}",
-                    dir.display()
-                );
-            }
-        }
-    }
+    handle_files_received_action(bus, chosen.as_deref(), single_file, dir).await;
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -279,6 +283,43 @@ async fn send_incoming_call(
     controller: CallController,
     daemon: HyperClixDaemon,
 ) {
+    let title = i18n::translate(&locale, "notify.incomingCallTitle");
+    let body = i18n::format(
+        &locale,
+        "notify.incomingCallBody",
+        &[("caller", &caller), ("device", &device_name)],
+    );
+    let answer_label = i18n::translate(&locale, "notify.answerCall");
+    let reject_label = i18n::translate(&locale, "notify.rejectCall");
+
+    #[cfg(feature = "flatpak")]
+    if hyperclix_ipc::flatpak::is_sandboxed() {
+        let buttons = [
+            hyperclix_ipc::flatpak::NotificationButton {
+                label: answer_label,
+                action: "answer",
+            },
+            hyperclix_ipc::flatpak::NotificationButton {
+                label: reject_label,
+                action: "reject",
+            },
+        ];
+        let chosen = tokio::select! {
+            biased;
+            _ = wait_ringing_ended(&controller) => None,
+            res = hyperclix_ipc::flatpak::show_notification_and_wait(
+                &daemon.bus,
+                title,
+                &body,
+                "call.incoming",
+                &buttons,
+                Duration::from_secs(60),
+            ) => res.ok().flatten(),
+        };
+        handle_incoming_call_action(&daemon, &device_id, &controller, chosen.as_deref()).await;
+        return;
+    }
+
     let proxy = match zbus::Proxy::new(
         &daemon.bus,
         "org.freedesktop.Notifications",
@@ -300,15 +341,14 @@ async fn send_incoming_call(
         return;
     };
 
-    let title = i18n::translate(&locale, "notify.incomingCallTitle");
-    let body = i18n::format(
-        &locale,
-        "notify.incomingCallBody",
-        &[("caller", &caller), ("device", &device_name)],
-    );
-    let answer_label = i18n::translate(&locale, "notify.answerCall");
-    let reject_label = i18n::translate(&locale, "notify.rejectCall");
-    let actions: Vec<&str> = vec!["answer", answer_label, "reject", reject_label];
+    let actions: Vec<&str> = vec![
+        "default",
+        title,
+        "answer",
+        answer_label,
+        "reject",
+        reject_label,
+    ];
     let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
     hints.insert("desktop-entry", Value::from(APP_ID));
     hints.insert("category", Value::from("call.incoming"));
@@ -340,9 +380,18 @@ async fn send_incoming_call(
     let chosen =
         wait_incoming_call_action(&proxy, id, action_stream, closed_stream, &controller).await;
     tracing::info!("[hyperclixd] incoming call notification id={id} action={chosen:?}");
-    match chosen.as_deref() {
+    handle_incoming_call_action(&daemon, &device_id, &controller, chosen.as_deref()).await;
+}
+
+async fn handle_incoming_call_action(
+    daemon: &HyperClixDaemon,
+    device_id: &str,
+    controller: &CallController,
+    action: Option<&str>,
+) {
+    match action {
         Some("answer") => {
-            if let Err(err) = daemon.answer_call_for(&device_id).await {
+            if let Err(err) = daemon.answer_call_for(device_id).await {
                 tracing::warn!("[hyperclixd] notification answer failed: {err:#}");
             }
         }
@@ -351,8 +400,21 @@ async fn send_incoming_call(
                 tracing::warn!("[hyperclixd] notification reject failed: {err:#}");
             }
         }
-        Some("default") => daemon.emit_ui_action(actions::SHOW).await,
+        Some("default") => daemon.launch_or_activate_ui(actions::SHOW).await,
         _ => {}
+    }
+}
+
+async fn wait_ringing_ended(controller: &CallController) {
+    let mut rx = controller.subscribe();
+    while rx.changed().await.is_ok() {
+        if !rx
+            .borrow_and_update()
+            .as_ref()
+            .is_some_and(|c| c.phase == CallPhase::Ringing)
+        {
+            break;
+        }
     }
 }
 
@@ -363,18 +425,7 @@ async fn wait_incoming_call_action(
     mut closed_stream: zbus::proxy::SignalStream<'_>,
     controller: &CallController,
 ) -> Option<String> {
-    let mut rx = controller.subscribe();
-    let wait_stop = async {
-        while rx.changed().await.is_ok() {
-            if !rx
-                .borrow_and_update()
-                .as_ref()
-                .is_some_and(|c| c.phase == CallPhase::Ringing)
-            {
-                break;
-            }
-        }
-    };
+    let wait_stop = wait_ringing_ended(controller);
     tokio::pin!(wait_stop);
     let timeout = tokio::time::sleep(Duration::from_secs(60));
     tokio::pin!(timeout);

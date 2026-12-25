@@ -22,13 +22,13 @@ use hyperclix_core::{
 };
 use hyperclix_ipc::{
     ActiveCallDto, CallStateSignalDto, ClipboardHistoryEntry, DAEMON_OBJECT_PATH, DaemonErrorDto,
-    DaemonSettings, LogEntryDto, SessionSummary, TransferSignalDto,
+    DaemonSettings, SessionSummary, TransferSignalDto,
 };
 use hyperclix_media::WfdBridge;
 use std::{
     collections::{BTreeMap, VecDeque},
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::Arc,
 };
 use tokio::{
     sync::{Mutex, watch},
@@ -38,14 +38,14 @@ use zbus::{Connection, object_server::SignalEmitter};
 
 pub(crate) struct ActiveScreen {
     pub screen: Screen,
-    pub bridge: Option<WfdBridge>,
+    pub bridge: WfdBridge,
     pub audio_task: AbortHandle,
     pub watcher_task: AbortHandle,
 }
 
 pub(crate) struct ActiveCamera {
     pub preview: Arc<CameraPreview>,
-    pub bridge: Option<WfdBridge>,
+    pub bridge: WfdBridge,
     pub watcher_task: AbortHandle,
 }
 
@@ -193,19 +193,15 @@ impl ActiveSession {
         for task in self.transfers.values() {
             task.cancel();
         }
-        for (_, mut active) in self.screens {
+        for (_, active) in self.screens {
             active.audio_task.abort();
             active.watcher_task.abort();
-            if let Some(bridge) = active.bridge.take() {
-                let _ = bridge.close().await;
-            }
+            let _ = active.bridge.close().await;
             let _ = active.screen.close().await;
         }
-        for (_, mut active) in self.cameras {
+        for (_, active) in self.cameras {
             active.watcher_task.abort();
-            if let Some(bridge) = active.bridge.take() {
-                let _ = bridge.close().await;
-            }
+            let _ = active.bridge.close().await;
             let _ = active.preview.close().await;
         }
         if let Some(clip) = self.clipboard {
@@ -247,7 +243,7 @@ pub(crate) struct DaemonState {
     pub login_gen: u64,
     pub login_task: Option<AbortHandle>,
     pub login_staging: Option<PathBuf>,
-    pub log_buffer: Arc<StdMutex<VecDeque<LogEntryDto>>>,
+    pub log_relay: hyperclix_ipc::logging::LiveLogRelay,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -325,7 +321,7 @@ impl DaemonState {
                 login_gen: 0,
                 login_task: None,
                 login_staging: None,
-                log_buffer: Arc::new(StdMutex::new(VecDeque::new())),
+                log_relay: hyperclix_ipc::logging::LiveLogRelay::new("daemon", 1000, 1024).0,
             },
             shutdown_rx,
         )
@@ -622,7 +618,7 @@ impl HyperClixDaemon {
         }
     }
 
-    pub(crate) async fn emit_phase(&self, msg: &str) {
+    pub(crate) fn emit_phase(&self, msg: &str) {
         tracing::info!(target: "phase", "{msg}");
     }
 
@@ -652,6 +648,20 @@ impl HyperClixDaemon {
     pub(crate) async fn emit_ui_action(&self, action: &str) {
         if let Some(em) = self.emitter() {
             let _ = Self::ui_action_requested(&em, action).await;
+        }
+    }
+
+    pub(crate) async fn launch_or_activate_ui(&self, action: &str) {
+        if hyperclix_ipc::process::is_ui_running() {
+            self.emit_ui_action(action).await;
+            return;
+        }
+        let arg = format!("--action={action}");
+        if let Err(err) = hyperclix_ipc::process::spawn_sibling("hyperclix-ui", &[&arg]) {
+            tracing::warn!(
+                "[hyperclixd] failed to launch hyperclix-ui: {err:#}; falling back to D-Bus signal"
+            );
+            self.emit_ui_action(action).await;
         }
     }
 
@@ -697,7 +707,6 @@ impl HyperClixDaemon {
         }
 
         let resolved_lang = i18n::resolve_locale(&settings.language);
-        let raw_lang = settings.language.clone();
         let tray = {
             let mut st = self.state.lock().await;
             let next = ReceiveSettings {
@@ -712,11 +721,11 @@ impl HyperClixDaemon {
             }
             st.settings = settings;
             let lang_changed = st.language != resolved_lang;
-            st.language = resolved_lang;
+            st.language = resolved_lang.clone();
             lang_changed.then(|| st.tray.clone()).flatten()
         };
         if let Some(tray) = tray {
-            tray.update(move |t| t.set_language(&raw_lang)).await;
+            tray.update(move |t| t.set_language(resolved_lang)).await;
         }
         Ok(())
     }

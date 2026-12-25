@@ -417,7 +417,6 @@ impl X11State {
             let wanted = Some(name.as_str()) == plain
                 || name == "text/html"
                 || name == "text/uri-list"
-                || name == "x-special/gnome-copied-files"
                 || image.as_deref() == Some(name.as_str());
             if wanted && let Some(bytes) = self.read_target(atom, wake_fd, cmds) {
                 let key = if Some(name.as_str()) == plain {

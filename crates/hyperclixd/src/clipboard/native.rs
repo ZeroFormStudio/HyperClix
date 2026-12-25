@@ -198,7 +198,6 @@ async fn start_wayland() -> Result<NativeMonitor> {
                 Some(mime.as_str()) == plain
                     || mime.as_str() == "text/html"
                     || mime.as_str() == "text/uri-list"
-                    || mime.as_str() == "x-special/gnome-copied-files"
                     || Some(mime.as_str()) == image
             }) {
                 if let Ok(reader) = offer.receive(mime) {
@@ -244,9 +243,14 @@ async fn write_wayland(data: SelectionData) -> Result<()> {
                 mime_type: MimeType::Specific(mime),
             })
             .collect();
-        if let Some(source) = sources.iter().find(|source| {
-            matches!(&source.mime_type, MimeType::Specific(mime) if mime == "text/plain;charset=utf-8")
-        }) && let Source::Bytes(bytes) = &source.source
+        let has_plain = sources
+            .iter()
+            .any(|s| matches!(&s.mime_type, MimeType::Specific(m) if m == "text/plain"));
+        if !has_plain
+            && let Some(source) = sources.iter().find(|source| {
+                matches!(&source.mime_type, MimeType::Specific(mime) if mime == "text/plain;charset=utf-8")
+            })
+            && let Source::Bytes(bytes) = &source.source
         {
             sources.push(MimeSource {
                 source: Source::Bytes(bytes.clone()),

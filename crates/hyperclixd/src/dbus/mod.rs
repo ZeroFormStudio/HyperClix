@@ -20,11 +20,7 @@ impl HyperClixDaemon {
     }
 
     async fn get_recent_logs(&self) -> fdo::Result<String> {
-        let buf = self.state.lock().await.log_buffer.clone();
-        let entries: Vec<hyperclix_ipc::LogEntryDto> = buf
-            .lock()
-            .map(|g| g.iter().cloned().collect())
-            .unwrap_or_default();
+        let entries = self.state.lock().await.log_relay.recent(1000);
         serde_json::to_string(&entries).map_err(dbus_err)
     }
 
@@ -151,25 +147,6 @@ impl HyperClixDaemon {
     ) -> fdo::Result<String> {
         let summary = self
             .handle_connect_ble_to_p2p(ble_address, device_name, wifi_iface)
-            .await?;
-        serde_json::to_string(&summary).map_err(dbus_err)
-    }
-
-    async fn connect_ble_smart(
-        &self,
-        ble_address: &str,
-        local_ip: &str,
-        device_name: &str,
-        wifi_iface: &str,
-    ) -> fdo::Result<String> {
-        let summary = self
-            .handle_connect_ble_smart(
-                ble_address,
-                local_ip,
-                device_name,
-                wifi_iface,
-                ConnectOrigin::Manual,
-            )
             .await?;
         serde_json::to_string(&summary).map_err(dbus_err)
     }
@@ -305,7 +282,7 @@ impl HyperClixDaemon {
         width: u32,
         height: u32,
     ) -> fdo::Result<(String, OwnedFd)> {
-        self.handle_open_camera(device_id, camera_id, width, height)
+        self.open_camera_stream(device_id, camera_id, width, height)
             .await
     }
 

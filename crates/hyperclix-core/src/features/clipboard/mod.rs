@@ -51,7 +51,6 @@ pub struct ClipboardContent {
 pub enum ClipboardState {
     Running,
     Closed(String),
-    Failed(String),
 }
 
 #[derive(Clone)]
@@ -111,7 +110,7 @@ impl LocalData {
             extended.extend((text.len() as u32).to_le_bytes());
             extended.extend(text.as_bytes());
         }
-        // MessageData.extendData is optional. Omit a preview that cannot fit
+        // The inline preview field is optional. Omit a preview that cannot fit
         // whole instead of cutting UTF-8 or a desktop TLV in the middle. The
         // receiver then requests complete content through this service.
         if extended.len() > 2048 {

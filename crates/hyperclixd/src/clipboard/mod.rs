@@ -150,11 +150,9 @@ async fn start_native(daemon: &HyperClixDaemon) -> Option<NativeMonitor> {
             tracing::warn!(
                 "[hyperclixd] system clipboard watcher unavailable ({err:#}); falling back to remote/manual sync only"
             );
-            daemon
-                .emit_phase(&format!(
-                    "clipboard: system clipboard monitor unavailable ({err:#}); manual/remote sync only"
-                ))
-                .await;
+            daemon.emit_phase(&format!(
+                "clipboard: system clipboard monitor unavailable ({err:#}); manual/remote sync only"
+            ));
             None
         }
     }
@@ -308,12 +306,10 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                                         content_to_dto(&content),
                                     )
                                     .await;
-                                    daemon
-                                        .emit_phase(&format!(
-                                            "clipboard: synced local -> {target_label} ({})",
-                                            summary(&content)
-                                        ))
-                                        .await;
+                                    daemon.emit_phase(&format!(
+                                        "clipboard: synced local -> {target_label} ({})",
+                                        summary(&content)
+                                    ));
                                 }
                             }
                             Err(err) => {
@@ -369,12 +365,10 @@ async fn run_hub(mut rx: mpsc::Receiver<HubCommand>, daemon: HyperClixDaemon, ca
                             content: dto,
                         })
                         .await;
-                    daemon
-                        .emit_phase(&format!(
-                            "clipboard: synced {device_name} -> local ({})",
-                            summary(&content)
-                        ))
-                        .await;
+                    daemon.emit_phase(&format!(
+                        "clipboard: synced {device_name} -> local ({})",
+                        summary(&content)
+                    ));
                 }
                 Some(PeerMessage::Ended { device_id, generation, error }) => {
                     let matches = peers
@@ -519,7 +513,6 @@ fn ensure_running(state: &ClipboardState) -> Result<()> {
     match state {
         ClipboardState::Running => Ok(()),
         ClipboardState::Closed(reason) => bail!("clipboard sync closed: {reason}"),
-        ClipboardState::Failed(reason) => bail!("clipboard sync failed: {reason}"),
     }
 }
 
@@ -581,6 +574,7 @@ async fn local_content(data: &SelectionData, cache: &Path) -> Result<ClipboardCo
                 tokio::fs::write(&file_path, bytes)
                     .await
                     .context("write local clipboard image cache")?;
+                prune_clip_cache(cache, 16).await;
                 content.files.push(ClipboardFile {
                     path: file_path,
                     mime_type: mime.to_owned(),
@@ -622,14 +616,18 @@ async fn remote_selection(content: &ClipboardContent) -> Result<SelectionData> {
                     map.insert("image/png".into(), bytes);
                 } else {
                     map.insert(file.mime_type.clone(), bytes.clone());
-                    if let Ok(img) = image::load_from_memory(&bytes) {
-                        let mut png_bytes = Vec::new();
-                        if img
-                            .write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
-                            .is_ok()
-                        {
-                            map.insert("image/png".into(), png_bytes);
-                        }
+                    let png_bytes = tokio::task::spawn_blocking(move || {
+                        let img = image::load_from_memory(&bytes).ok()?;
+                        let mut out = Vec::new();
+                        img.write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+                            .ok()?;
+                        Some(out)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    if let Some(png_bytes) = png_bytes {
+                        map.insert("image/png".into(), png_bytes);
                     }
                 }
             }
@@ -639,6 +637,31 @@ async fn remote_selection(content: &ClipboardContent) -> Result<SelectionData> {
         bail!("empty remote clipboard content");
     }
     Ok(SelectionData(map))
+}
+
+async fn prune_clip_cache(cache: &Path, keep: usize) {
+    let Ok(mut rd) = tokio::fs::read_dir(cache).await else {
+        return;
+    };
+    let mut entries = Vec::new();
+    while let Ok(Some(entry)) = rd.next_entry().await {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("clip-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata().await
+            && let Ok(modified) = meta.modified()
+        {
+            entries.push((modified, entry.path()));
+        }
+    }
+    if entries.len() <= keep {
+        return;
+    }
+    entries.sort_by_key(|(modified, _)| *modified);
+    for (_, path) in entries.into_iter().rev().skip(keep) {
+        let _ = tokio::fs::remove_file(path).await;
+    }
 }
 
 fn summary(content: &ClipboardContent) -> String {
