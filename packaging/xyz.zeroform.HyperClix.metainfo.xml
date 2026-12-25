@@ -85,6 +85,21 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.1.0" date="2026-12-25">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.1.0</url>
+      <description>
+        <ul>
+          <li>ui: Add dedicated About view and streamline EULA and system settings</li>
+          <li>ipc,daemon,ui: Forward Wayland xdg-activation tokens and add HiDPI tray icons</li>
+          <li>ui: Add pure black dark mode toggle for AMOLED displays</li>
+          <li>daemon: Remove unused ringing helpers after in-place notification refactor</li>
+          <li>core: Use monotonic clock-seeded Networking service_version across reconnects</li>
+          <li>daemon,ipc: Replace incoming call notification in place on caller update</li>
+          <li>core: Recycle CAST channel after desktop mirror closes to restore call relay</li>
+          <li>proto,media,core: Fix cross-device call audio negotiation and relay cleanup</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.0.0" date="2026-12-20">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.0.0</url>
       <description>
