@@ -1,12 +1,15 @@
 //! Shared structured tracing logger (file + console + live sink + runtime level reload).
+use crate::LogEntryDto;
 use anyhow::{Context, Result, bail};
 use std::{
+    collections::VecDeque,
     fmt::Write as _,
     fs::{self, File, OpenOptions},
+    future::Future,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tracing::{
     Event, Subscriber,
@@ -219,6 +222,84 @@ pub fn set_level(level: &str) -> Result<String> {
     }
     tracing::info!(target: "app", level = normalized, "Log level updated");
     Ok(normalized.to_owned())
+}
+
+/// Bounded in-memory log ring paired with a batched live forwarding channel.
+#[derive(Clone)]
+pub struct LiveLogRelay {
+    ring: Arc<Mutex<VecDeque<LogEntryDto>>>,
+    rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<LogEntryDto>>>>,
+}
+
+impl LiveLogRelay {
+    /// Creates a bounded ring buffer and live `LogSink` tagged with `source` (e.g. `"daemon"`, `"ui"`).
+    pub fn new(source: &'static str, ring_cap: usize, channel_cap: usize) -> (Self, LogSink) {
+        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(ring_cap)));
+        let (tx, rx) = tokio::sync::mpsc::channel(channel_cap);
+        let ring_sink = ring.clone();
+        let sink: LogSink = Arc::new(move |rec: LogRecord| {
+            let entry = LogEntryDto {
+                ts_ms: rec.ts_ms,
+                level: rec.level,
+                source: source.to_owned(),
+                target: rec.target,
+                message: rec.message,
+            };
+            if let Ok(mut buf) = ring_sink.lock() {
+                if buf.len() >= ring_cap {
+                    buf.pop_front();
+                }
+                buf.push_back(entry.clone());
+            }
+            let _ = tx.try_send(entry);
+        });
+        (
+            Self {
+                ring,
+                rx: Arc::new(Mutex::new(Some(rx))),
+            },
+            sink,
+        )
+    }
+
+    /// Returns up to `limit` newest buffered log entries (`0` defaults to `500`, capped at `2000`).
+    pub fn recent(&self, limit: usize) -> Vec<LogEntryDto> {
+        let limit = if limit == 0 { 500 } else { limit.min(2000) };
+        let Ok(buf) = self.ring.lock() else {
+            return Vec::new();
+        };
+        let skip = buf.len().saturating_sub(limit);
+        buf.iter().skip(skip).cloned().collect()
+    }
+
+    /// Spawns a single background task flushing batches of up to 64 entries (or after 100ms quiet).
+    pub fn spawn_batcher<F, Fut>(&self, mut flush: F)
+    where
+        F: FnMut(Vec<LogEntryDto>) -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send,
+    {
+        let Some(mut rx) = self.rx.lock().ok().and_then(|mut slot| slot.take()) else {
+            return;
+        };
+        tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(64);
+            while let Some(first) = rx.recv().await {
+                batch.push(first);
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+                while batch.len() < 64 {
+                    match tokio::time::timeout_at(deadline, rx.recv()).await {
+                        Ok(Some(item)) => batch.push(item),
+                        Ok(None) => {
+                            flush(std::mem::take(&mut batch)).await;
+                            return;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                flush(std::mem::take(&mut batch)).await;
+            }
+        });
+    }
 }
 
 fn prune(directory: &Path, prefix: &str, keep: usize) {
