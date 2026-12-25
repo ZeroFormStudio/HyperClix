@@ -67,7 +67,7 @@ jobs:
               rank = {"patch": 1, "minor": 2, "major": 3}
 
               def escalate(level):
-                  nonlocal bump
+                  global bump
                   if bump is None or rank[level] > rank[bump]:
                       bump = level
 
