@@ -99,7 +99,7 @@ async fn main() -> Result<()> {
         .with_context(|| format!("failed to acquire Session D-Bus name {DAEMON_BUS_NAME}"))?;
 
     let log_daemon = daemon.clone();
-    log_relay.spawn_batcher(move |batch| {
+    tokio::spawn(log_relay.run_batcher(move |batch| {
         let log_daemon = log_daemon.clone();
         async move {
             if let Some(em) = log_daemon.emitter()
@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
                 let _ = HyperClixDaemon::logs_emitted(&em, &json).await;
             }
         }
-    });
+    }));
 
     if let Some(handle) = tray::HyperClixTray::spawn(daemon.clone()).await {
         daemon.state.lock().await.tray = Some(handle);

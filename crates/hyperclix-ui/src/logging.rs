@@ -28,15 +28,15 @@ pub(crate) fn init() {
 }
 
 pub(crate) fn attach_app(app: AppHandle) {
-    let Some(relay) = RELAY.get() else {
+    let Some(relay) = RELAY.get().cloned() else {
         return;
     };
-    relay.spawn_batcher(move |batch| {
+    tauri::async_runtime::spawn(relay.run_batcher(move |batch| {
         let app = app.clone();
         async move {
             let _ = app.emit(events::LOG_ENTRIES, &batch);
         }
-    });
+    }));
 }
 
 pub(crate) fn recent_entries() -> Vec<LogEntryDto> {
