@@ -691,23 +691,31 @@ impl HyperClixDaemon {
         st.shutdown_tx.send_replace(true);
     }
 
-    pub(crate) async fn emit_ui_action(&self, action: &str) {
+    pub(crate) async fn emit_ui_action(&self, action: &str, activation_token: &str) {
         if let Some(em) = self.emitter() {
-            let _ = Self::ui_action_requested(&em, action).await;
+            let _ = Self::ui_action_requested(&em, action, activation_token).await;
         }
     }
 
-    pub(crate) async fn launch_or_activate_ui(&self, action: &str) {
+    pub(crate) async fn launch_or_activate_ui(
+        &self,
+        action: &str,
+        activation_token: Option<&str>,
+    ) {
+        let token = activation_token.map(str::trim).filter(|t| !t.is_empty());
         if hyperclix_ipc::process::is_ui_running() {
-            self.emit_ui_action(action).await;
+            self.emit_ui_action(action, token.unwrap_or("")).await;
             return;
         }
         let arg = format!("--action={action}");
-        if let Err(err) = hyperclix_ipc::process::spawn_sibling("hyperclix-ui", &[&arg]) {
+        let envs: Vec<(&str, &str)> = token
+            .map(|t| vec![("XDG_ACTIVATION_TOKEN", t), ("DESKTOP_STARTUP_ID", t)])
+            .unwrap_or_default();
+        if let Err(err) = hyperclix_ipc::process::spawn_sibling("hyperclix-ui", &[&arg], &envs) {
             tracing::warn!(
                 "[hyperclixd] failed to launch hyperclix-ui: {err:#}; falling back to D-Bus signal"
             );
-            self.emit_ui_action(action).await;
+            self.emit_ui_action(action, token.unwrap_or("")).await;
         }
     }
 

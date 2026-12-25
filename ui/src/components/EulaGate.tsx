@@ -9,6 +9,25 @@ interface EulaGateProps {
   onAccept: (language: string) => void;
 }
 
+const EULA_SECTIONS = ['sec1', 'sec2', 'sec3', 'sec4'] as const;
+
+export function EulaClauses() {
+  const { t } = useI18n();
+
+  return (
+    <>
+      {EULA_SECTIONS.map((sec) => (
+        <section key={sec} className="space-y-1">
+          <h2 className="font-medium" style={{ color: 'var(--hc-text)' }}>
+            {t(`eula.${sec}.title`)}
+          </h2>
+          <p>{t(`eula.${sec}.body`)}</p>
+        </section>
+      ))}
+    </>
+  );
+}
+
 export function EulaGate({ onAccept }: EulaGateProps) {
   const { t, languagePref, setLanguagePref, availableLocales } = useI18n();
   const [checked, setChecked] = useState(false);
@@ -51,30 +70,7 @@ export function EulaGate({ onAccept }: EulaGateProps) {
             <p className="font-medium text-sm" style={{ color: 'var(--hc-text)' }}>
               {t('eula.intro')}
             </p>
-            <section className="space-y-1">
-              <h2 className="font-medium" style={{ color: 'var(--hc-text)' }}>
-                {t('eula.sec1.title')}
-              </h2>
-              <p>{t('eula.sec1.body')}</p>
-            </section>
-            <section className="space-y-1">
-              <h2 className="font-medium" style={{ color: 'var(--hc-text)' }}>
-                {t('eula.sec2.title')}
-              </h2>
-              <p>{t('eula.sec2.body')}</p>
-            </section>
-            <section className="space-y-1">
-              <h2 className="font-medium" style={{ color: 'var(--hc-text)' }}>
-                {t('eula.sec3.title')}
-              </h2>
-              <p>{t('eula.sec3.body')}</p>
-            </section>
-            <section className="space-y-1">
-              <h2 className="font-medium" style={{ color: 'var(--hc-text)' }}>
-                {t('eula.sec4.title')}
-              </h2>
-              <p>{t('eula.sec4.body')}</p>
-            </section>
+            <EulaClauses />
           </div>
 
           <div

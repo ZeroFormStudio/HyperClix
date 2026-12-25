@@ -30,16 +30,15 @@ unsafe extern "C" {
     ) -> *mut wl_display;
 }
 
-struct WaylandWindowHandles {
-    gtk_window: gtk::ApplicationWindow,
-    display_ptr: *mut wl_display,
-    surface_ptr: *mut wl_proxy,
+pub(crate) struct WaylandWindowHandles {
+    pub(crate) gtk_window: gtk::ApplicationWindow,
+    pub(crate) display_ptr: *mut wl_display,
+    pub(crate) surface_ptr: *mut wl_proxy,
 }
 
-fn main_wayland_handles(app: &AppHandle) -> Result<WaylandWindowHandles, String> {
-    let window = app
-        .get_webview_window("main")
-        .ok_or_else(|| "main window is not available".to_string())?;
+pub(crate) fn window_wayland_handles(
+    window: &tauri::WebviewWindow,
+) -> Result<WaylandWindowHandles, String> {
     let gtk_window = window
         .gtk_window()
         .map_err(|err| format!("GTK window unavailable: {err:#}"))?;
@@ -48,10 +47,10 @@ fn main_wayland_handles(app: &AppHandle) -> Result<WaylandWindowHandles, String>
     }
     let gdk_window = gtk_window
         .window()
-        .ok_or_else(|| "main window has no GDK surface".to_string())?;
+        .ok_or_else(|| "window has no GDK surface".to_string())?;
     let display = gdk_window.display();
     if !display.backend().is_wayland() {
-        return Err("background blur requires a Wayland session".into());
+        return Err("not running on a Wayland session".into());
     }
     let surface_ptr = unsafe { gdk_wayland_window_get_wl_surface(gdk_window.to_glib_none().0) };
     let display_ptr = unsafe { gdk_wayland_display_get_wl_display(display.to_glib_none().0) };
@@ -63,6 +62,13 @@ fn main_wayland_handles(app: &AppHandle) -> Result<WaylandWindowHandles, String>
         display_ptr,
         surface_ptr,
     })
+}
+
+fn main_wayland_handles(app: &AppHandle) -> Result<WaylandWindowHandles, String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window is not available".to_string())?;
+    window_wayland_handles(&window)
 }
 
 struct BlurState {

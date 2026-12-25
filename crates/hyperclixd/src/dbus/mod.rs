@@ -190,8 +190,8 @@ impl HyperClixDaemon {
         self.handle_check_environment().await
     }
 
-    async fn trigger_ui_action(&self, action: &str) -> fdo::Result<()> {
-        self.emit_ui_action(action).await;
+    async fn trigger_ui_action(&self, action: &str, activation_token: &str) -> fdo::Result<()> {
+        self.emit_ui_action(action, activation_token).await;
         Ok(())
     }
 
@@ -388,6 +388,7 @@ impl HyperClixDaemon {
     pub(crate) async fn ui_action_requested(
         em: &SignalEmitter<'_>,
         action: &str,
+        activation_token: &str,
     ) -> zbus::Result<()>;
 
     #[zbus(signal)]

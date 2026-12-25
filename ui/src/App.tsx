@@ -17,6 +17,7 @@ import { ClipboardView } from './views/ClipboardView';
 import { CameraView } from './views/CameraView';
 import { SettingsView } from './views/SettingsView';
 import { LogsView } from './views/LogsView';
+import { AboutView } from './views/AboutView';
 import { ViewerWindow } from './views/ViewerWindow';
 
 export function App() {
@@ -132,7 +133,7 @@ function ToastStack() {
               ui: versionInfo.ui_version,
               daemon: versionInfo.daemon_version
                 ? `v${versionInfo.daemon_version}`
-                : t('settings.daemonUnknown'),
+                : t('app.daemonUnknown'),
             })}
           </span>
           <div className="flex items-center gap-1.5 shrink-0">
@@ -335,9 +336,6 @@ function MainApp() {
           setDashboardMode('connect');
           void scan();
         }}
-        onQuickMirror={() => {
-          if (selectedDeviceId) void openDesktop(selectedDeviceId);
-        }}
       />
 
       {activeTab === 'dashboard' && <DashboardView />}
@@ -393,6 +391,8 @@ function MainApp() {
       {activeTab === 'settings' && <SettingsView />}
 
       {activeTab === 'logs' && <LogsTab />}
+
+      {activeTab === 'about' && <AboutView />}
 
       <QrLoginModal
         open={qrModalOpen}

@@ -2,6 +2,7 @@
 //!
 //! Communicates exclusively with `hyperclixd` over Session D-Bus (`hyperclix-ipc`)
 //! and plays live video/audio streams from `OwnedFd` via `hyperclix-media` + WebGL2.
+mod activation;
 mod blur;
 mod commands;
 mod config;
@@ -27,6 +28,7 @@ fn parse_action_arg() -> Option<String> {
 
 fn main() {
     let requested_action = parse_action_arg();
+    let startup_token = activation::take_env_activation_token();
     let Some(_instance_lock) = process::try_acquire_ui_lock() else {
         // Another HyperClix UI window is already open: signal it via hyperclixd and exit fast.
         let action = requested_action.unwrap_or_else(|| actions::SHOW.into());
@@ -36,7 +38,9 @@ fn main() {
         if let Ok(rt) = rt {
             rt.block_on(async {
                 if let Ok(client) = DaemonClient::connect().await {
-                    let _ = client.trigger_ui_action(&action).await;
+                    let _ = client
+                        .trigger_ui_action(&action, startup_token.as_deref().unwrap_or(""))
+                        .await;
                 }
             });
         }
@@ -73,7 +77,7 @@ fn main() {
             // Only open the main window on normal launch or explicit `show` action;
             // tray shortcuts like `open_desktop` open their target window directly.
             if startup_action.is_none() {
-                daemon::show_main_window(&handle);
+                daemon::show_main_window(&handle, startup_token.as_deref());
             }
 
             // Connect/spawn hyperclixd once via UiState (serialized with frontend commands).
@@ -83,7 +87,8 @@ fn main() {
                     Ok(client) => {
                         let _ = client.apply_settings(&startup_cfg.daemon_settings()).await;
                         if let Some(action) = startup_action {
-                            daemon::dispatch_ui_action(&handle, &action).await;
+                            daemon::dispatch_ui_action(&handle, &action, startup_token.as_deref())
+                                .await;
                             if handle.webview_windows().is_empty() {
                                 handle.exit(0);
                             }

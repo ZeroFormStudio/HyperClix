@@ -186,7 +186,7 @@ daemon_rpc! {
     unit   send_clipboard_text(device_id: &str, text: &str) -> () => "SendClipboardText";
     json   clipboard_history() -> Vec<ClipboardHistoryEntry> => "GetClipboardHistory";
     json   check_environment() -> EnvCheckDto => "CheckEnvironment";
-    unit   trigger_ui_action(action: &str) -> () => "TriggerUiAction";
+    unit   trigger_ui_action(action: &str, activation_token: &str) -> () => "TriggerUiAction";
     raw    get_received_dir() -> String => "GetReceivedDir";
     json   list_apps(device_id: &str) -> Vec<PhoneAppDto> => "ListApps";
     raw    send_files(device_id: &str, paths: Vec<String>) -> String => "SendFiles";

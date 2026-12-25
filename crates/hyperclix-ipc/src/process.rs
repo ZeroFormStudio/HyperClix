@@ -38,7 +38,7 @@ pub fn is_ui_running() -> bool {
 
 /// Locate a sibling HyperClix binary next to the current executable (falling back to `PATH`)
 /// and spawn it detached with async child reaping (no extra OS thread).
-pub fn spawn_sibling(bin_name: &str, args: &[&str]) -> Result<PathBuf> {
+pub fn spawn_sibling(bin_name: &str, args: &[&str], envs: &[(&str, &str)]) -> Result<PathBuf> {
     let bin = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.join(bin_name)))
@@ -47,6 +47,7 @@ pub fn spawn_sibling(bin_name: &str, args: &[&str]) -> Result<PathBuf> {
 
     let mut child = tokio::process::Command::new(&bin)
         .args(args)
+        .envs(envs.iter().copied())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

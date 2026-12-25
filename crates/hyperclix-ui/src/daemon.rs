@@ -34,7 +34,7 @@ pub(crate) async fn ensure_daemon() -> Result<DaemonClient> {
     }
 
     let bin =
-        process::spawn_sibling("hyperclixd", &[]).context("failed to spawn hyperclixd daemon")?;
+        process::spawn_sibling("hyperclixd", &[], &[]).context("failed to spawn hyperclixd daemon")?;
     tracing::info!("[ui] hyperclixd not online; spawned {}", bin.display());
 
     for _ in 0..30 {
@@ -185,8 +185,9 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &Arc<VideoServer>, signa
             }
         }
         signals::UI_ACTION_REQUESTED => {
-            if let Ok(action) = signal.body().deserialize::<String>() {
-                dispatch_ui_action(app, &action).await;
+            if let Ok((action, token)) = signal.body().deserialize::<(String, String)>() {
+                let token = (!token.trim().is_empty()).then_some(token.as_str());
+                dispatch_ui_action(app, &action, token).await;
             }
         }
         _ => {}
@@ -194,11 +195,9 @@ async fn dispatch_daemon_signal(app: &AppHandle, video: &Arc<VideoServer>, signa
 }
 
 /// Show and focus the main application window, creating it on demand if closed or deferred.
-pub(crate) fn show_main_window(app: &AppHandle) -> bool {
+pub(crate) fn show_main_window(app: &AppHandle, activation_token: Option<&str>) -> bool {
     if let Some(main_win) = app.get_webview_window("main") {
-        let _ = main_win.unminimize();
-        let _ = main_win.show();
-        let _ = main_win.set_focus();
+        crate::activation::present_window(app, &main_win, activation_token);
         return true;
     }
     let Some(win_cfg) = app.config().app.windows.first() else {
@@ -206,8 +205,7 @@ pub(crate) fn show_main_window(app: &AppHandle) -> bool {
     };
     match tauri::WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build()) {
         Ok(win) => {
-            let _ = win.show();
-            let _ = win.set_focus();
+            crate::activation::present_window(app, &win, activation_token);
             true
         }
         Err(err) => {
@@ -227,13 +225,17 @@ pub(crate) fn close_viewer_windows(app: &AppHandle, stream_ids: &[String]) {
 }
 
 /// Route a UI action without opening or raising the main window unless explicitly requested.
-pub(crate) async fn dispatch_ui_action(app: &AppHandle, action: &str) {
+pub(crate) async fn dispatch_ui_action(
+    app: &AppHandle,
+    action: &str,
+    activation_token: Option<&str>,
+) {
     if action == actions::SHOW {
-        show_main_window(app);
+        show_main_window(app, activation_token);
         return;
     }
     if let Some(device_id) = actions::parse_open_desktop(action) {
-        if let Err(err) = crate::commands::open_desktop(app, device_id).await {
+        if let Err(err) = crate::commands::open_desktop(app, device_id, activation_token).await {
             tracing::warn!("[ui] tray open_desktop({device_id}) failed: {err}");
             let _ = app.emit(
                 events::ERROR,

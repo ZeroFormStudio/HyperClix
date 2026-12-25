@@ -168,6 +168,7 @@ enum InvokedAction {
         daemon: HyperClixDaemon,
         device_id: String,
         controller: CallController,
+        activation_token: Option<String>,
     },
 }
 
@@ -297,6 +298,7 @@ impl<K: Eq + Hash + Clone> NotificationRegistry<K> {
                     daemon,
                     device_id,
                     controller,
+                    activation_token: entry.activation_token,
                 });
             }
             return None;
@@ -658,8 +660,16 @@ fn spawn_invoked_action(bus: Connection, invoked: InvokedAction, key: String) {
                 daemon,
                 device_id,
                 controller,
+                activation_token,
             } => {
-                handle_incoming_call_action(&daemon, &device_id, &controller, &key).await;
+                handle_incoming_call_action(
+                    &daemon,
+                    &device_id,
+                    &controller,
+                    &key,
+                    activation_token.as_deref(),
+                )
+                .await;
             }
         }
     });
@@ -1019,6 +1029,7 @@ async fn handle_incoming_call_action(
     device_id: &str,
     controller: &CallController,
     key: &str,
+    activation_token: Option<&str>,
 ) {
     match key {
         "answer" => {
@@ -1031,7 +1042,11 @@ async fn handle_incoming_call_action(
                 tracing::warn!("[hyperclixd] notification reject failed: {err:#}");
             }
         }
-        "default" => daemon.launch_or_activate_ui(actions::SHOW).await,
+        "default" => {
+            daemon
+                .launch_or_activate_ui(actions::SHOW, activation_token)
+                .await
+        }
         other => {
             tracing::debug!("[hyperclixd] ignoring unknown call notification action: {other}");
         }

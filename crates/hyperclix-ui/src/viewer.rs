@@ -181,8 +181,8 @@ pub(crate) async fn launch_viewer_window(
     bootstrap: ViewerBootstrap,
     window_key: &str,
     title: &str,
-    video_w: u32,
-    video_h: u32,
+    (video_w, video_h): (u32, u32),
+    activation_token: Option<&str>,
 ) -> Result<ViewerBootstrap, String> {
     let monitor = active_monitor_metrics(app, None);
     let (width, height) = compute_initial_window_size(video_w, video_h, monitor);
@@ -202,6 +202,7 @@ pub(crate) async fn launch_viewer_window(
             height,
             restored_pos,
             floating,
+            activation_token,
         },
     ) {
         video.close_stream(&bootstrap.stream_id).await;
@@ -339,6 +340,7 @@ struct ViewerWindowSpec<'a> {
     height: f64,
     restored_pos: Option<(f64, f64)>,
     floating: bool,
+    activation_token: Option<&'a str>,
 }
 
 fn spawn_viewer_window(
@@ -354,11 +356,11 @@ fn spawn_viewer_window(
         height,
         restored_pos,
         floating,
+        activation_token,
     } = spec;
     let label = format!("viewer-{stream_id}");
     if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.show();
-        let _ = existing.set_focus();
+        crate::activation::present_window(app, &existing, activation_token);
         return Ok(());
     }
     let url = WebviewUrl::App(PathBuf::from(format!(
@@ -397,6 +399,9 @@ fn spawn_viewer_window(
     let win = builder.build().map_err(|e| format!("{e:#}"))?;
     if let Some((x, y)) = restored_pos {
         let _ = win.set_position(Position::Logical(LogicalPosition::new(x, y)));
+    }
+    if activation_token.is_some() {
+        crate::activation::present_window(app, &win, activation_token);
     }
 
     let track_pos = position_persistence_supported();
