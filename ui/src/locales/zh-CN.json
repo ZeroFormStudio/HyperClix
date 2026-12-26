@@ -333,7 +333,6 @@
   "notify.rejectCall": "拒接",
   "calling.title": "跨设备通话",
   "calling.incoming": "来电振铃",
-  "calling.dialing": "正在拨号…",
   "calling.active": "通话中",
   "calling.holding": "通话保持",
   "calling.fromDevice": "来自 {device}",
@@ -346,10 +345,8 @@
   "calling.hold": "保持",
   "calling.unhold": "恢复",
   "calling.transferToPhone": "切回手机",
-  "calling.dialPlaceholder": "输入电话号码",
-  "calling.dialAction": "呼叫",
   "calling.autoEnableTitle": "自动开启跨设备通话",
-  "calling.autoEnableDesc": "通过局域网在 Linux 接听、流转与拨打手机通话（需在手机端开启通信共享 / 跨设备通话）",
+  "calling.autoEnableDesc": "通过局域网在 Linux 接听与流转手机通话（需在手机端开启通信共享 / 跨设备通话）",
   "calling.enabled": "通话已就绪",
   "calling.disabled": "通话已关闭"
 }

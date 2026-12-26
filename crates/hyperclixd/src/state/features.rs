@@ -558,7 +558,7 @@ impl HyperClixDaemon {
     }
 
     /// Hold any active voice calls on devices other than `except_device_id` so PipeWire
-    /// voice streams never overlap when answering, unholding, or dialing on another device.
+    /// voice streams never overlap when answering or unholding on another device.
     pub(crate) async fn hold_other_active_calls(&self, except_device_id: &str) {
         let others: Vec<(String, CallController)> = {
             let st = self.state.lock().await;
@@ -633,14 +633,12 @@ pub(crate) fn call_snapshot_to_dto(device_id: &str, call: &CallSnapshot) -> Acti
         host_device_name: call.host_device_name.clone(),
         phase: match call.phase {
             CallPhase::Ringing => "ringing",
-            CallPhase::Dialing => "dialing",
             CallPhase::Active => "active",
             CallPhase::Holding => "holding",
         }
         .into(),
         direction: match call.direction {
             CallDirection::Incoming => "incoming",
-            CallDirection::Outgoing => "outgoing",
             CallDirection::Transferred => "transferred",
         }
         .into(),

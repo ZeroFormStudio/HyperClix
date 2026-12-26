@@ -715,15 +715,9 @@ pub struct ActiveCallDto {
     pub number: String,
     pub contact_name: Option<String>,
     pub host_device_name: String,
-    #[cfg_attr(
-        feature = "ts-export",
-        ts(type = "'ringing' | 'dialing' | 'active' | 'holding'")
-    )]
+    #[cfg_attr(feature = "ts-export", ts(type = "'ringing' | 'active' | 'holding'"))]
     pub phase: String,
-    #[cfg_attr(
-        feature = "ts-export",
-        ts(type = "'incoming' | 'outgoing' | 'transferred'")
-    )]
+    #[cfg_attr(feature = "ts-export", ts(type = "'incoming' | 'transferred'"))]
     pub direction: String,
     #[cfg_attr(feature = "ts-export", ts(type = "number | null"))]
     pub connected_at_ms: Option<u64>,

@@ -2,15 +2,15 @@
 mod dist_audio;
 
 use crate::{
-    LinkKind, Result,
+    Result,
     common::epoch_ms,
     protocol::{
         messages::calling::{
             CallOperate, RelayCallInfoRequest, RelayCallStateIdleRequest, RelayCallStateRequest,
-            RelayDialRequest, RelayFrame, RelayOperateRequest, RelayReleaseRequest, RelayResponse,
-            RelayRingRequest, RelayTransferRequest, release_reason, telecom_state,
+            RelayFrame, RelayOperateRequest, RelayReleaseRequest, RelayResponse, RelayRingRequest,
+            RelayTransferRequest, release_reason, telecom_state,
         },
-        service::{CALL_RELAY_PC, CALL_RELAY_PHONE, TRUST_PAIR},
+        service::CALL_RELAY_PC,
     },
     session::{Channel, ChannelEvent, Session},
 };
@@ -32,7 +32,6 @@ use tokio::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallPhase {
     Ringing,
-    Dialing,
     Active,
     Holding,
 }
@@ -40,7 +39,6 @@ pub enum CallPhase {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallDirection {
     Incoming,
-    Outgoing,
     Transferred,
 }
 
@@ -107,7 +105,6 @@ impl CallController {
             run_dist_audio_server(audio_session, audio, mic_muted).await;
         });
         inner.tasks.lock().unwrap().extend([relay_task, audio_task]);
-        spawn_call_state_idle_cleanup(Arc::downgrade(&inner), "startup");
         tracing::info!("[calling] cross-device calling controller started");
         Ok(Self { inner })
     }
@@ -170,60 +167,6 @@ impl CallController {
         res
     }
 
-    /// Place an outgoing call from the PC through the connected phone's cellular network.
-    pub async fn dial(&self, raw_number: &str) -> Result<()> {
-        let number: String = raw_number
-            .chars()
-            .filter(|c| c.is_ascii_digit() || matches!(c, '+' | '*' | '#'))
-            .collect();
-        ensure!(!number.is_empty(), "phone number is empty");
-        ensure!(
-            self.current().is_none(),
-            "a cross-device call is already active"
-        );
-
-        let req = RelayDialRequest {
-            address: number.clone(),
-            request_device_id: self.inner.local_device_id(),
-            video_state: 0,
-        };
-        let method_id = self.inner.next_id();
-        let encoded = RelayFrame::request("dial", method_id, &req)?.encode();
-        tracing::info!("[calling] relayPhoneCall -> dial");
-
-        // Send `dial` on `relayPhoneCall`: the peer acknowledges it directly on that channel
-        // and does not return a `dial` response frame over an already-open `relayCall` channel.
-        let resp = self.inner.send_via_phone_channel(&encoded).await?;
-        if let Some(r) = resp.as_ref() {
-            ensure!(r.code == 200, "phone rejected relay request: {}", r.msg);
-        }
-        let host_device_name = resp
-            .and_then(|r| r.host_device_name)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.inner.session.peer_display_name());
-
-        self.inner.mic_muted.store(false, Ordering::Release);
-        self.inner.state_tx.send_modify(|slot| {
-            if let Some(call) = slot.as_mut() {
-                call.direction = CallDirection::Outgoing;
-                if call.host_device_name.is_empty() {
-                    call.host_device_name = host_device_name;
-                }
-            } else {
-                *slot = Some(CallSnapshot {
-                    number,
-                    contact_name: None,
-                    host_device_name,
-                    phase: CallPhase::Dialing,
-                    direction: CallDirection::Outgoing,
-                    connected_at_ms: None,
-                    mic_muted: false,
-                });
-            }
-        });
-        Ok(())
-    }
-
     pub fn set_mic_muted(&self, muted: bool) {
         tracing::info!("[calling] mic_muted={muted}");
         self.inner.mic_muted.store(muted, Ordering::Release);
@@ -267,37 +210,30 @@ impl CallController {
             .map(|_| ())
     }
 
-    async fn send_on_relay(&self, method_id: u32, text: &str) -> Result<Option<RelayResponse>> {
+    async fn send_on_relay(&self, method_id: u32, text: &str) -> Result<RelayResponse> {
         let existing = self.inner.relay_channel.lock().await.clone();
-        if let Some(channel) = existing
-            && !channel.is_closed()
-        {
-            let (tx, rx) = oneshot::channel();
-            self.inner.pending.lock().await.insert(method_id, tx);
-            if let Err(err) = channel.send(text.as_bytes()).await {
+        let Some(channel) = existing.filter(|c| !c.is_closed()) else {
+            anyhow::bail!("relayCall channel is not open");
+        };
+        let (tx, rx) = oneshot::channel();
+        self.inner.pending.lock().await.insert(method_id, tx);
+        if let Err(err) = channel.send(text.as_bytes()).await {
+            self.inner.pending.lock().await.remove(&method_id);
+            return Err(err);
+        }
+        let resp = match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => anyhow::bail!("relayCall channel closed before phone replied"),
+            Err(_) => {
                 self.inner.pending.lock().await.remove(&method_id);
-                return Err(err);
+                anyhow::bail!("timed out waiting for phone relay response");
             }
-            let resp = match tokio::time::timeout(Duration::from_secs(10), rx).await {
-                Ok(Ok(resp)) => resp,
-                Ok(Err(_)) => anyhow::bail!("relayCall channel closed before phone replied"),
-                Err(_) => {
-                    self.inner.pending.lock().await.remove(&method_id);
-                    anyhow::bail!("timed out waiting for phone relay response");
-                }
-            };
-            ensure!(
-                resp.code == 200,
-                "phone rejected relay request: {}",
-                resp.msg
-            );
-            return Ok(Some(resp));
-        }
-        tracing::info!("[calling] relayCall not open; falling back to relayPhoneCall");
-        let resp = self.inner.send_via_phone_channel(text).await?;
-        if let Some(r) = resp.as_ref() {
-            ensure!(r.code == 200, "phone rejected relay request: {}", r.msg);
-        }
+        };
+        ensure!(
+            resp.code == 200,
+            "phone rejected relay request: {}",
+            resp.msg
+        );
         Ok(resp)
     }
 
@@ -307,32 +243,6 @@ impl CallController {
 }
 
 impl Inner {
-    async fn send_via_phone_channel(&self, encoded: &str) -> Result<Option<RelayResponse>> {
-        let ch = self
-            .session
-            .open_channel(CALL_RELAY_PHONE, TRUST_PAIR, self.session.sdk_platform())
-            .await
-            .context("open phone relayPhoneCall channel")?;
-        let mut rx = ch.subscribe();
-        ch.send(encoded.as_bytes()).await?;
-        let reply = tokio::time::timeout(Duration::from_secs(10), async {
-            match rx.recv().await? {
-                ChannelEvent::Data(data) => Ok::<Vec<u8>, anyhow::Error>(data),
-                ChannelEvent::Closed(reason) => {
-                    anyhow::bail!("relayPhoneCall closed before reply: {reason}");
-                }
-            }
-        })
-        .await
-        .context("timed out waiting for phone relay response")??;
-        let _ = ch.close().await;
-        tracing::debug!("[calling] relayPhoneCall reply ({} B)", reply.len());
-        Ok(std::str::from_utf8(&reply)
-            .ok()
-            .and_then(|text| RelayFrame::decode(text).ok())
-            .and_then(|frame| serde_json::from_str::<RelayResponse>(&frame.payload_json).ok()))
-    }
-
     fn local_device_id(&self) -> String {
         self.session.account().short_id()
     }
@@ -341,41 +251,6 @@ impl Inner {
         let n = self.next_method_id.fetch_add(1, Ordering::Relaxed);
         10_000 + (n % 45_000)
     }
-}
-
-/// Send `relay://call_state_idle` over `relayPhoneCall` to release any residual peer-side
-/// receive-role audio service binding left behind after an outgoing `dial` or prior session.
-fn spawn_call_state_idle_cleanup(weak: Weak<Inner>, reason: &'static str) {
-    tokio::spawn(async move {
-        let Some(inner) = weak.upgrade() else {
-            return;
-        };
-        if !matches!(
-            inner.session.link_kind(),
-            Some(LinkKind::Lan | LinkKind::Direct)
-        ) {
-            return;
-        }
-        if inner.state_tx.borrow().is_some() {
-            return;
-        }
-        let req = RelayCallStateIdleRequest {
-            address: "tel".to_owned(),
-            request_device_id: inner.local_device_id(),
-            call_state: "IDLE".to_owned(),
-        };
-        let encoded = match RelayFrame::request("call_state_idle", inner.next_id(), &req) {
-            Ok(frame) => frame.encode(),
-            Err(err) => {
-                tracing::debug!("[calling] failed to encode call_state_idle ({reason}): {err:#}");
-                return;
-            }
-        };
-        tracing::info!("[calling] relayPhoneCall -> call_state_idle ({reason})");
-        if let Err(err) = inner.send_via_phone_channel(&encoded).await {
-            tracing::debug!("[calling] call_state_idle ({reason}) skipped/failed: {err:#}");
-        }
-    });
 }
 
 async fn run_relay_server(weak: Weak<Inner>) {
@@ -457,10 +332,7 @@ async fn on_relay_channel_closed(inner: &Arc<Inner>, closed_id: u32) {
 async fn clear_call_inner(inner: &Arc<Inner>) {
     inner.audio.lock().await.stop_all();
     inner.mic_muted.store(false, Ordering::Release);
-    let prev = inner.state_tx.send_replace(None);
-    if prev.is_some_and(|call| call.direction == CallDirection::Outgoing) {
-        spawn_call_state_idle_cleanup(Arc::downgrade(inner), "outgoing call ended");
-    }
+    inner.state_tx.send_replace(None);
 }
 
 async fn handle_relay_data(inner: &Arc<Inner>, channel: &Channel, data: &[u8]) -> bool {
@@ -616,11 +488,8 @@ async fn dispatch_request(inner: &Arc<Inner>, frame: &RelayFrame) -> String {
 
 fn next_call_phase(current: Option<CallPhase>, call_state: i32) -> Option<CallPhase> {
     match call_state {
-        telecom_state::INITIALIZING | telecom_state::NEW => {
-            Some(current.unwrap_or(CallPhase::Dialing))
-        }
+        telecom_state::INITIALIZING | telecom_state::NEW => current,
         telecom_state::RINGING => Some(CallPhase::Ringing),
-        telecom_state::DIALING => Some(CallPhase::Dialing),
         telecom_state::ACTIVE => Some(CallPhase::Active),
         telecom_state::HOLDING => Some(CallPhase::Holding),
         _ => None,
@@ -646,19 +515,14 @@ async fn apply_call_state(inner: &Arc<Inner>, req: RelayCallStateRequest) {
             if next_phase == CallPhase::Active && call.connected_at_ms.is_none() {
                 call.connected_at_ms = Some(epoch_ms());
             }
-        } else {
-            let direction = if next_phase == CallPhase::Dialing {
-                CallDirection::Outgoing
-            } else {
-                CallDirection::Incoming
-            };
+        } else if next_phase == CallPhase::Ringing {
             *slot = Some(CallSnapshot {
                 number: req.address,
                 contact_name: None,
                 host_device_name: inner.session.peer_display_name(),
-                phase: next_phase,
-                direction,
-                connected_at_ms: (next_phase == CallPhase::Active).then(epoch_ms),
+                phase: CallPhase::Ringing,
+                direction: CallDirection::Incoming,
+                connected_at_ms: None,
                 mic_muted: inner.mic_muted.load(Ordering::Acquire),
             });
         }
@@ -671,14 +535,8 @@ mod tests {
 
     #[test]
     fn next_call_phase_maps_telecom_states_without_premature_active() {
-        assert_eq!(
-            next_call_phase(None, telecom_state::INITIALIZING),
-            Some(CallPhase::Dialing)
-        );
-        assert_eq!(
-            next_call_phase(None, telecom_state::NEW),
-            Some(CallPhase::Dialing)
-        );
+        assert_eq!(next_call_phase(None, telecom_state::INITIALIZING), None);
+        assert_eq!(next_call_phase(None, telecom_state::NEW), None);
         assert_eq!(
             next_call_phase(Some(CallPhase::Ringing), telecom_state::NEW),
             Some(CallPhase::Ringing)
@@ -688,17 +546,13 @@ mod tests {
             Some(CallPhase::Ringing)
         );
         assert_eq!(
-            next_call_phase(None, telecom_state::DIALING),
-            Some(CallPhase::Dialing)
-        );
-        assert_eq!(
-            next_call_phase(Some(CallPhase::Dialing), telecom_state::ACTIVE),
+            next_call_phase(Some(CallPhase::Ringing), telecom_state::ACTIVE),
             Some(CallPhase::Active)
         );
         assert_eq!(
             next_call_phase(Some(CallPhase::Active), telecom_state::HOLDING),
             Some(CallPhase::Holding)
         );
-        assert_eq!(next_call_phase(Some(CallPhase::Dialing), 99), None);
+        assert_eq!(next_call_phase(Some(CallPhase::Active), 99), None);
     }
 }

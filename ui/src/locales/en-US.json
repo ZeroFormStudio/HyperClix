@@ -333,7 +333,6 @@
   "notify.rejectCall": "Decline",
   "calling.title": "Cross-Device Calling",
   "calling.incoming": "Incoming Call",
-  "calling.dialing": "Dialing…",
   "calling.active": "In Call",
   "calling.holding": "On Hold",
   "calling.fromDevice": "via {device}",
@@ -346,10 +345,8 @@
   "calling.hold": "Hold",
   "calling.unhold": "Resume",
   "calling.transferToPhone": "Switch to Phone",
-  "calling.dialPlaceholder": "Enter phone number",
-  "calling.dialAction": "Call",
   "calling.autoEnableTitle": "Auto-enable Cross-Device Calling",
-  "calling.autoEnableDesc": "Answer, hand off, and place phone calls from Linux over LAN (enable Call Relay on your phone)",
+  "calling.autoEnableDesc": "Answer and hand off phone calls from Linux over LAN (enable Call Relay on your phone)",
   "calling.enabled": "Calling Ready",
   "calling.disabled": "Calling Off"
 }

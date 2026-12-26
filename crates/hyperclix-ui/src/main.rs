@@ -172,7 +172,6 @@ fn main() {
             commands::silence_call,
             commands::set_call_mic_muted,
             commands::transfer_call_to_phone,
-            commands::dial_number,
             commands::open_desktop_viewer,
             commands::attach_screen_viewer,
             commands::open_app_viewer,

@@ -37,7 +37,6 @@ pub mod service {
     pub const PC_MISHARE_BASIC: &str = "pcmanager:miShareBasic";
     pub const PC_MISHARE_TRANSFER: &str = "pcmanager:miLyraShareTransfer";
     pub const CALL_RELAY_PC: &str = "com.windows.phone:relayCall";
-    pub const CALL_RELAY_PHONE: &str = "com.android.phone:relayPhoneCall";
     pub const DIST_AUDIO: &str = "com.miui.audiomonitor:DistAudioService";
 
     pub const TRUST_PAIR: u32 = 16;

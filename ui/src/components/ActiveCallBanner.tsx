@@ -38,11 +38,9 @@ function CallBannerCard({ call, nowMs }: { call: ActiveCallDto; nowMs: number })
   const phaseLabel =
     call.phase === 'ringing'
       ? t('calling.incoming')
-      : call.phase === 'dialing'
-        ? t('calling.dialing')
-        : call.phase === 'holding'
-          ? t('calling.holding')
-          : t('calling.active');
+      : call.phase === 'holding'
+        ? t('calling.holding')
+        : t('calling.active');
   const title = call.contact_name || call.number;
   const devId = call.device_id;
 

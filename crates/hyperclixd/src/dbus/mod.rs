@@ -353,12 +353,6 @@ impl HyperClixDaemon {
             .map_err(dbus_err)
     }
 
-    async fn dial_number(&self, device_id: &str, number: &str) -> fdo::Result<()> {
-        let ctrl = self.require_calling(device_id).await?;
-        self.hold_other_active_calls(device_id).await;
-        ctrl.dial(number).await.map_err(dbus_err)
-    }
-
     #[zbus(signal)]
     pub(crate) async fn sessions_changed(
         em: &SignalEmitter<'_>,

@@ -109,7 +109,6 @@ interface AppStore {
   applySessionsUpdate: (list: SessionSummary[]) => void;
   applyCallSignal: (signal: CallStateSignalDto) => void;
   toggleCalling: (deviceId: string, enabled: boolean) => void;
-  dialNumber: (deviceId: string, number: string) => Promise<void>;
   answerCall: (deviceId: string) => void;
   rejectCall: (deviceId: string) => void;
   hangupCall: (deviceId: string) => void;
@@ -397,10 +396,6 @@ export const useAppStore = create<AppStore>((set, get) => {
 
     toggleCalling: (deviceId, enabled) => {
       void runAction(() => api.setCallingEnabled(deviceId, enabled));
-    },
-
-    dialNumber: async (deviceId, number) => {
-      await runAction(() => api.dialNumber(deviceId, number));
     },
 
     answerCall: (deviceId) => {

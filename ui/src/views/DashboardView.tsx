@@ -36,7 +36,6 @@ export function DashboardView() {
     connectingTargets,
     receivedDir,
     relayByDevice,
-    callsByDevice,
     clipboardHistory,
   } = useAppStore(
     useShallow((s) => ({
@@ -54,7 +53,6 @@ export function DashboardView() {
       connectingTargets: s.connectingTargets,
       receivedDir: s.receivedDir,
       relayByDevice: s.relayByDevice,
-      callsByDevice: s.callsByDevice,
       clipboardHistory: s.clipboardHistory,
     })),
   );
@@ -79,7 +77,6 @@ export function DashboardView() {
     openRelay,
     toggleClipboard,
     toggleCalling,
-    dialNumber,
     sendFiles,
     openReceivedDir,
     setQrModalOpen,
@@ -205,7 +202,6 @@ export function DashboardView() {
   // Focused device overview
   const devId = activeSession.device_id;
   const relayState = relayByDevice[devId] ?? emptyRelayState(devId);
-  const activeCall = callsByDevice[devId] ?? null;
   const upgrading = Boolean(connectingTargets[`upgrade:${devId}`]);
   const canUpgradeP2p =
     activeSession.link_kind === 'Lan' && isPcProfile && Boolean(selectedWifi);
@@ -296,9 +292,7 @@ export function DashboardView() {
           <CallQuickCard
             key={devId}
             callingEnabled={activeSession.calling_enabled}
-            hasActiveCall={Boolean(activeCall)}
             onToggleCalling={(enabled) => toggleCalling(devId, enabled)}
-            onDial={(num) => dialNumber(devId, num)}
           />
         )}
 

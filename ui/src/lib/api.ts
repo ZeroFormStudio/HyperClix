@@ -152,8 +152,6 @@ export const api = {
     invoke<void>('set_call_mic_muted', { deviceId, muted }),
   transferCallToPhone: (deviceId: string) =>
     invoke<void>('transfer_call_to_phone', { deviceId }),
-  dialNumber: (deviceId: string, number: string) =>
-    invoke<void>('dial_number', { deviceId, number }),
 
   openDesktopViewer: (deviceId: string) =>
     invoke<ViewerBootstrap>('open_desktop_viewer', { deviceId }),

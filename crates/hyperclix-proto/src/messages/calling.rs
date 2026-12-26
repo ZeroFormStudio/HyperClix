@@ -12,7 +12,6 @@ pub mod telecom_state {
     pub const INITIALIZING: i32 = 0;
     pub const NEW: i32 = 1;
     pub const RINGING: i32 = 2;
-    pub const DIALING: i32 = 3;
     pub const ACTIVE: i32 = 4;
     pub const HOLDING: i32 = 5;
     pub const DISCONNECTED: i32 = 6;
@@ -179,14 +178,6 @@ pub struct RelayReleaseRequest {
     pub address: String,
     pub request_device_id: String,
     pub release_type: i32,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RelayDialRequest {
-    pub address: String,
-    pub request_device_id: String,
-    pub video_state: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -211,5 +211,4 @@ daemon_rpc! {
     unit   silence_call(device_id: &str) -> () => "SilenceCall";
     unit   set_call_mic_muted(device_id: &str, muted: bool) -> () => "SetCallMicMuted";
     unit   transfer_call_to_phone(device_id: &str) -> () => "TransferCallToPhone";
-    unit   dial_number(device_id: &str, number: &str) -> () => "DialNumber";
 }

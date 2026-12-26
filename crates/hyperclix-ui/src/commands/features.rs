@@ -24,7 +24,6 @@ daemon_cmd! {
     silence_call(device_id: String) -> () => silence_call(&device_id);
     set_call_mic_muted(device_id: String, muted: bool) -> () => set_call_mic_muted(&device_id, muted);
     transfer_call_to_phone(device_id: String) -> () => transfer_call_to_phone(&device_id);
-    dial_number(device_id: String, number: String) -> () => dial_number(&device_id, &number);
 }
 
 #[tauri::command]
