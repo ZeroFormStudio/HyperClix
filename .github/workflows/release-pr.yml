@@ -17,6 +17,11 @@ jobs:
   plan:
     name: Plan SemVer Release or Tag Merged Release
     runs-on: ubuntu-latest
+    env:
+      GIT_AUTHOR_NAME: github-actions[bot]
+      GIT_AUTHOR_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+      GIT_COMMITTER_NAME: github-actions[bot]
+      GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
     outputs:
       publish_tag: ${{ steps.decide.outputs.publish_tag }}
     steps:
@@ -118,8 +123,6 @@ jobs:
           TAG: ${{ steps.decide.outputs.publish_tag }}
         run: |
           set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -a "$TAG" -m "HyperClix ${TAG}"
           git push origin "$TAG"
 
@@ -207,8 +210,6 @@ jobs:
 
           cargo metadata --format-version 1 >/dev/null
 
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B release/next
           git add Cargo.toml Cargo.lock packaging/aur/hyperclix/PKGBUILD packaging/xyz.zeroform.HyperClix.metainfo.xml
           git commit -m "chore(release): release ${NEXT_TAG}"

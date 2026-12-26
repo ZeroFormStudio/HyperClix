@@ -1,0 +1,17 @@
+name: Build frontend
+description: Set up pnpm and Node.js, install locked UI dependencies, and build ui/dist.
+
+runs:
+  using: composite
+  steps:
+    - uses: pnpm/action-setup@v6
+      with:
+        version: 10
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        cache: pnpm
+        cache-dependency-path: ui/pnpm-lock.yaml
+    - name: Install UI dependencies and build
+      shell: bash
+      run: pnpm --dir ui install --frozen-lockfile && pnpm --dir ui build
