@@ -174,6 +174,16 @@ flatpak install --user hyperclix-*-linux-*.flatpak
 flatpak run xyz.zeroform.HyperClix
 ```
 
+### 故障排查：NVIDIA 驱动下窗口不可见或闪烁
+
+在 NVIDIA 闭源驱动上，WebKitGTK 透明窗口可能合成失败（`Failed to create GBM buffer ... Invalid argument`；窗口完全透明不可见或闪烁）。HyperClix 在 X11 会话已自动使用不透明主窗口；Wayland 会话可通过以下方式关闭半透明外壳：
+
+```sh
+HYPERCLIX_OPAQUE_WINDOW=1 ./run.sh
+# Flatpak：
+flatpak run --env=HYPERCLIX_OPAQUE_WINDOW=1 xyz.zeroform.HyperClix
+```
+
 ---
 
 ## 交流与联系

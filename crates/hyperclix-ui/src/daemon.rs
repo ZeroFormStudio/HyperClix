@@ -203,7 +203,18 @@ pub(crate) fn show_main_window(app: &AppHandle, activation_token: Option<&str>) 
     let Some(win_cfg) = app.config().app.windows.first() else {
         return false;
     };
-    match tauri::WebviewWindowBuilder::from_config(app, win_cfg).and_then(|b| b.build()) {
+    // Window transparency only serves the Wayland translucent shell + `ext-background-effect-v1`
+    // blur (`background_blur`). On X11 nothing consumes it, and it trips WebKitGTK GBM buffer
+    // allocation failures on NVIDIA proprietary drivers, so build the window opaque there.
+    let builder = match tauri::WebviewWindowBuilder::from_config(app, win_cfg) {
+        Ok(builder) if crate::viewer::is_wayland_session() && !opaque_window_forced() => builder,
+        Ok(builder) => builder.transparent(false),
+        Err(err) => {
+            tracing::error!("[ui] failed to configure main window: {err:#}");
+            return false;
+        }
+    };
+    match builder.build() {
         Ok(win) => {
             crate::activation::present_window(app, &win, activation_token);
             true
@@ -213,6 +224,19 @@ pub(crate) fn show_main_window(app: &AppHandle, activation_token: Option<&str>) 
             false
         }
     }
+}
+
+/// `HYPERCLIX_OPAQUE_WINDOW=1` forces an opaque main window even on Wayland, working around
+/// WebKitGTK transparent-surface compositing failures (e.g. NVIDIA proprietary driver).
+fn opaque_window_forced() -> bool {
+    matches!(
+        std::env::var("HYPERCLIX_OPAQUE_WINDOW")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str(),
+        "1" | "true"
+    )
 }
 
 pub(crate) fn close_viewer_windows(app: &AppHandle, stream_ids: &[String]) {

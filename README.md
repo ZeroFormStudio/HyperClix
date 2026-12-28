@@ -176,6 +176,16 @@ flatpak install --user hyperclix-*-linux-*.flatpak
 flatpak run xyz.zeroform.HyperClix
 ```
 
+### Troubleshooting: Invisible or Flickering Window on NVIDIA
+
+WebKitGTK transparent windows can fail to composite on NVIDIA proprietary drivers (`Failed to create GBM buffer ... Invalid argument`; the window stays invisible or flickers). HyperClix already builds the main window opaque on X11; on Wayland, opt out of the translucent shell via:
+
+```sh
+HYPERCLIX_OPAQUE_WINDOW=1 ./run.sh
+# Flatpak:
+flatpak run --env=HYPERCLIX_OPAQUE_WINDOW=1 xyz.zeroform.HyperClix
+```
+
 ---
 
 ## Community & Contact

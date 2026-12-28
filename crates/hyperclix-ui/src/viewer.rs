@@ -469,10 +469,17 @@ pub(crate) fn position_persistence_supported() -> bool {
     }
 }
 
-#[cfg(target_os = "linux")]
-fn is_wayland_session() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && std::env::var("GDK_BACKEND").ok().as_deref() != Some("x11")
+/// Whether the GTK/GDK backend of this process is Wayland.
+pub(crate) fn is_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var_os("WAYLAND_DISPLAY").is_some()
+            && std::env::var("GDK_BACKEND").ok().as_deref() != Some("x11")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 pub(crate) fn fit_window_aspect(
