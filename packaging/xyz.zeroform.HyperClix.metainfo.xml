@@ -85,6 +85,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.1.1" date="2026-12-28">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.1.1</url>
+      <description>
+        <ul>
+          <li>ui: Build opaque main window outside Wayland to avoid NVIDIA WebKitGTK failures</li>
+          <li>calling,proto,ipc,ui: Remove unsupported PC dialing to align with PC capabilities</li>
+          <li>Deduplicate workflows with composite actions and shared UI artifact</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-25">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.1.0</url>
       <description>
