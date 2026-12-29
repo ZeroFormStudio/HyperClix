@@ -226,17 +226,32 @@ export function useViewerInput({
     if (!isScreen) return;
     const pos = toPhonePoint(e.clientX, e.clientY, false);
     if (!pos) return;
+    const isVertical = Math.abs(e.deltaY) >= Math.abs(e.deltaX);
+    const rawDelta = isVertical ? e.deltaY : e.deltaX;
+    if (rawDelta === 0) return;
     e.preventDefault();
     const flags = buildModifierFlags(buttonsRef.current, e);
-    const action =
-      Math.abs(e.deltaY) >= Math.abs(e.deltaX)
-        ? e.deltaY < 0
-          ? MOUSE_WHEEL_FORWARD
-          : MOUSE_WHEEL_BACKWARD
-        : e.deltaX < 0
-          ? MOUSE_WHEEL_LEFT
-          : MOUSE_WHEEL_RIGHT;
-    void api.sendScreenMouse(streamId, action, flags, pos.x, pos.y, 1).catch(() => {});
+    const action = isVertical
+      ? e.deltaY < 0
+        ? MOUSE_WHEEL_FORWARD
+        : MOUSE_WHEEL_BACKWARD
+      : e.deltaX < 0
+        ? MOUSE_WHEEL_LEFT
+        : MOUSE_WHEEL_RIGHT;
+    // HyperOS MouseInputMsg.scroll uses Win32-like fine units (120 ≈ 0.4 cm on screen;
+    // sending 1 moves only ~1/120 notch). Normalize DOM deltaMode to pixels and scale
+    // so a standard 100–120 px wheel tick sends ~300–360 (~1.0–1.2 cm).
+    const unitPx =
+      e.deltaMode === 1 /* DOM_DELTA_LINE */
+        ? 40
+        : e.deltaMode === 2 /* DOM_DELTA_PAGE */
+          ? 800
+          : 1;
+    const scroll = Math.max(
+      1,
+      Math.min(1200, Math.round(Math.abs(rawDelta * unitPx) * 3)),
+    );
+    void api.sendScreenMouse(streamId, action, flags, pos.x, pos.y, scroll).catch(() => {});
   };
 
   const forwardKey = (e: ReactKeyboardEvent<HTMLInputElement>, down: boolean) => {
