@@ -9,17 +9,20 @@ description = "Sandboxed non-root Wi-Fi Direct GC helper daemon for HyperClix (h
 
 [dependencies]
 hyperclix-ipc.workspace = true
+aes = "0.8"
 anyhow.workspace = true
 clap.workspace = true
 dhcproto.workspace = true
 etherparse.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+hmac = "0.12"
 libc.workspace = true
 rand.workspace = true
 rtnetlink.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
 tokio.workspace = true
 uuid.workspace = true
 zbus.workspace = true

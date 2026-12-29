@@ -150,6 +150,28 @@ impl WifiCapabilities {
         }
     }
 
+    pub fn p2p_gc_for_hardware(info: &crate::WifiConcurrencyInfo) -> Self {
+        let mut flags = Self::SUPPORT_P2P | Self::SUPPORT_GC | Self::SUPPORT_P2P_STATION_COEXIST;
+        let is_p2pcl = info.max_managed_concurrent < 2 && info.supports_concurrent_p2p;
+        let advertise_go = match std::env::var("HYPERCLIX_P2P_ADVERTISE_GO").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => is_p2pcl,
+        };
+        let disable_5g = match std::env::var("HYPERCLIX_P2P_NO_5G").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => is_p2pcl && info.five_ghz_no_ir,
+        };
+        if !disable_5g {
+            flags |= Self::SUPPORT_BAND_5G;
+        }
+        if advertise_go {
+            flags |= Self::SUPPORT_GO;
+        }
+        Self { flags }
+    }
+
     /// Reports whether these capability flags permit the P2P GC role.
     pub(crate) const fn supports_gc(self) -> bool {
         let has_gc = (self.flags & Self::SUPPORT_GC) != 0;
@@ -221,13 +243,27 @@ impl UpgradeClient {
             "wireless interface {station} does not exist or is not an 802.11 device"
         );
         let address = p2p_device_address(&station).await?;
+        let probe_station = station.clone();
+        let info =
+            tokio::task::spawn_blocking(move || crate::probe_wifi_concurrency(&[probe_station]))
+                .await
+                .unwrap_or_else(|_| crate::WifiConcurrencyInfo {
+                    max_managed_concurrent: 1,
+                    max_channels: 1,
+                    supports_concurrent_p2p: false,
+                    five_ghz_no_ir: false,
+                    detail: String::new(),
+                });
+        let capabilities = WifiCapabilities::p2p_gc_for_hardware(&info);
         tracing::info!(
-            "[direct] Linux P2P GC client prepared: station={station} p2p_addr={address}"
+            "[direct] Linux P2P GC client prepared: station={station} p2p_addr={address} caps=0x{:08x} five_ghz_no_ir={}",
+            capabilities.flags,
+            info.five_ghz_no_ir
         );
         Ok(Self {
             station,
             address,
-            capabilities: WifiCapabilities::p2p_gc(),
+            capabilities,
         })
     }
 

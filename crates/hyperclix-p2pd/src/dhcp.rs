@@ -50,7 +50,7 @@ pub(crate) fn dhcpv4_acquire(vif: &str, mac: [u8; 6], timeout: Duration) -> Resu
 
     let rcv_timeout = libc::timeval {
         tv_sec: 0,
-        tv_usec: 300_000,
+        tv_usec: 80_000,
     };
     unsafe {
         libc::setsockopt(
@@ -128,6 +128,7 @@ fn dhcp_exchange(
 ) -> Result<DhcpReply> {
     let mut buf = [0u8; 2048];
     let mut next_send = Instant::now();
+    let mut retry_ms = 100u64;
     while Instant::now() < deadline {
         if Instant::now() >= next_send {
             let sent = unsafe {
@@ -145,7 +146,8 @@ fn dhcp_exchange(
                 "failed to send DHCPv4 request: {}",
                 io::Error::last_os_error()
             );
-            next_send = Instant::now() + Duration::from_millis(1200);
+            next_send = Instant::now() + Duration::from_millis(retry_ms);
+            retry_ms = (retry_ms + 100).min(300);
         }
         let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
         if n < 0 {
