@@ -34,9 +34,19 @@ pub(super) fn wfd_capabilities(
         Some(feed) => camera_wfd_video_formats(feed.width, feed.height),
         None => "28 00 03 1f 00000020 00000000 00000000 00 0000 0000 00 none none",
     };
+    let mirror_lpcm =
+        camera.is_none() && std::env::var_os("HYPERCLIX_MIRROR_LPCM").is_none_or(|v| v != "0");
+    let (audio_codecs, audio_codecs_v2) = if mirror_lpcm {
+        (
+            "LPCM 00000002 00, AAC 00000001 00".to_string(),
+            "2 2 0 0".into(),
+        )
+    } else {
+        ("AAC 00000001 00".to_string(), "0 2 0 0".into())
+    };
     let mut caps = BTreeMap::from([
-        ("wfd_audio_codecs", "AAC 00000001 00".to_string()),
-        ("wfd_audio_codecs_v2", "0 2 0 0".into()),
+        ("wfd_audio_codecs", audio_codecs),
+        ("wfd_audio_codecs_v2", audio_codecs_v2),
         ("wfd_video_formats", video_formats.into()),
         (
             "wfd_client_rtp_ports",
@@ -355,9 +365,12 @@ impl RtspState {
                 for line in message.body.lines() {
                     let name = line.split(':').next().unwrap_or("").trim();
                     if let Some(value) = self.caps.get(name) {
-                        if name == "wfd_video_formats" {
+                        if matches!(
+                            name,
+                            "wfd_video_formats" | "wfd_audio_codecs" | "wfd_audio_codecs_v2"
+                        ) {
                             tracing::info!(
-                                "[media={:p}] RTSP GET_PARAMETER reply wfd_video_formats={value}",
+                                "[media={:p}] RTSP GET_PARAMETER reply {name}={value}",
                                 Arc::as_ptr(&self.control)
                             );
                         }
@@ -375,6 +388,18 @@ impl RtspState {
                 if let Some(fmt) = values.get("wfd_video_formats") {
                     tracing::info!(
                         "[media={:p}] RTSP SET_PARAMETER wfd_video_formats={fmt}",
+                        Arc::as_ptr(&self.control)
+                    );
+                }
+                if let Some(ac) = values.get("wfd_audio_codecs") {
+                    tracing::info!(
+                        "[media={:p}] RTSP SET_PARAMETER wfd_audio_codecs={ac}",
+                        Arc::as_ptr(&self.control)
+                    );
+                }
+                if let Some(ac2) = values.get("wfd_audio_codecs_v2") {
+                    tracing::info!(
+                        "[media={:p}] RTSP SET_PARAMETER wfd_audio_codecs_v2={ac2}",
                         Arc::as_ptr(&self.control)
                     );
                 }

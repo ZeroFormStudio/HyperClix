@@ -2,7 +2,7 @@
 //! zero-swscale NV12/YUV420P planar packing for GPU WebGL2 shaders, clocking and frame queue.
 use super::{
     PlaybackOptions, PlayerControl, VIDEO_PACKET_HEADER_LEN, VideoFrame, VideoPixelFormat,
-    audio::{AudioDecoder, audio_playback},
+    audio::{AudioDecoder, AudioTrack, RawPcmDecoder, audio_playback},
     audio_queue,
     pipewire::VirtualCamera,
 };
@@ -111,7 +111,7 @@ pub(super) fn send_decoder_packet(
 }
 
 struct JoinGuard {
-    decoder: Option<AudioDecoder>,
+    decoder: Option<AudioTrack>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -419,21 +419,58 @@ pub(super) fn decode(
     );
     let mut video_pipe = VideoPipeline::open(parameters, video_base, options.hw_decode, control)?;
     let audio = if options.audio {
+        // Check MPEG-TS stream_type=0x83 BEFORE FFmpeg's `best(Audio)` because raw
+        // PCM bytes can occasionally trigger a false-positive MP3 probe (codec=MP3,
+        // tag=0x0083) while still carrying Xiaomi 0xFF-synced LPCM units.
+        let is_mpegts = input.format().name().split(',').any(|n| n == "mpegts");
         input
             .streams()
-            .best(av::media::Type::Audio)
-            .map(|s| (s.index(), f64::from(s.time_base()), s.parameters()))
+            .find(|s| {
+                let raw = unsafe { &*s.parameters().as_ptr() };
+                is_mpegts && raw.codec_tag == 0x83
+            })
+            .map(|s| (s.index(), f64::from(s.time_base()), None))
+            .or_else(|| {
+                input
+                    .streams()
+                    .best(av::media::Type::Audio)
+                    .map(|s| (s.index(), f64::from(s.time_base()), Some(s.parameters())))
+            })
     } else {
         None
     };
+    if options.audio && audio.is_none() {
+        for s in input.streams() {
+            let params = s.parameters();
+            let raw = unsafe { &*params.as_ptr() };
+            tracing::info!(
+                "[media={:p}] stream index={} medium={:?} codec={:?} tag=0x{:04x}",
+                Arc::as_ptr(control),
+                s.index(),
+                params.medium(),
+                params.id(),
+                raw.codec_tag
+            );
+        }
+    }
     let (audio_tx, audio_rx) = audio_queue::channel(12);
     let audio_control = control.clone();
     let audio_device = options.audio_device.clone();
     let prefer_pulse = options.prefer_pulse;
     let audio_decoder = audio.as_ref().and_then(|(_, base, parameters)| {
+        let Some(parameters) = parameters else {
+            return Some(AudioTrack::RawPcm(RawPcmDecoder::new(
+                audio_tx,
+                control.clone(),
+            )));
+        };
         match AudioDecoder::new(parameters.clone(), *base, audio_tx, control.clone()) {
-            Ok(decoder) => Some(decoder),
+            Ok(decoder) => Some(AudioTrack::Ffmpeg(decoder)),
             Err(error) => {
+                tracing::warn!(
+                    "[media={:p}] Audio decoder open failed: {error:#}",
+                    Arc::as_ptr(control)
+                );
                 control.audio_failed(format!("Audio decoder: {error:#}"));
                 None
             }
@@ -467,6 +504,10 @@ pub(super) fn decode(
             && let Some(track) = audio_guard.decoder.as_mut()
             && let Err(error) = track.decode_packet((!eof).then_some(&packet))
         {
+            tracing::warn!(
+                "[media={:p}] Audio decoder failed: {error:#}",
+                Arc::as_ptr(control)
+            );
             control.audio_failed(format!("Audio decoder: {error:#}"));
             audio_guard.decoder = None;
         }
