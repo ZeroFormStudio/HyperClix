@@ -32,7 +32,9 @@ pub(super) fn wfd_capabilities(
 ) -> BTreeMap<&'static str, String> {
     let video_formats = match camera {
         Some(feed) => camera_wfd_video_formats(feed.width, feed.height),
-        None => "28 00 03 1f 00000020 00000000 00000000 00 0000 0000 00 none none",
+        // Advertise 720p30/720p60/1080p30/1080p60 (CEA bits 5..=8 = 0x1e0) with
+        // native 1080p60 (0x40) so mirror/app sessions are not capped at 30 FPS.
+        None => "40 00 03 1f 000001e0 00000000 00000000 00 0000 0000 00 none none",
     };
     let mut caps = BTreeMap::from([
         ("wfd_audio_codecs", "AAC 00000001 00".to_string()),
@@ -503,5 +505,15 @@ mod tests {
         assert!(f1080.starts_with("40 00 03 1f 00000180 "));
         let f480 = camera_wfd_video_formats(640, 480);
         assert!(f480.starts_with("00 00 03 1f 00000001 "));
+    }
+
+    #[test]
+    fn mirror_wfd_formats_advertise_60fps_modes() {
+        let caps = wfd_capabilities(7236, None);
+        let fmt = caps.get("wfd_video_formats").unwrap();
+        assert_eq!(
+            fmt,
+            "40 00 03 1f 000001e0 00000000 00000000 00 0000 0000 00 none none"
+        );
     }
 }
