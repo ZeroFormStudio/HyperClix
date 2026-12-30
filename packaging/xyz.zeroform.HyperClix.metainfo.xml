@@ -85,6 +85,17 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.2.0" date="2026-12-30">
+      <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.2.0</url>
+      <description>
+        <ul>
+          <li>media: Advertise 60 fps modes in mirror wfd_video_formats (#24)</li>
+          <li>p2p,core: Support concurrent Wi-Fi Direct via __p2pcl on single-managed radios (#21)</li>
+          <li>ui: Normalize and scale mouse wheel scroll delta for HyperOS mirroring (#23)</li>
+          <li>@xiahaor made their first contribution</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.1" date="2026-12-28">
       <url type="details">https://github.com/ZeroFormStudio/HyperClix/releases/tag/v1.1.1</url>
       <description>
