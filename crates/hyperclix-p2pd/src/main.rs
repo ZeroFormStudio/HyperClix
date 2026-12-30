@@ -7,8 +7,10 @@
 
 mod dbus;
 mod dhcp;
+mod eapol;
 mod lease;
 mod net;
+mod p2pcl;
 mod stdio;
 mod wpa;
 

@@ -195,6 +195,7 @@ impl HyperClixDaemon {
             max_managed_concurrent: 1,
             max_channels: 1,
             supports_concurrent_p2p: false,
+            five_ghz_no_ir: false,
             detail: "unable to probe Wi-Fi concurrency; OTHER_PC (21) recommended".into(),
         });
         let system_bus = zbus::Connection::system().await;
