@@ -604,6 +604,7 @@ mod tests {
     )]
     async fn call_audio_manager_opens_mic_and_completes_source_rtsp_handshake() {
         let (mut manager, tx) = CallAudio::start();
+        tx.send(CallAudioRequest::SetMicMuted(true)).await.unwrap();
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send(CallAudioRequest::OpenMicrophone {
             local_ip: Ipv4Addr::LOCALHOST,
