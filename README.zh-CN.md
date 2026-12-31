@@ -8,7 +8,7 @@ HyperClix v2 使用 **Rust** 从零重写为单进程原生桌面应用：界面
 
 > [!NOTE]
 > - HyperClix 是独立的第三方开源项目，与小米集团无官方关联。
-> - **v2（`main` 分支）目前处于 Alpha 阶段**（`2.0.0-alpha.1`）。原基于 Tauri 的 Linux 旧版本已归档至 [`v1` 分支](https://github.com/ZeroFormStudio/HyperClix/tree/v1)。由于 v2 的账号目录由 `accounts/` 变更为 `account/`，从 v1 升级需重新扫码登录。
+> - `main` 分支为 **HyperClix V2**。原基于 Tauri 的 Linux 旧版本已归档至 [`v1` 分支](https://github.com/ZeroFormStudio/HyperClix/tree/v1)。由于 V2 的账号目录由 `accounts/` 变更为 `account/`，从 V1 升级需重新扫码登录。
 > - 目前主要在国行 ROM / 中国区小米账号下实测，欢迎 Global / EEA 国际版用户测试并反馈兼容性。
 
 <p align="center">

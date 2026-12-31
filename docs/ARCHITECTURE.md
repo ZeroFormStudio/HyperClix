@@ -209,7 +209,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 ## 5. Merging Back to `ZeroFormStudio/HyperClix` (v1 -> v2)
 
 1. Archive v1 in the original repository: `git branch v1 origin/main && git push -u origin v1`.
-2. Develop v2 cleanly in the local HyperClix workspace (`2.0.0-alpha.1` / `2.0.0`).
+2. Develop v2 cleanly in the local HyperClix workspace.
 3. Promote v2 to `main` without force-pushing:
    ```bash
    git remote add origin https://github.com/ZeroFormStudio/HyperClix.git
