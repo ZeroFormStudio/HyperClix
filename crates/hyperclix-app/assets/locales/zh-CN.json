@@ -194,6 +194,8 @@
   "camera.front": "前置镜头",
   "camera.resolution": "采集规格",
   "camera.virtualCameraToggle": "输出到虚拟摄像头",
+  "camera.requiresWindows11": "虚拟摄像头需要 Windows 11。你仍可预览手机画面。",
+  "camera.sourceNotInstalled": "尚未安装 HyperClix 虚拟摄像头组件。你仍可预览手机画面。",
   "camera.virtualCameraName": "设备名称",
 
   "settings.theme": "外观主题",

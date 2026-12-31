@@ -443,7 +443,7 @@ impl VideoOutput {
                 self.vcam = None;
                 self.vcam = Some(VirtualCamera::new(display, width, height, vcam_fmt)?);
             }
-            self.vcam.as_ref().unwrap().write(vcam_fmt, bytes);
+            self.vcam.as_mut().unwrap().write(vcam_fmt, bytes);
         }
 
         let (frame_format, data) = match options.output_format {

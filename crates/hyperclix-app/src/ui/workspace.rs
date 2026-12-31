@@ -1019,6 +1019,7 @@ pub struct CameraPage {
     camera_id: u32,
     preset_idx: usize,
     enable_vcam: bool,
+    vcam_notice: Option<&'static str>,
     vcam_name: Entity<InputState>,
 }
 
@@ -1029,12 +1030,24 @@ impl CameraPage {
                 .default_value(DEFAULT_VIRTUAL_CAMERA_NAME)
                 .placeholder(DEFAULT_VIRTUAL_CAMERA_NAME)
         });
+        let probe = cx
+            .background_executor()
+            .spawn(async { crate::sys::virtual_camera_notice() });
+        cx.spawn(async move |weak, cx| {
+            let notice = probe.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.vcam_notice = notice;
+                cx.notify();
+            });
+        })
+        .detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
         Self {
             store,
             camera_id: 0,
             preset_idx: 0,
             enable_vcam: false,
+            vcam_notice: None,
             vcam_name,
         }
     }
@@ -1147,6 +1160,7 @@ impl Render for CameraPage {
                                     )
                                     .child(
                                         Switch::new("cam-vcam-switch")
+                                            .disabled(self.vcam_notice.is_some())
                                             .checked(self.enable_vcam)
                                             .on_click(cx.listener(|this, checked, _, cx| {
                                                 this.enable_vcam = *checked;
@@ -1154,6 +1168,14 @@ impl Render for CameraPage {
                                             })),
                                     ),
                             )
+                            .when_some(self.vcam_notice, |col, key| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(lang.text(key).to_owned()),
+                                )
+                            })
                             .when(self.enable_vcam, |col| {
                                 col.child(
                                     h_flex()

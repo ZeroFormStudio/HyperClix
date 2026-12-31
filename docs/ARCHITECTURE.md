@@ -16,7 +16,7 @@
 2. **Layered Vertical Independence: Core → App → Media → UI**
    - **`hyperclix-core` (Layer 1 — Core)** is completely self-contained above `hyperclix-proto` (owning `net.rs` + `sys/net` socket pinning) with **zero dependency on FFmpeg, PipeWire, or GPUI**. Every protocol, transport, session, and vertical feature engine is built and verified cleanly at the core layer first.
    - **`hyperclix-app` (Layer 2 — App Services)** builds single-process application state, config, logging, session orchestration, and OS desktop services (tray, single-instance, autostart, clipboard, notifications) directly on `hyperclix-core` — independent of media decoding and UI widgets.
-   - **`hyperclix-app/src/media/` (Layer 3 — Media)** builds the complete in-process media pipeline (WFD RTSP/RTP/MPEG-TS, FFmpeg decode + VA-API, PipeWire audio & virtual camera, 16 kHz duplex voice call) directly on `hyperclix_core::net` and `Session` streams without any cross-crate glue layer.
+   - **`hyperclix-app/src/media/` (Layer 3 — Media)** handles WFD RTSP/RTP/MPEG-TS, FFmpeg decode, playback, duplex calls and virtual camera output directly on `hyperclix_core::net` and `Session` streams. Platform backends live under `sys/`.
    - **`hyperclix-app/src/ui/` (Layer 4 — UI)** renders the native GPUI interface, interactive mirror/camera viewer windows, and controls directly against in-memory `AppState` and `media/` frame buffers.
 
 3. **Compile-Time `sys/{linux,windows}` Dispatch (Linux Verified, Windows Active)**
@@ -112,7 +112,7 @@ crates/hyperclix-app/
     ├── i18n.rs             # [App Layer] Embedded locale table & lookup
     ├── clipboard.rs        # [App Layer] Minimal clipboard coordinator (~30-line 2-layer echo guard)
     ├── notify.rs           # [App Layer] Minimal notification hub (received files + incoming calls)
-    ├── media/              # [Media Layer] In-process WFD, FFmpeg decode & PipeWire audio/vcam
+    ├── media/              # [Media Layer] In-process WFD, FFmpeg decode, audio and camera
     │   ├── mod.rs          # Media session coordinator wiring Session streams <-> Player / Call / FrameSink
     │   ├── wfd/            # RTSP negotiation, RTP/MPEG-TS demux, camera TS/PES decryption, bounded queue
     │   ├── player/         # FFmpeg decode, VA-API + SW fallback, direct GPU frame output, 48 kHz audio
@@ -176,7 +176,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 - **Single State & Reactive GPUI Binding**: `hyperclix-core` pushes events into one `CoreEvent` sink owned by `AppState`, which updates GPUI reactive state (`Entity` / `Global` + `cx.notify()`) directly in memory. Zero JSON serialization bridge, zero `*Dto` mirror types, zero `ts_rs`.
 - **Media Hot Path (Zero IPC, Zero WebSocket)**: `media::wfd` writes compressed bytes straight into an in-process bounded queue read by `media::player` (FFmpeg VA-API/SW decode -> shared latest-frame buffer -> direct GPUI GPU texture rendering in `ui/viewer.rs`). Zero `DuplexStream`, zero local socket, zero localhost WebSocket, zero WebGL2.
 - **Input Hot Path (Zero RPC)**: GPUI viewer window mouse/touch/scroll/key/drag-drop events call the active `Session` directly in memory.
-- **Thread Isolation**: GPUI runs on the main UI thread; Tokio runs on its multi-threaded async worker pool; PipeWire runs on a dedicated native thread. All cross-boundary handoffs use non-blocking channels or latest-frame slots.
+- **Thread isolation** keeps GPUI on the main thread and Tokio on its worker pool. PipeWire and Windows COM media devices use dedicated native threads.
 - **Clipboard Echo Suppression (~30 LOC)**:
   1. OS fast-path: Linux Wayland attaches a fixed per-process random token in custom MIME `application/x-hyperclix-origin`.
   2. Clipboard-manager guard (survives KDE Klipper / CopyQ stripping custom MIME): store a single `last_remote_hash: [u8; 32]` (SHA-256 of canonical written payload) and skip matching local change events.
@@ -203,6 +203,31 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 | **Audio (48k Play + 16k Duplex)** | — | `pipewire` (zero ALSA) | WASAPI (dedicated COM/MTA thread) |
 | **Video HW Decode** | `ffmpeg-next` | VA-API (`/dev/dri/renderD*`) | D3D11VA |
 | **Virtual Camera** | — | `pipewire` `Video/Source` | Win11 `MFCreateVirtualCamera` |
+
+### Windows audio and camera
+
+Each WASAPI endpoint runs in its own COM MTA thread. Screen mirroring plays 48 kHz stereo on the default multimedia endpoint. Calls use the default communications endpoints for 16 kHz mono playback and capture. Both platforms share the PCM ring, mute control and microphone framing.
+
+On Windows 11, HyperClix creates a [session camera](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nf-mfvirtualcamera-mfcreatevirtualcamera) for the current user and removes it when the stream ends. The [Windows Camera Frame Server](https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/frame-server-custom-media-source) loads a small COM media source DLL built from the same app package. The decoder publishes the latest NV12 frame in a per-camera memory mapping shared with the system service. Windows 10 and systems without the registered DLL retain phone camera preview with the virtual camera switch disabled.
+
+Build the source DLL in a normal shell from the repository root.
+
+```powershell
+cargo build -p hyperclix-app --example hyperclix_vcam
+```
+
+Close camera sessions before installing, updating or removing the source. Register the built DLL once from an elevated 64-bit PowerShell prompt in the repository root. The installer copies it to `%ProgramFiles%\HyperClix` and registers the COM class under `HKLM`. To remove it, run `.\packaging\windows\camera.ps1 -Uninstall` in the same type of prompt.
+
+```powershell
+.\packaging\windows\camera.ps1 -DllPath .\target\debug\examples\hyperclix_vcam.dll
+```
+
+Run the optional device checks as a normal user. The camera check reads back a synthetic NV12 frame. The audio check briefly opens the default microphone with muting enabled and verifies that all five frames contain only zeros.
+
+```powershell
+cargo test -p hyperclix-app --lib windows_virtual_camera_round_trip -- --ignored
+cargo test -p hyperclix-app --lib wasapi_playback_and_muted_duplex -- --ignored
+```
 
 ---
 

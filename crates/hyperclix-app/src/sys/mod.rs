@@ -53,6 +53,15 @@ pub(crate) mod vcam;
 #[path = "vcam/windows.rs"]
 pub(crate) mod vcam;
 
+/// PipeWire exposes virtual sources directly. Windows needs a registered media source.
+pub(crate) fn virtual_camera_notice() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    if let Some(reason) = vcam::unavailable_reason() {
+        return Some(reason);
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn init_pipewire() {
     static INIT: std::sync::Once = std::sync::Once::new();

@@ -7,6 +7,13 @@ license.workspace = true
 publish.workspace = true
 description = "Single-process pure-Rust GPUI desktop application for HyperClix"
 
+# Cargo's auxiliary library target keeps the system-hosted COM DLL independent
+# of the executable's GPUI and FFmpeg imports.
+[[example]]
+name = "hyperclix_vcam"
+path = "src/sys/vcam/dll.rs"
+crate-type = ["cdylib"]
+
 [features]
 default = []
 static-ffmpeg = ["ffmpeg-next/static"]
@@ -49,6 +56,7 @@ wl-clipboard-rs.workspace = true
 zbus.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-core = "0.62"
 windows = { workspace = true, features = [
     "Data_Xml_Dom",
     "Foundation",
@@ -57,7 +65,10 @@ windows = { workspace = true, features = [
     "Win32_Globalization",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_MediaFoundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",

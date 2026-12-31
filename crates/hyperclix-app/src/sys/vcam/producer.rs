@@ -1,0 +1,91 @@
+//! Producer access to the camera's shared NV12 frame.
+use super::{
+    OwnedHandle, VcamFormat,
+    frame::{FrameMap, FrameSpec, OWNER_SID, SLOT_ID, SLOT_SIZE},
+};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HLOCAL, LocalFree},
+        Media::MediaFoundation::IMFAttributes,
+        Security::{
+            Authorization::ConvertSidToStringSidW, GetTokenInformation, SECURITY_MAX_SID_SIZE,
+            TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        System::{
+            Memory::{FILE_MAP_WRITE, OpenFileMappingW},
+            Threading::{
+                GetCurrentProcess, MUTEX_MODIFY_STATE, OpenMutexW, OpenProcessToken,
+                SYNCHRONIZATION_SYNCHRONIZE,
+            },
+        },
+    },
+    core::{HSTRING, PWSTR, Result},
+};
+
+fn owner_sid() -> Result<HSTRING> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)? };
+    let token = OwnedHandle::new(token);
+    const SIZE: usize = size_of::<TOKEN_USER>() + SECURITY_MAX_SID_SIZE as usize;
+    let mut data = [0usize; SIZE.div_ceil(size_of::<usize>())];
+    let mut written = 0;
+    let mut sid = PWSTR::null();
+    unsafe {
+        GetTokenInformation(
+            token.raw(),
+            TokenUser,
+            Some(data.as_mut_ptr().cast()),
+            SIZE as u32,
+            &mut written,
+        )?;
+        let user = &*data.as_ptr().cast::<TOKEN_USER>();
+        ConvertSidToStringSidW(user.User.Sid, &mut sid)?;
+        let result = HSTRING::from_wide(sid.as_wide());
+        let _ = LocalFree(Some(HLOCAL(sid.0.cast())));
+        Ok(result)
+    }
+}
+
+pub(super) fn configure(spec: FrameSpec, attrs: &IMFAttributes) -> Result<()> {
+    unsafe {
+        attrs.SetGUID(&SLOT_ID, &spec.id)?;
+        attrs.SetUINT64(&SLOT_SIZE, spec.size())?;
+        attrs.SetString(&OWNER_SID, &owner_sid()?)
+    }
+}
+
+pub(super) fn open(spec: FrameSpec, scope: &str) -> Result<FrameMap> {
+    let (name, lock) = spec.names(scope);
+    let mapping = OwnedHandle::new(unsafe { OpenFileMappingW(FILE_MAP_WRITE.0, false, &name)? });
+    let mutex = OwnedHandle::new(unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE | MUTEX_MODIFY_STATE,
+            false,
+            &lock,
+        )?
+    });
+    FrameMap::map(mapping, mutex, spec.bytes())
+}
+
+pub(super) fn write(slot: &mut FrameMap, spec: FrameSpec, format: VcamFormat, packed: &[u8]) {
+    if packed.len() != spec.bytes() {
+        return;
+    }
+    slot.access(0, |dst| match format {
+        VcamFormat::Nv12 => dst.copy_from_slice(packed),
+        VcamFormat::I420 => {
+            let pixels = packed.len() / 3 * 2;
+            let (y, chroma) = packed.split_at(pixels);
+            let (u, v) = chroma.split_at(pixels / 4);
+            dst[..pixels].copy_from_slice(y);
+            for (pair, (&u, &v)) in dst[pixels..]
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(u.iter().zip(v))
+            {
+                *pair = [u, v];
+            }
+        }
+    });
+}

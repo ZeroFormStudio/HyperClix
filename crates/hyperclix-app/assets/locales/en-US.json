@@ -195,6 +195,8 @@
   "camera.resolution": "Resolution",
   "camera.virtualCameraToggle": "Output to virtual camera",
   "camera.virtualCameraName": "Camera name",
+  "camera.requiresWindows11": "Virtual camera output requires Windows 11. Phone preview is still available.",
+  "camera.sourceNotInstalled": "The HyperClix virtual camera component is not installed. Phone preview is still available.",
 
   "settings.theme": "Theme",
   "settings.language": "Language",
