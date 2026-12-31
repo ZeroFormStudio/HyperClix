@@ -1,5 +1,5 @@
 //! Windows toast notifications (WinRT `ToastNotificationManager`) and Explorer file reveal.
-use super::{instance::Instance, window::MAIN_APP_ID};
+use super::{instance::Instance, window::MAIN_APP_ID, windows::ComGuard};
 use anyhow::{Context, Result, anyhow, ensure};
 use hyperclix_core::paths;
 use std::{
@@ -22,12 +22,9 @@ use windows::{
         ToastNotificationManager, ToastNotifier,
     },
     Win32::{
-        System::{
-            Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
-            Registry::{
-                HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
-                RegCreateKeyExW, RegSetValueExW,
-            },
+        System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegSetValueExW,
         },
         UI::Shell::{
             ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems,
@@ -42,28 +39,6 @@ const TOAST_GROUP: &str = "hyperclix";
 const TOAST_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/128x128.png");
 
 static AUMID_INIT: Once = Once::new();
-
-struct ComGuard(bool);
-
-impl ComGuard {
-    fn enter_mta() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        Self(hr.is_ok())
-    }
-
-    fn enter_sta() -> Self {
-        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-        Self(hr.is_ok())
-    }
-}
-
-impl Drop for ComGuard {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
 
 enum Cmd {
     Show {
@@ -192,7 +167,13 @@ fn run_toast_worker(
     event_tx: mpsc::UnboundedSender<(u32, Option<String>)>,
     ready_tx: oneshot::Sender<Result<()>>,
 ) {
-    let _com = ComGuard::enter_mta();
+    let _com = match ComGuard::enter_mta() {
+        Ok(guard) => guard,
+        Err(err) => {
+            let _ = ready_tx.send(Err(err.into()));
+            return;
+        }
+    };
     let notifier = match init_notifier() {
         Ok(notifier) => {
             let _ = ready_tx.send(Ok(()));
@@ -434,7 +415,7 @@ fn show_toast(
 }
 
 fn reveal_in_explorer(path: &Path) -> Result<()> {
-    let _com = ComGuard::enter_sta();
+    let _com = ComGuard::enter_sta()?;
     let raw = path.to_string_lossy();
     let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
     let wide = wide_null(clean);
@@ -461,7 +442,7 @@ mod tests {
 
     #[test]
     fn builds_escaped_toast_xml_for_files_and_calls() -> Result<()> {
-        let _com = ComGuard::enter_mta();
+        let _com = ComGuard::enter_mta()?;
         let file_doc = build_toast_xml(
             "File Received",
             "report & <final>.pdf (12 B)",

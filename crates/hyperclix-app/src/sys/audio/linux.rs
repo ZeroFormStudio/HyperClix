@@ -1,4 +1,5 @@
 //! Linux PipeWire audio I/O: stereo media playback and mono duplex voice call streams.
+use super::{MicFrames, SharedRing};
 use anyhow::{Context, Result, anyhow};
 use pipewire as pw;
 use pw::{
@@ -14,16 +15,14 @@ use pw::{
     stream::{Stream, StreamFlags, StreamRc},
 };
 use std::{
-    collections::VecDeque,
     io::Cursor,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc as std_mpsc,
     },
     thread::{self, JoinHandle},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::oneshot;
 
 const MEDIA_CHANNELS: u32 = 2;
 const MEDIA_FRAME_BYTES: usize = 4; // stereo S16LE
@@ -47,19 +46,19 @@ struct StreamSpec {
     channels: u32,
 }
 
-struct PwStream {
+pub(super) struct DeviceStream {
     quit_tx: pw::channel::Sender<LoopCmd>,
     thread: Option<JoinHandle<()>>,
     /// Async streams dropped on Tokio workers offload `join()`; sync streams join directly.
     async_drop: bool,
 }
 
-impl PwStream {
+impl DeviceStream {
     fn spawn_sync<F>(spec: StreamSpec, on_process: F) -> Result<Self>
     where
         F: FnMut(&Stream) + Send + 'static,
     {
-        super::init_pipewire();
+        crate::sys::init_pipewire();
         let (quit_tx, quit_rx) = pw::channel::channel::<LoopCmd>();
         let (ready_tx, ready_rx) = std_mpsc::sync_channel::<Result<()>>(1);
         let thread = spawn_pw_thread(spec, quit_rx, on_process, move |res| {
@@ -86,7 +85,7 @@ impl PwStream {
     where
         F: FnMut(&Stream) + Send + 'static,
     {
-        super::init_pipewire();
+        crate::sys::init_pipewire();
         let (quit_tx, quit_rx) = pw::channel::channel::<LoopCmd>();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<()>>();
         let mut ready_tx = Some(ready_tx);
@@ -119,7 +118,7 @@ impl PwStream {
     }
 }
 
-impl Drop for PwStream {
+impl Drop for DeviceStream {
     fn drop(&mut self) {
         let _ = self.quit_tx.send(LoopCmd::Quit);
         if let Some(handle) = self.thread.take() {
@@ -250,86 +249,11 @@ fn build_pcm_format_pod(rate: u32, channels: u32) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-struct PlaybackRing {
-    samples: VecDeque<i16>,
-    prebuffer_samples: usize,
-    max_samples: usize,
-    primed: bool,
-}
-
-impl PlaybackRing {
-    fn new(prebuffer_samples: usize, max_samples: usize) -> Self {
-        Self {
-            samples: VecDeque::with_capacity(max_samples),
-            prebuffer_samples,
-            max_samples,
-            primed: false,
-        }
-    }
-
-    fn push(&mut self, incoming: &[i16]) -> bool {
-        let mut dropped = false;
-        let total = self.samples.len().saturating_add(incoming.len());
-        if total > self.max_samples {
-            let overflow = (total - self.max_samples).div_ceil(2) * 2;
-            let drop_count = overflow.min(self.samples.len()) & !1;
-            self.samples.drain(..drop_count);
-            dropped = drop_count > 0;
-        }
-        let allowed = incoming.len().min(self.max_samples) & !1;
-        let start = incoming.len() - allowed;
-        self.samples.extend(&incoming[start..]);
-        if !self.primed && self.samples.len() >= self.prebuffer_samples {
-            self.primed = true;
-        }
-        dropped
-    }
-
-    fn drain_into_bytes(&mut self, dst: &mut [u8], max_samples: usize) -> usize {
-        let target_samples = (dst.len() / 2).min(max_samples) & !1;
-        if target_samples == 0 {
-            return 0;
-        }
-        let target_bytes = target_samples * 2;
-        if !self.primed {
-            dst[..target_bytes].fill(0);
-            return target_bytes;
-        }
-        let avail = self.samples.len().min(target_samples) & !1;
-        for (i, sample) in self.samples.drain(..avail).enumerate() {
-            let bytes = sample.to_le_bytes();
-            dst[i * 2] = bytes[0];
-            dst[i * 2 + 1] = bytes[1];
-        }
-        if avail < target_samples {
-            dst[avail * 2..target_bytes].fill(0);
-            if self.samples.is_empty() {
-                self.primed = false;
-            }
-        }
-        target_bytes
-    }
-}
-
-/// PipeWire stereo S16LE playback stream for mirrored desktop/app audio.
-pub(crate) struct MediaAudioOut {
-    sample_rate: u32,
-    ring: Arc<Mutex<PlaybackRing>>,
-    _stream: PwStream,
-}
-
-impl MediaAudioOut {
-    pub(crate) fn start(sample_rate: u32) -> Result<Self> {
+impl DeviceStream {
+    pub(super) fn media(sample_rate: u32, ring: SharedRing) -> Result<Self> {
         let frames_20ms = (sample_rate / 50).max(1) as usize;
         let chunk_samples = frames_20ms * MEDIA_CHANNELS as usize;
-        let prebuffer_samples = chunk_samples * 2; // 40 ms pre-buffer
-        let max_samples = chunk_samples * 8; // 160 ms ceiling
-        let ring = Arc::new(Mutex::new(PlaybackRing::new(
-            prebuffer_samples,
-            max_samples,
-        )));
-        let ring_cb = Arc::clone(&ring);
-        let stream = PwStream::spawn_sync(
+        Self::spawn_sync(
             StreamSpec {
                 thread_name: "hyperclix-media-out",
                 stream_name: "HyperClix Mirror Audio",
@@ -355,7 +279,7 @@ impl MediaAudioOut {
                     return;
                 };
                 let written = if let Some(dst) = data.data() {
-                    let mut ring = ring_cb.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
                     ring.drain_into_bytes(dst, max_samples)
                 } else {
                     0
@@ -365,46 +289,16 @@ impl MediaAudioOut {
                 *chunk.stride_mut() = MEDIA_FRAME_BYTES as i32;
                 *chunk.size_mut() = written as u32;
             },
-        )?;
-        Ok(Self {
-            sample_rate,
-            ring,
-            _stream: stream,
-        })
+        )
     }
 
-    pub(crate) fn push_pcm(&self, samples: &[i16]) -> bool {
-        self.ring
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(samples)
-    }
-
-    pub(crate) fn delay_ms(&self) -> f64 {
-        let samples = self
-            .ring
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .samples
-            .len();
-        (samples / MEDIA_CHANNELS as usize) as f64 / (f64::from(self.sample_rate) / 1000.0)
-    }
-}
-
-/// PipeWire voice call playback stream (`media.role=Communication`, mono S16LE).
-pub(crate) struct CallAudioOut {
-    max_buffer_bytes: usize,
-    ring: Arc<Mutex<VecDeque<u8>>>,
-    _stream: PwStream,
-}
-
-impl CallAudioOut {
-    pub(crate) async fn start(sample_rate: u32, frame_bytes: usize) -> Result<Self> {
-        let max_buffer_bytes = frame_bytes * 8; // ~160 ms ceiling
+    pub(super) async fn speaker(
+        sample_rate: u32,
+        frame_bytes: usize,
+        ring: SharedRing,
+    ) -> Result<Self> {
         let latency_frames = (frame_bytes / 2).max(1);
-        let ring = Arc::new(Mutex::new(VecDeque::with_capacity(max_buffer_bytes)));
-        let ring_cb = Arc::clone(&ring);
-        let stream = PwStream::spawn_async(
+        Self::spawn_async(
             StreamSpec {
                 thread_name: "hyperclix-call-out",
                 stream_name: "HyperClix Call Speaker",
@@ -424,14 +318,9 @@ impl CallAudioOut {
                     return;
                 };
                 let written = if let Some(dst) = data.data() {
-                    let target = frame_bytes.min(dst.len()) & !1;
-                    let mut q = ring_cb.lock().unwrap_or_else(|e| e.into_inner());
-                    let avail = q.len().min(target) & !1;
-                    for byte in &mut dst[..avail] {
-                        *byte = q.pop_front().unwrap_or(0);
-                    }
-                    dst[avail..target].fill(0);
-                    target
+                    ring.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .drain_into_bytes(dst, latency_frames)
                 } else {
                     0
                 };
@@ -441,42 +330,12 @@ impl CallAudioOut {
                 *chunk.size_mut() = written as u32;
             },
         )
-        .await?;
-        Ok(Self {
-            max_buffer_bytes,
-            ring,
-            _stream: stream,
-        })
+        .await
     }
 
-    pub(crate) fn push_pcm(&self, pcm: &[u8]) {
-        let aligned = pcm.len() & !1;
-        let mut q = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        let total = q.len().saturating_add(aligned);
-        if total > self.max_buffer_bytes {
-            let overflow = (total - self.max_buffer_bytes).div_ceil(2) * 2;
-            let drop_bytes = overflow.min(q.len()) & !1;
-            q.drain(..drop_bytes);
-        }
-        q.extend(&pcm[..aligned]);
-    }
-}
-
-/// PipeWire voice call microphone capture stream emitting fixed-size mono S16LE frames.
-pub(crate) struct CallAudioIn {
-    _stream: PwStream,
-}
-
-impl CallAudioIn {
-    pub(crate) async fn start(
-        sample_rate: u32,
-        frame_bytes: usize,
-        muted: Arc<AtomicBool>,
-    ) -> Result<(Self, mpsc::Receiver<Vec<u8>>)> {
-        let latency_frames = (frame_bytes / 2).max(1);
-        let (frame_tx, frame_rx) = mpsc::channel::<Vec<u8>>(32);
-        let mut accum = Vec::with_capacity(frame_bytes * 2);
-        let stream = PwStream::spawn_async(
+    pub(super) async fn microphone(sample_rate: u32, mut frames: MicFrames) -> Result<Self> {
+        let latency_frames = (frames.frame_bytes / 2).max(1);
+        Self::spawn_async(
             StreamSpec {
                 thread_name: "hyperclix-call-in",
                 stream_name: "HyperClix Call Microphone",
@@ -500,20 +359,12 @@ impl CallAudioIn {
                 if let Some(src) = data.data() {
                     let end = (chunk_off + chunk_size).min(src.len());
                     if end > chunk_off {
-                        accum.extend_from_slice(&src[chunk_off..end]);
+                        frames.push(&src[chunk_off..end]);
                     }
-                }
-                while accum.len() >= frame_bytes {
-                    let mut frame: Vec<u8> = accum.drain(..frame_bytes).collect();
-                    if muted.load(Ordering::Acquire) {
-                        frame.fill(0);
-                    }
-                    let _ = frame_tx.try_send(frame);
                 }
             },
         )
-        .await?;
-        Ok((Self { _stream: stream }, frame_rx))
+        .await
     }
 }
 
@@ -528,28 +379,5 @@ mod tests {
             assert!(!pod.is_empty());
             assert!(Pod::from_bytes(&pod).is_some());
         }
-    }
-
-    #[test]
-    fn playback_ring_prebuffers_and_preserves_stereo_alignment_on_overflow() {
-        let mut ring = PlaybackRing::new(6, 6);
-        assert!(!ring.push(&[100, -100, 200, -200]));
-        let mut out = [0xAAu8; 8];
-        assert_eq!(ring.drain_into_bytes(&mut out, 4), 8);
-        assert_eq!(out, [0u8; 8]);
-
-        ring.primed = true;
-        assert_eq!(ring.drain_into_bytes(&mut out, 4), 8);
-        let s0 = i16::from_le_bytes([out[0], out[1]]);
-        let s1 = i16::from_le_bytes([out[2], out[3]]);
-        assert_eq!((s0, s1), (100, -100));
-
-        assert!(!ring.push(&[1, 2, 3, 4, 5, 6]));
-        assert!(ring.push(&[7, 8, 9, 10]));
-        assert_eq!(ring.samples.len(), 6);
-        assert_eq!(
-            ring.samples.iter().copied().collect::<Vec<_>>(),
-            vec![5, 6, 7, 8, 9, 10]
-        );
     }
 }

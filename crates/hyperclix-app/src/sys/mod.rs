@@ -1,4 +1,7 @@
 //! Compile-time OS desktop and media dispatch (`sys/*/{linux,windows}.rs`).
+#[cfg(target_os = "windows")]
+mod windows;
+
 #[cfg(target_os = "linux")]
 #[path = "hwaccel/linux.rs"]
 pub mod hwaccel;
@@ -27,11 +30,6 @@ pub mod window;
 #[path = "window/windows.rs"]
 pub mod window;
 
-#[cfg(target_os = "linux")]
-#[path = "audio/linux.rs"]
-pub(crate) mod audio;
-#[cfg(target_os = "windows")]
-#[path = "audio/windows.rs"]
 pub(crate) mod audio;
 
 #[cfg(target_os = "linux")]
@@ -75,7 +73,7 @@ pub(crate) fn system_locale() -> String {
     {
         // `LOCALE_NAME_MAX_LENGTH` is 85 UTF-16 code units including the trailing NUL.
         let mut buf = [0u16; 85];
-        let len = unsafe { windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
+        let len = unsafe { ::windows::Win32::Globalization::GetUserDefaultLocaleName(&mut buf) };
         if len > 1 {
             let tag = String::from_utf16_lossy(&buf[..(len as usize - 1)]);
             if !tag.trim().is_empty() {

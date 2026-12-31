@@ -1,4 +1,5 @@
 //! Windows single-instance lock and activation handoff via Win32 named Mutex + Event.
+use super::windows::OwnedHandle;
 use crate::Lifecycle;
 use anyhow::{Context, Result};
 use std::{
@@ -9,7 +10,7 @@ use std::{
 use tokio::sync::mpsc::UnboundedSender;
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0},
+        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, WAIT_OBJECT_0},
         System::Threading::{
             CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
             WaitForMultipleObjects,
@@ -24,30 +25,6 @@ const DEFAULT_ACTIVATE_EVENT: &str = r"Local\io.hyperclix.App.Activate";
 
 fn wide_null(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// Send-safe RAII wrapper around a Win32 kernel synchronization `HANDLE`.
-struct OwnedHandle(isize);
-
-impl OwnedHandle {
-    fn new(handle: HANDLE) -> Self {
-        Self(handle.0 as isize)
-    }
-
-    fn raw(&self) -> HANDLE {
-        HANDLE(self.0 as *mut _)
-    }
-}
-
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if self.0 != 0 {
-            unsafe {
-                let _ = CloseHandle(self.raw());
-            }
-            self.0 = 0;
-        }
-    }
 }
 
 pub struct Instance {
