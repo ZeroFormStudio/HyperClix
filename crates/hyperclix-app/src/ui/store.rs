@@ -49,7 +49,7 @@ pub struct AppStore {
     pub clipboard_history: Vec<ClipboardHistoryEntry>,
     pub qr: QrState,
     pub update_status: UpdateStatus,
-    pub pending_toasts: Vec<(ToastKind, String)>,
+    pending_toasts: Vec<(ToastKind, String)>,
     pub logs: LogReader,
     pub tokio: TokioHandle,
     tx: mpsc::UnboundedSender<UiCommand>,
@@ -174,6 +174,11 @@ impl AppStore {
         cx.notify();
     }
 
+    fn enqueue_toast(&mut self, kind: ToastKind, message: String) {
+        crate::logs::log_toast(kind, &message);
+        self.pending_toasts.push((kind, message));
+    }
+
     pub fn drain_toasts(&mut self) -> Vec<(ToastKind, String)> {
         std::mem::take(&mut self.pending_toasts)
     }
@@ -222,7 +227,7 @@ impl AppStore {
                 self.ble_devices = ble;
                 self.scanning = false;
                 if let Some(msg) = warning {
-                    self.pending_toasts.push((ToastKind::Warning, msg));
+                    self.enqueue_toast(ToastKind::Warning, msg);
                 }
             }
             AppSignal::AppsLoaded { session_id, apps } => {
@@ -270,7 +275,7 @@ impl AppStore {
                 let msg = self
                     .lang()
                     .format("app.toast.loginSucceeded", &[("account", &account)]);
-                self.pending_toasts.push((ToastKind::Success, msg));
+                self.enqueue_toast(ToastKind::Success, msg);
             }
             AppSignal::AccountAvatar { user_id, bytes } => {
                 if self
@@ -303,9 +308,7 @@ impl AppStore {
                 self.clipboard_history.insert(0, entry);
                 self.clipboard_history.truncate(50);
             }
-            AppSignal::Toast(kind, msg) => {
-                self.pending_toasts.push((kind, msg));
-            }
+            AppSignal::Toast(kind, msg) => self.enqueue_toast(kind, msg),
             AppSignal::UpdateStatus(status) => {
                 self.update_status = status;
             }

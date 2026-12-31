@@ -1,4 +1,5 @@
 //! Non-blocking daily files and a bounded in-memory view of the same tracing events.
+use crate::actor::ToastKind;
 use anyhow::Result;
 use hyperclix_core::paths;
 use std::{
@@ -54,6 +55,14 @@ pub struct LogHub {
 
 fn targets(level: LevelFilter) -> Targets {
     Targets::new().with_target("hyperclix_", level)
+}
+
+pub(crate) fn log_toast(kind: ToastKind, text: &str) {
+    match kind {
+        ToastKind::Info | ToastKind::Success => tracing::info!(?kind, ?text, "In-app notification"),
+        ToastKind::Warning => tracing::warn!(?kind, ?text, "In-app notification"),
+        ToastKind::Error => tracing::error!(?kind, ?text, "In-app notification"),
+    }
 }
 
 impl LogHub {
@@ -124,5 +133,44 @@ impl Write for Recent {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notifications_enter_recent_logs_once_at_their_severity() {
+        let lines = Lines::default();
+        let capture = lines.clone();
+        let subscriber = tracing_subscriber::registry()
+            .with(targets(LevelFilter::INFO))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(move || Recent {
+                        lines: capture.clone(),
+                        revision: Arc::default(),
+                    }),
+            );
+        tracing::subscriber::with_default(subscriber, || {
+            for kind in [
+                ToastKind::Info,
+                ToastKind::Success,
+                ToastKind::Warning,
+                ToastKind::Error,
+            ] {
+                log_toast(kind, "test notification");
+            }
+        });
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 4);
+        for (line, level) in lines.iter().zip(["INFO", "INFO", "WARN", "ERROR"]) {
+            assert!(
+                line.contains(level) && line.contains("test notification"),
+                "{line}"
+            );
+        }
     }
 }
