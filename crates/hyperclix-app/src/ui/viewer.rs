@@ -42,6 +42,21 @@ pub(crate) const TITLEBAR_HEIGHT_PX: f32 = 34.0;
 pub(crate) const MIN_WINDOW_SIDE_PX: f32 = 320.0;
 const GAIN_STEP_BP: u32 = 1_000;
 
+fn wheel_input(delta: ScrollDelta) -> Option<(MouseAction, i32)> {
+    let (dx, dy) = match delta {
+        ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
+        ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
+    };
+    // The action encodes direction. A signed distance would reverse backward and left twice.
+    let (distance, positive, negative) = if dy.abs() >= dx.abs() {
+        (dy, MouseAction::WheelForward, MouseAction::WheelBackward)
+    } else {
+        (dx, MouseAction::WheelRight, MouseAction::WheelLeft)
+    };
+    let action = if distance > 0.0 { positive } else { negative };
+    (distance.abs() > 0.5).then(|| (action, distance.abs().round() as i32))
+}
+
 /// Resolve the active display dimensions from a `ScreenConfig`, honoring `landscape`.
 pub(crate) fn effective_screen_dims(cfg: &ScreenConfig) -> Option<(u32, u32)> {
     let (mut w, mut h) = if cfg.width > 0 && cfg.height > 0 {
@@ -1209,24 +1224,8 @@ impl Render for ViewerWindow {
                         }
                     }))
                     .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
-                        let (dx, dy) = match ev.delta {
-                            ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
-                            ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-                        };
-                        if dy.abs() >= dx.abs() && dy.abs() > 0.5 {
-                            let action = if dy > 0.0 {
-                                MouseAction::WheelForward
-                            } else {
-                                MouseAction::WheelBackward
-                            };
-                            this.send_mouse(action, ev.position, 0, dy.round() as i32);
-                        } else if dx.abs() > 0.5 {
-                            let action = if dx > 0.0 {
-                                MouseAction::WheelRight
-                            } else {
-                                MouseAction::WheelLeft
-                            };
-                            this.send_mouse(action, ev.position, 0, dx.round() as i32);
+                        if let Some((action, distance)) = wheel_input(ev.delta) {
+                            this.send_mouse(action, ev.position, 0, distance);
                         }
                     }))
                     .drag_over::<ExternalPaths>(|s, _, _, cx| {
@@ -1321,11 +1320,30 @@ impl Render for ViewerWindow {
 mod tests {
     use super::{
         compute_app_resize_dims, compute_orientation_window_size, did_orientation_flip,
-        effective_screen_dims,
+        effective_screen_dims, wheel_input,
     };
     use crate::config::WindowSize;
-    use hyperclix_core::ScreenConfig;
+    use gpui::{ScrollDelta, point, px};
+    use hyperclix_core::{MouseAction, ScreenConfig};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn wheel_direction_is_only_encoded_in_the_action() {
+        for (sign, vertical, horizontal) in [
+            (1.0, MouseAction::WheelForward, MouseAction::WheelRight),
+            (-1.0, MouseAction::WheelBackward, MouseAction::WheelLeft),
+        ] {
+            assert_eq!(
+                wheel_input(ScrollDelta::Lines(point(0.0, 3.0 * sign))),
+                Some((vertical, 360))
+            );
+            assert_eq!(
+                wheel_input(ScrollDelta::Pixels(point(px(7.8 * sign), px(2.0)))),
+                Some((horizontal, 8))
+            );
+        }
+        assert_eq!(wheel_input(ScrollDelta::Lines(point(0.0, 0.0))), None);
+    }
 
     fn sample_cfg(width: u32, height: u32, landscape: bool) -> ScreenConfig {
         ScreenConfig {
