@@ -47,13 +47,6 @@ impl Link {
         }))
     }
 
-    #[cfg_attr(
-        all(not(target_os = "windows"), not(test)),
-        expect(
-            dead_code,
-            reason = "used by Windows GO KCP listening and cross-platform tests"
-        )
-    )]
     pub async fn listen_ip(path: IpLink) -> Result<(Self, u16)> {
         let socket = KcpSocket::listen_any(path.local_ip, &path.bind_target).await?;
         let port = socket.local_port()?;

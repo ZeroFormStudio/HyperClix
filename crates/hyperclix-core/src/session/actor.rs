@@ -8,7 +8,10 @@ use super::{
     },
     handshake::PeerAuth,
     logical::{ChannelTable, LogicalChannel, LogicalPhase, LogicalWaiter, PhysicalSlot},
-    upgrade::{SecondaryLink, StagingLink, StagingRole, UpgradeOutcome, close_link},
+    upgrade::{
+        PreparedUpgrade, SecondaryLink, StagingLink, StagingRole, UpgradeOutcome, UpgradeRequest,
+        close_link,
+    },
 };
 use crate::{
     sys::p2p::{P2pAdapterInfo, P2pLease},
@@ -280,7 +283,7 @@ impl SessionActor {
                             let _ = sec.link.flush().await;
                         }
                         let _ = reply.send(Ok(()));
-                        break "closed by user".into();
+                        break "local close".into();
                     }
                     Some(other) => {
                         self.handle_cmd(other).await;
@@ -323,51 +326,21 @@ impl SessionActor {
                     let _ = reply.send(Ok(()));
                     return;
                 }
-                let upgrading_state = self
-                    .shared
-                    .state
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0
-                    .state
-                    == SessionState::Upgrading;
-                if self.channels.upgrading()
-                    || self.secondary.is_some()
-                    || self.staging.is_some()
-                    || upgrading_state
-                {
+                if self.upgrade_busy() {
                     let _ = reply.send(Err(anyhow!("link upgrade already in progress")));
                     return;
                 }
-                #[cfg(target_os = "linux")]
-                match super::upgrade::prepare_query(self.opts.wifi_adapter()).await {
-                    Ok((info, query)) => {
-                        self.set_state(SessionState::Upgrading);
-                        if let Err(err) = self.open_outbound(
-                            service::NETWORKING.into(),
-                            service::TRUST_PAIR,
-                            Vec::new(),
-                            Some(query),
-                            Some(info),
-                            Some(LogicalWaiter::Upgrade(reply)),
-                        ) {
-                            self.set_state(SessionState::Ready);
-                            tracing::warn!(session = %self.shared.id, "start upgrade failed: {err}");
-                        }
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if self.opts.wifi_adapter().is_none() {
-                        let _ = reply.send(Err(anyhow!("no Wi-Fi Direct adapter selected")));
-                        return;
-                    }
-                    self.set_state(SessionState::Upgrading);
-                    StagingLink::host_outbound(&self.opts, reply, self.upgrade_tx.clone());
-                }
+                let Some(station) = self.opts.wifi_adapter() else {
+                    let _ = reply.send(Err(anyhow!("no Wi-Fi Direct adapter selected")));
+                    return;
+                };
+                self.set_state(SessionState::Upgrading);
+                UpgradeRequest::Outbound(reply).prepare(
+                    station.to_owned(),
+                    self.opts.timeout,
+                    None,
+                    self.upgrade_tx.clone(),
+                );
             }
             ActorCmd::SendNetworking {
                 module,
@@ -728,20 +701,12 @@ impl SessionActor {
                 .0
                 .clipboard_enabled
         {
-            return self.send_logical(
-                full,
-                &LogicalBody::ServiceResponse {
-                    response: make_service_response(1, Vec::new(), Some(1)),
-                    upgrade: None,
-                },
-                true,
-            );
+            return self.send_service_response(full, 1, Vec::new(), None);
         }
         let physical = self.channels.get(full)?.physical;
         let current_medium = self.link_for(physical)?.medium();
         let wants_upgrade = physical == PhysicalSlot::Primary
-            && self.secondary.is_none()
-            && !self.channels.upgrading()
+            && !self.upgrade_busy()
             && requests_p2p(
                 current_medium,
                 &svc,
@@ -753,99 +718,73 @@ impl SessionActor {
         } else {
             encode_user_info(SDK_PLATFORM_PC, "")
         };
-        let peer_query = upgrade_query
+        let quick = request
+            .user_data
             .as_deref()
-            .and_then(|raw| upgrade::decode_server_query(raw).ok().flatten());
-        if let Some(q) = &peer_query {
-            tracing::debug!(
-                session = %self.shared.id,
-                medium = q.medium,
-                can_be_server = q.can_be_server,
-                can_be_client = q.can_be_client,
-                role_pair_types = ?q.role_pair_types,
-                "inbound ServiceRequest ServerQuery received"
-            );
-        }
-        #[cfg(target_os = "windows")]
-        if wants_upgrade {
-            let Some(station) = self.opts.wifi_adapter().map(str::to_owned) else {
-                tracing::warn!("cannot host Wi-Fi Direct GO: no Wi-Fi Direct adapter selected");
-                return self.send_logical(
-                    full,
-                    &LogicalBody::ServiceResponse {
-                        response: make_service_response(1, Vec::new(), Some(1)),
-                        upgrade: None,
-                    },
-                    true,
-                );
-            };
-            {
-                let ch = self.channels.get_mut(full)?;
-                ch.service = svc;
-                ch.phase = LogicalPhase::Active;
-                ch.upgrade_ctx = Some(P2pAdapterInfo {
-                    station,
-                    device_address: String::new(),
-                });
-            }
-            self.set_state(SessionState::Upgrading);
-            if let Some(raw) = request.user_data
-                && let Ok(Some(quick)) = decode_quick_peer_port(&raw)
-            {
-                let (req_id, key) = sdk::decode_quick_peer_port(&quick)?;
-                self.spawn_inbound_sdk(full, req_id, &key).await?;
-            }
-            return StagingLink::host(
-                self.channels.get(full)?,
-                &self.opts,
-                peer_query,
-                Some(user_data),
-                self.upgrade_tx.clone(),
-            );
-        }
-        #[cfg(target_os = "linux")]
-        let upgrade = if wants_upgrade {
-            match super::upgrade::prepare_query(self.opts.wifi_adapter()).await {
-                Ok((info, query)) => {
-                    self.channels.get_mut(full)?.upgrade_ctx = Some(info);
-                    self.set_state(SessionState::Upgrading);
-                    Some(query)
-                }
-                Err(_) => {
-                    tracing::warn!("cannot prepare selected Wi-Fi Direct adapter");
-                    return self.send_logical(
-                        full,
-                        &LogicalBody::ServiceResponse {
-                            response: make_service_response(1, Vec::new(), Some(1)),
-                            upgrade: None,
-                        },
-                        true,
-                    );
-                }
-            }
-        } else {
-            None
-        };
-        #[cfg(not(target_os = "linux"))]
-        let upgrade = None;
+            .and_then(|raw| decode_quick_peer_port(raw).ok().flatten())
+            .map(|quick| sdk::decode_quick_peer_port(&quick))
+            .transpose()?;
         let ch = self.channels.get_mut(full)?;
         ch.service = svc;
         ch.phase = LogicalPhase::Active;
-        self.send_logical(
-            full,
-            &LogicalBody::ServiceResponse {
-                response: make_service_response(0, user_data, Some(1)),
-                upgrade,
-            },
-            true,
-        )?;
-        if let Some(raw) = request.user_data
-            && let Ok(Some(quick)) = decode_quick_peer_port(&raw)
-        {
-            let (req_id, key) = sdk::decode_quick_peer_port(&quick)?;
+        if wants_upgrade {
+            let Some(station) = self.opts.wifi_adapter().map(str::to_owned) else {
+                tracing::warn!("cannot prepare upgrade: no Wi-Fi Direct adapter selected");
+                return self.send_service_response(full, 1, Vec::new(), None);
+            };
+            // Reserve the channel before processing an embedded SDK port request.
+            ch.upgrade_ctx = Some(P2pAdapterInfo {
+                station: station.clone(),
+                device_address: String::new(),
+            });
+            self.set_state(SessionState::Upgrading);
+            let query = upgrade_query
+                .as_deref()
+                .and_then(|raw| upgrade::decode_server_query(raw).ok().flatten());
+            UpgradeRequest::Inbound { full, user_data }.prepare(
+                station,
+                self.opts.timeout,
+                query,
+                self.upgrade_tx.clone(),
+            );
+        } else {
+            self.send_service_response(full, 0, user_data, None)?;
+        }
+        if let Some((req_id, key)) = quick {
             self.spawn_inbound_sdk(full, req_id, &key).await?;
         }
         Ok(())
+    }
+
+    fn send_service_response(
+        &mut self,
+        full: u32,
+        status: u64,
+        user_data: Vec<u8>,
+        upgrade: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.send_logical(
+            full,
+            &LogicalBody::ServiceResponse {
+                response: make_service_response(status, user_data, Some(1)),
+                upgrade,
+            },
+            true,
+        )
+    }
+
+    fn upgrade_busy(&self) -> bool {
+        self.channels.upgrading()
+            || self.secondary.is_some()
+            || self.staging.is_some()
+            || self
+                .shared
+                .state
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .state
+                == SessionState::Upgrading
     }
 
     fn handle_service_response(
@@ -873,10 +812,10 @@ impl SessionActor {
             }
             return Ok(());
         }
-        if let Some(raw) = upgrade {
-            return self.handle_upgrade_frame(full, &raw);
-        }
         if is_upgrade {
+            if let Some(raw) = upgrade {
+                self.handle_upgrade_frame(full, &raw)?;
+            }
             return Ok(());
         }
         self.send_logical(full, &LogicalBody::ack_ok(), true)?;
@@ -902,56 +841,31 @@ impl SessionActor {
     }
 
     fn handle_upgrade_frame(&mut self, full: u32, raw: &[u8]) -> Result<()> {
-        if let Some(query) = upgrade::decode_server_query(raw)? {
-            tracing::debug!(
-                session = %self.shared.id,
-                medium = query.medium,
-                can_be_server = query.can_be_server,
-                can_be_client = query.can_be_client,
-                role_pair_types = ?query.role_pair_types,
-                "peer ServerQuery received during upgrade"
-            );
-            #[cfg(target_os = "windows")]
+        if upgrade::decode_server_query(raw)?.is_some() {
+            // A query is not a rejection. Only the owner of this channel's group
+            // can answer it. A client still needs the peer's ServerAvailable.
+            if let Some(StagingLink {
+                full: staged,
+                role: StagingRole::Server { offer_frame, .. },
+                ..
+            }) = &self.staging
+                && *staged == full
             {
-                if let Some(offer_frame) = self.staging.as_ref().and_then(|st| match &st.role {
-                    StagingRole::Server { offer_frame, .. } if st.full == full => {
-                        Some(offer_frame.clone())
-                    }
-                    _ => None,
-                }) {
-                    self.send_logical(
-                        full,
-                        &LogicalBody::Ack {
-                            status_code: Some(0),
-                            user_data: Vec::new(),
-                            tunnel_port: None,
-                            upgrade: Some(offer_frame),
-                        },
-                        true,
-                    )?;
-                    tracing::debug!(
-                        session = %self.shared.id,
-                        full,
-                        "sent LogicalAck with GO ServerAvailable"
-                    );
-                    return Ok(());
-                }
-                return StagingLink::host(
-                    self.channels.get(full)?,
-                    &self.opts,
-                    Some(query),
-                    None,
-                    self.upgrade_tx.clone(),
-                );
-            }
-            #[cfg(target_os = "linux")]
-            {
-                self.fail_upgrade_channel(
+                self.send_logical(
                     full,
-                    "peer requested PC to host P2P GO (unsupported on Linux GC-only mode)".into(),
-                );
-                return Ok(());
+                    &LogicalBody::Ack {
+                        status_code: Some(0),
+                        user_data: Vec::new(),
+                        tunnel_port: None,
+                        upgrade: Some(offer_frame.clone()),
+                    },
+                    true,
+                )?;
             }
+            return Ok(());
+        }
+        if self.staging.is_some() || self.channels.get(full)?.upgrade_ctx.is_none() {
+            return Ok(());
         }
         let Some(offer) = UpgradeOffer::decode(raw)? else {
             return Ok(());
@@ -996,100 +910,90 @@ impl SessionActor {
                     Err(_) => {}
                 }
             }
-            UpgradeOutcome::Hosted {
-                full,
-                inbound_user_data,
-                result,
-            } => {
-                let pending = self
-                    .channels
-                    .get(full)
-                    .is_ok_and(|ch| ch.upgrade_ctx.is_some());
-                match result {
-                    Ok((stale, _)) if !pending || self.staging.is_some() => stale.close().await,
-                    Ok((staging, offer_frame)) => {
-                        let send_res = if let Some(user_data) = inbound_user_data {
-                            self.send_logical(
-                                full,
-                                &LogicalBody::ServiceResponse {
-                                    response: make_service_response(0, user_data, Some(1)),
-                                    upgrade: Some(offer_frame),
-                                },
-                                true,
-                            )
-                        } else {
-                            self.send_logical(full, &LogicalBody::Upgrade(offer_frame), true)
-                        };
-                        if let Err(err) = send_res {
-                            staging.close().await;
-                            self.fail_upgrade_channel(full, format!("send GO server offer: {err}"));
-                            return;
+            UpgradeOutcome::Prepared { request, result } => match request {
+                UpgradeRequest::Inbound { full, user_data } => {
+                    let Some(adapter) = self
+                        .channels
+                        .get_mut(full)
+                        .ok()
+                        .filter(|_| self.staging.is_none())
+                        .and_then(|ch| ch.upgrade_ctx.as_mut())
+                    else {
+                        if let Ok(PreparedUpgrade {
+                            staging: Some(stale),
+                            ..
+                        }) = result
+                        {
+                            stale.close().await;
                         }
-                        self.staging = Some(staging);
-                    }
-                    Err(err) if pending && self.staging.is_none() => {
-                        tracing::warn!(
-                            session = %self.shared.id,
-                            "start Wi-Fi Direct GO failed: {err:#}"
-                        );
-                        if inbound_user_data.is_some() {
-                            let _ = self.send_logical(
+                        return;
+                    };
+                    match result {
+                        Ok(prepared) => {
+                            *adapter = prepared.adapter;
+                            self.staging = prepared.staging;
+                            if let Err(err) =
+                                self.send_service_response(full, 0, user_data, Some(prepared.frame))
+                            {
+                                self.fail_upgrade_channel(
+                                    full,
+                                    format!("send upgrade response: {err}"),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let _ = self.send_service_response(full, 1, Vec::new(), None);
+                            self.fail_upgrade_channel(
                                 full,
-                                &LogicalBody::ServiceResponse {
-                                    response: make_service_response(1, Vec::new(), Some(1)),
-                                    upgrade: None,
-                                },
-                                true,
+                                format!("prepare Wi-Fi Direct: {err:#}"),
                             );
                         }
-                        self.fail_upgrade_channel(full, format!("start Wi-Fi Direct GO: {err}"));
                     }
-                    Err(_) => {}
                 }
-            }
-            UpgradeOutcome::OutboundHosted { reply, result } => match result {
-                Ok((mut staging, offer_frame)) => {
-                    if self.primary.kind() == LinkKind::Direct
+                UpgradeRequest::Outbound(reply) => {
+                    let mut prepared = match result {
+                        Ok(prepared) => prepared,
+                        Err(err) => {
+                            self.set_state(SessionState::Ready);
+                            let _ = reply.send(Err(err));
+                            return;
+                        }
+                    };
+                    if reply.is_closed()
+                        || self.primary.kind() == LinkKind::Direct
                         || self.channels.upgrading()
                         || self.secondary.is_some()
                         || self.staging.is_some()
                     {
-                        staging.close().await;
+                        if let Some(stale) = prepared.staging {
+                            stale.close().await;
+                        }
                         self.set_state(SessionState::Ready);
-                        let _ = reply.send(Err(anyhow!("link upgrade already in progress")));
+                        let _ = reply.send(Err(anyhow!("link upgrade no longer pending")));
                         return;
                     }
-                    let info = P2pAdapterInfo {
-                        station: self.opts.wifi_adapter().unwrap_or_default().to_owned(),
-                        device_address: String::new(),
-                    };
                     match self.open_outbound(
                         service::NETWORKING.into(),
                         service::TRUST_PAIR,
                         Vec::new(),
-                        Some(offer_frame),
-                        Some(info),
+                        Some(prepared.frame),
+                        Some(prepared.adapter),
                         Some(LogicalWaiter::Upgrade(reply)),
                     ) {
                         Ok(full) => {
-                            staging.full = full;
-                            tracing::debug!(
-                                session = %self.shared.id,
-                                full,
-                                "opened outbound upgrade channel with Windows GO offer"
-                            );
-                            self.staging = Some(staging);
+                            if let Some(staging) = &mut prepared.staging {
+                                staging.full = full;
+                            }
+                            self.staging = prepared.staging;
                         }
                         Err(err) => {
-                            staging.close().await;
+                            if let Some(stale) = prepared.staging {
+                                stale.close().await;
+                            }
                             self.set_state(SessionState::Ready);
                             tracing::warn!(session = %self.shared.id, "start upgrade failed: {err}");
                         }
                     }
-                }
-                Err(err) => {
-                    self.set_state(SessionState::Ready);
-                    let _ = reply.send(Err(err));
                 }
             },
         }
@@ -1132,6 +1036,12 @@ impl SessionActor {
                 self.retire_secondary("replaced by new secondary link")
                     .await;
             }
+            tracing::info!(
+                session = %self.shared.id,
+                primary = %self.primary.kind(),
+                secondary = %st.link.kind(),
+                "activated secondary physical link"
+            );
             self.secondary = Some(st.into_secondary());
             let pending = {
                 let ch = self.channels.get_mut(full)?;
@@ -1561,29 +1471,14 @@ impl SessionActor {
     }
 
     async fn shutdown(mut self, reason: String) {
-        tracing::info!(session = %self.shared.id, %reason, "session disconnected");
+        tracing::info!(session = %self.shared.id, link = %self.primary.kind(), %reason, "session disconnected");
         if let Some(tx) = self.ready_tx.take() {
             let _ = tx.send(Err(anyhow!("{reason}")));
         }
         self.channels.close_all(&reason);
         self.upgrade_rx.close();
         while let Some(out) = self.upgrade_rx.recv().await {
-            match out {
-                UpgradeOutcome::Joined {
-                    result: Ok(stale), ..
-                }
-                | UpgradeOutcome::Hosted {
-                    result: Ok((stale, _)),
-                    ..
-                } => stale.close().await,
-                UpgradeOutcome::OutboundHosted { reply, result } => {
-                    if let Ok((stale, _)) = result {
-                        stale.close().await;
-                    }
-                    let _ = reply.send(Err(anyhow!("{reason}")));
-                }
-                _ => {}
-            }
+            out.discard().await;
         }
         if let Some(st) = self.staging.take() {
             st.close().await;
@@ -1763,6 +1658,64 @@ mod tests {
         let services = device.services_map();
         assert!(services.contains(&(service::CAMERA_METADATA.into(), vec![])));
         assert!(services.contains(&(service::CAMERA_COMMAND.into(), vec![1; 4])));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn peer_query_does_not_cancel_client_upgrade_or_primary_networking() -> Result<()> {
+        let (mut actor, session, mut peer) = staged_actor(2, false).await?;
+        let staging = actor.staging.take();
+        for (full, service) in [(1, service::NETWORKING), (2, service::PC_MISHARE_TRANSFER)] {
+            let mut ch = LogicalChannel::new(
+                PhysicalSlot::Primary,
+                full as u8,
+                7,
+                full,
+                service.into(),
+                service::TRUST_PAIR,
+                false,
+            );
+            ch.phase = LogicalPhase::Active;
+            actor.channels.insert(ch);
+        }
+        actor.networking_full = Some(1);
+        actor.channels.get_mut(2)?.upgrade_ctx = Some(P2pAdapterInfo {
+            station: "radio".into(),
+            device_address: String::new(),
+        });
+        let key = [11; 32];
+        actor.channels.get_mut(2)?.key = Some(Zeroizing::new(key));
+        actor.set_state(SessionState::Upgrading);
+        actor
+            .handle_upgrade_outcome(UpgradeOutcome::Prepared {
+                request: UpgradeRequest::Inbound {
+                    full: 2,
+                    user_data: Vec::new(),
+                },
+                result: Ok(PreparedUpgrade::client(P2pAdapterInfo {
+                    station: "radio".into(),
+                    device_address: "local".into(),
+                })),
+            })
+            .await;
+        actor.primary.flush().await?;
+        let response = tokio::time::timeout(Duration::from_secs(2), peer.recv()).await??;
+        let env = LogicalEnvelope::decode(&response)?;
+        let body = LogicalBody::decode_inner(&aes_decrypt(&key, &env.body)?)?;
+        let advertised = upgrade::decode_server_query(body.upgrade_frame().unwrap())?.unwrap();
+        assert_eq!(advertised.address, "local");
+        assert!(advertised.can_be_client && !advertised.can_be_server);
+
+        let query = upgrade::query("peer", upgrade::UpgradeMedium::P2p);
+        actor.handle_upgrade_frame(1, &query)?;
+        actor.handle_upgrade_frame(2, &query)?;
+        assert!(actor.channels.get(1).is_ok());
+        assert!(actor.channels.get(2)?.upgrade_ctx.is_some());
+        assert_eq!(session.summary().state, SessionState::Upgrading);
+        actor.staging = staging;
+        actor.handle_upgrade_frame(2, &query)?;
+        assert!(actor.staging.is_some());
+        assert!(actor.channels.get(2)?.upgrade_ctx.is_some());
         Ok(())
     }
 
@@ -1974,7 +1927,7 @@ mod tests {
 
         const SERVER_ID: &[u8] = b"go-server-123456";
         let full = 789;
-        let (mut actor, session, _primary_peer) = staged_actor(full, false).await?;
+        let (mut actor, session, mut primary_peer) = staged_actor(full, false).await?;
         let mut go_path = loopback_path();
         go_path.kind = LinkKind::Direct;
         go_path.peer_ip = Ipv4Addr::UNSPECIFIED;
@@ -1986,7 +1939,7 @@ mod tests {
             medium: upgrade::UpgradeMedium::P2p,
             role: StagingRole::Server {
                 server_id: SERVER_ID.to_vec(),
-                offer_frame: Vec::new(),
+                offer_frame: b"prepared offer".to_vec(),
             },
             peer_port: 0,
             outbound: false,
@@ -2021,6 +1974,19 @@ mod tests {
         primary_net.phase = LogicalPhase::Active;
         actor.networking_full = Some(999);
         actor.channels.insert(primary_net);
+
+        // The group owner answers another query on the primary link with the same offer.
+        let query = upgrade::query("phone", upgrade::UpgradeMedium::P2p);
+        actor.handle_upgrade_frame(full, &query)?;
+        actor.primary.flush().await?;
+        let raw = tokio::time::timeout(Duration::from_secs(2), primary_peer.recv()).await??;
+        let ack = LogicalEnvelope::decode(&raw)?;
+        assert_eq!(ack.full, full);
+        assert!(matches!(
+            LogicalBody::decode_inner(&aes_decrypt(&key, &ack.body)?)?,
+            LogicalBody::Ack { status_code: Some(0), upgrade: Some(frame), .. }
+                if frame == b"prepared offer"
+        ));
 
         // Defer inbound SDK until GO authentication completes.
         actor.spawn_inbound_sdk(full, 50, &[9; 32]).await?;

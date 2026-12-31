@@ -15,13 +15,6 @@ use tokio::{
 enum Peer {
     Connected(SocketAddr),
     AwaitingIp(Ipv4Addr),
-    #[cfg_attr(
-        all(not(target_os = "windows"), not(test)),
-        expect(
-            dead_code,
-            reason = "used by Windows GO KCP listening and cross-platform tests"
-        )
-    )]
     AwaitingSubnet([u8; 3]),
     Learned(SocketAddr),
 }
@@ -52,13 +45,6 @@ impl KcpSocket {
 
     /// Listen for the first valid KCP datagram from any peer on `local`'s `/24` subnet
     /// and lock onto that sender's `SocketAddr`.
-    #[cfg_attr(
-        all(not(target_os = "windows"), not(test)),
-        expect(
-            dead_code,
-            reason = "used by Windows GO KCP listening and cross-platform tests"
-        )
-    )]
     pub async fn listen_any(local: Ipv4Addr, target: &NetBindTarget) -> Result<Self> {
         let udp = net::bind_udp(local, 0, Some(target)).await?;
         let [a, b, c, _] = local.octets();

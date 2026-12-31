@@ -49,14 +49,34 @@ impl P2pLease {
     }
 }
 
-/// Active Windows Wi-Fi Direct Autonomous Group Owner (GO) lease and SoftAP credentials.
-#[cfg(target_os = "windows")]
+/// Active Wi-Fi Direct group owner lease and credentials.
 pub struct P2pGoLease {
     pub ssid: String,
     pub password: String,
     pub local_ip: Ipv4Addr,
     pub bind_target: NetBindTarget,
     pub lease: P2pLease,
+}
+
+/// Only a group owner has a listening endpoint before negotiation starts.
+pub(crate) async fn prepare_group(
+    station: &str,
+    timeout: Duration,
+) -> Result<(P2pAdapterInfo, Option<P2pGoLease>)> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = timeout;
+        Ok((prepare_adapter(station).await?, None))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let group = start_group(station, timeout).await?;
+        let info = P2pAdapterInfo {
+            station: station.to_owned(),
+            device_address: String::new(),
+        };
+        Ok((info, Some(group)))
+    }
 }
 
 pub async fn prepare_adapter(adapter_id: &str) -> Result<P2pAdapterInfo> {

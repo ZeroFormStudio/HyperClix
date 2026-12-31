@@ -47,16 +47,6 @@ impl WifiCapabilities {
     }
 }
 
-#[cfg(target_os = "linux")]
-pub(super) async fn prepare_query(
-    adapter_id: Option<&str>,
-) -> Result<(p2p::P2pAdapterInfo, Vec<u8>)> {
-    let id = adapter_id.context("no Wi-Fi Direct adapter selected")?;
-    let info = p2p::prepare_adapter(id).await?;
-    let query = upgrade::query(&info.device_address, UpgradeMedium::P2p);
-    Ok((info, query))
-}
-
 /// Join the peer's upgrade endpoint: LAN on any platform, or P2P GC on Linux.
 async fn join_upgrade_link(
     station: &str,
@@ -112,24 +102,94 @@ pub(super) enum UpgradeOutcome {
         full: u32,
         result: Result<StagingLink>,
     },
-    #[cfg_attr(
-        not(target_os = "windows"),
-        expect(dead_code, reason = "constructed by Windows GO hosting")
-    )]
-    Hosted {
-        full: u32,
-        /// Present for inbound `ServiceRequest` replies (`ServiceResponse`); `None` for outbound upgrades.
-        inbound_user_data: Option<Vec<u8>>,
-        result: Result<(StagingLink, Vec<u8>)>,
+    Prepared {
+        request: UpgradeRequest,
+        result: Result<PreparedUpgrade>,
     },
-    #[cfg_attr(
-        not(target_os = "windows"),
-        expect(dead_code, reason = "constructed by Windows outbound GO hosting")
-    )]
-    OutboundHosted {
-        reply: oneshot::Sender<Result<()>>,
-        result: Result<(StagingLink, Vec<u8>)>,
-    },
+}
+
+impl UpgradeOutcome {
+    async fn deliver(self, tx: mpsc::Sender<Self>) {
+        if let Err(error) = tx.send(self).await {
+            error.0.discard().await;
+        }
+    }
+
+    pub(super) async fn discard(self) {
+        let staging = match self {
+            Self::Joined { result, .. } => result.ok(),
+            Self::Prepared { result, .. } => result.ok().and_then(|prepared| prepared.staging),
+        };
+        if let Some(stale) = staging {
+            stale.close().await;
+        }
+    }
+}
+
+pub(super) enum UpgradeRequest {
+    Outbound(oneshot::Sender<Result<()>>),
+    Inbound { full: u32, user_data: Vec<u8> },
+}
+
+pub(super) struct PreparedUpgrade {
+    pub adapter: p2p::P2pAdapterInfo,
+    pub frame: Vec<u8>,
+    pub staging: Option<StagingLink>,
+}
+
+impl PreparedUpgrade {
+    pub(super) fn client(adapter: p2p::P2pAdapterInfo) -> Self {
+        let frame = upgrade::query(&adapter.device_address, UpgradeMedium::P2p);
+        Self {
+            adapter,
+            frame,
+            staging: None,
+        }
+    }
+}
+
+impl UpgradeRequest {
+    pub(super) fn prepare(
+        self,
+        station: String,
+        timeout: Duration,
+        peer_query: Option<upgrade::ServerQueryInfo>,
+        tx: mpsc::Sender<UpgradeOutcome>,
+    ) {
+        tokio::spawn(async move {
+            let result = self
+                .prepare_group(&station, timeout, peer_query.as_ref())
+                .await;
+            UpgradeOutcome::Prepared {
+                request: self,
+                result,
+            }
+            .deliver(tx)
+            .await;
+        });
+    }
+
+    async fn prepare_group(
+        &self,
+        station: &str,
+        timeout: Duration,
+        peer_query: Option<&upgrade::ServerQueryInfo>,
+    ) -> Result<PreparedUpgrade> {
+        let (adapter, group) = p2p::prepare_group(station, timeout).await?;
+        let Some(group) = group else {
+            return Ok(PreparedUpgrade::client(adapter));
+        };
+        let (full, outbound) = match self {
+            Self::Outbound(_) => (0, true),
+            Self::Inbound { full, .. } => (*full, false),
+        };
+        let (staging, frame) = host_group(full, outbound, group, peer_query).await?;
+        Ok(PreparedUpgrade {
+            adapter,
+            frame,
+            staging: Some(staging),
+        })
+    }
 }
 
 /// Active auxiliary physical link (e.g. phone-initiated P2P link for MiShare) that coexists with primary.
@@ -188,22 +248,8 @@ pub(super) enum StagingRole {
         device_addr: String,
     },
     /// Local host acts as P2P Autonomous GO and awaits the peer's `PhysicalSync` + `ClientIntroduction`.
-    #[cfg_attr(
-        all(not(target_os = "windows"), not(test)),
-        expect(
-            dead_code,
-            reason = "constructed by Windows GO hosting and cross-platform tests"
-        )
-    )]
     Server {
         server_id: Vec<u8>,
-        #[cfg_attr(
-            not(target_os = "windows"),
-            expect(
-                dead_code,
-                reason = "read when replying to peer ServerQuery during Windows outbound upgrade"
-            )
-        )]
         offer_frame: Vec<u8>,
     },
 }
@@ -247,75 +293,9 @@ impl StagingLink {
                     peer_port: offer.wifi.kcp_port,
                     outbound,
                 });
-            if let Err(error) = tx.send(UpgradeOutcome::Joined { full, result }).await
-                && let UpgradeOutcome::Joined {
-                    result: Ok(stale), ..
-                } = error.0
-            {
-                stale.close().await;
-            }
+            UpgradeOutcome::Joined { full, result }.deliver(tx).await;
         });
         Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(super) fn host(
-        ch: &LogicalChannel,
-        opts: &ConnectOptions,
-        peer_query: Option<upgrade::ServerQueryInfo>,
-        inbound_user_data: Option<Vec<u8>>,
-        tx: mpsc::Sender<UpgradeOutcome>,
-    ) -> Result<()> {
-        let station = opts
-            .wifi_adapter()
-            .context("no Wi-Fi Direct adapter selected")?
-            .to_owned();
-        let (full, outbound, timeout) = (ch.full, ch.outbound, opts.timeout);
-        tokio::spawn(async move {
-            let result =
-                host_windows_go(full, outbound, &station, peer_query.as_ref(), timeout).await;
-            if let Err(error) = tx
-                .send(UpgradeOutcome::Hosted {
-                    full,
-                    inbound_user_data,
-                    result,
-                })
-                .await
-                && let UpgradeOutcome::Hosted {
-                    result: Ok((stale, _)),
-                    ..
-                } = error.0
-            {
-                stale.close().await;
-            }
-        });
-        Ok(())
-    }
-
-    #[cfg(target_os = "windows")]
-    pub(super) fn host_outbound(
-        opts: &ConnectOptions,
-        reply: oneshot::Sender<Result<()>>,
-        tx: mpsc::Sender<UpgradeOutcome>,
-    ) {
-        let Some(station) = opts.wifi_adapter().map(str::to_owned) else {
-            let _ = reply.send(Err(anyhow::anyhow!("no Wi-Fi Direct adapter selected")));
-            return;
-        };
-        let timeout = opts.timeout;
-        tokio::spawn(async move {
-            let result = host_windows_go(0, true, &station, None, timeout).await;
-            if let Err(error) = tx
-                .send(UpgradeOutcome::OutboundHosted { reply, result })
-                .await
-                && let UpgradeOutcome::OutboundHosted {
-                    result: Ok((stale, _)),
-                    ..
-                } = error.0
-            {
-                stale.close().await;
-            }
-        });
     }
 
     pub(super) fn sync(&mut self, account: &Account, opts: &ConnectOptions) -> Result<()> {
@@ -415,15 +395,12 @@ impl StagingLink {
     }
 }
 
-#[cfg(target_os = "windows")]
-async fn host_windows_go(
+async fn host_group(
     full: u32,
     outbound: bool,
-    station: &str,
+    go: p2p::P2pGoLease,
     peer_query: Option<&upgrade::ServerQueryInfo>,
-    timeout: Duration,
 ) -> Result<(StagingLink, Vec<u8>)> {
-    let go = p2p::start_group(station, timeout).await?;
     let path = IpLink {
         kind: LinkKind::Direct,
         hotspot_client: false,
@@ -444,11 +421,10 @@ async fn host_windows_go(
     tracing::debug!(
         full,
         outbound,
-        ssid = %go.ssid,
         local_ip = %go.local_ip,
         kcp_port,
         ?role_pair_types,
-        "built Windows GO ServerAvailable offer"
+        "built GO ServerAvailable offer"
     );
     let offer_frame = upgrade::server_available(&upgrade::ServerOffer {
         server_id: server_id.clone(),
