@@ -6,6 +6,7 @@ mod settings;
 mod shell;
 mod store;
 mod system;
+mod transfers;
 mod util;
 mod viewer;
 mod workspace;

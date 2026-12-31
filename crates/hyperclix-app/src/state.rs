@@ -16,7 +16,7 @@ use hyperclix_core::{
     TransferDirection, TransferEvent, TransferTask, WifiConcurrencyInfo, features::apps, net,
     paths, probe_wifi_concurrency,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{broadcast, mpsc};
 
 /// Human-readable device label derived from a `SessionSummary`.
@@ -99,7 +99,6 @@ pub struct Connection {
     pub mirror_request: Option<(u64, bool)>,
     pub transfers: HashMap<String, TransferTask>,
     pub transfer_directions: HashMap<String, TransferDirection>,
-    pub last_transfer: Option<(TransferDirection, TransferEvent)>,
     receive_task_id: Option<String>,
     receive_started: bool,
 }
@@ -118,7 +117,6 @@ impl Connection {
             mirror_request: None,
             transfers: HashMap::new(),
             transfer_directions: HashMap::new(),
-            last_transfer: None,
             receive_task_id: None,
             receive_started: false,
         }
@@ -195,11 +193,34 @@ pub enum Event {
     Lifecycle(Lifecycle),
 }
 
+/// Current UTC HH:MM:SS timestamp using only std (zero extra time crate).
+pub(crate) fn short_time_label() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let h = (secs / 3600) % 24;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+/// Terminal transfers stay available after a device disconnects, until sign-out or exit.
+pub struct TransferRecord {
+    pub task_id: String,
+    pub session_id: String,
+    pub device_name: String,
+    pub timestamp: String,
+    pub direction: TransferDirection,
+    pub event: TransferEvent,
+}
+
 pub struct AppState {
     config: Config,
     pub logs: LogHub,
     account: Option<Account>,
     sessions: HashMap<String, Connection>,
+    pub(crate) transfer_history: Vec<Arc<TransferRecord>>,
     sink: broadcast::Sender<CoreEvent>,
     events: broadcast::Receiver<CoreEvent>,
     clipboard: ClipboardBridge,
@@ -244,6 +265,7 @@ impl AppState {
             logs,
             account,
             sessions: HashMap::new(),
+            transfer_history: Vec::new(),
             sink,
             events,
             clipboard: ClipboardBridge::default(),
@@ -349,6 +371,7 @@ impl AppState {
     ) -> Result<()> {
         self.disconnect_all().await;
         self.account = Some(Account::register(paths::account_dir(), Some(&creds)).await?);
+        self.transfer_history.clear();
         Ok(())
     }
 
@@ -361,6 +384,7 @@ impl AppState {
         self.disconnect_all().await;
         tokio::task::spawn_blocking(|| Account::remove(paths::account_dir())).await??;
         self.account = None;
+        self.transfer_history.clear();
         Ok(())
     }
 
@@ -894,7 +918,7 @@ impl AppState {
                 event,
             } => {
                 let mut should_rearm = false;
-                let mut completed_summary = None;
+                let mut completed = None;
                 {
                     let Some(c) = self.sessions.get_mut(&session_id) else {
                         return Ok(());
@@ -919,7 +943,10 @@ impl AppState {
                             | TransferEvent::Failed { .. }
                     );
                     if terminal {
-                        c.transfers.remove(&task_id);
+                        // A rearmed idle receiver can still emit its cancellation event.
+                        if c.transfers.remove(&task_id).is_none() {
+                            return Ok(());
+                        }
                         c.transfer_directions.remove(&task_id);
                         let suppress_idle_cancel = is_auto_receive
                             && !c.receive_started
@@ -934,25 +961,34 @@ impl AppState {
                                 c.is_connected() && c.summary().state != SessionState::Disconnected;
                         }
                         if !suppress_idle_cancel {
-                            if let (TransferDirection::Receive, TransferEvent::Complete(summary)) =
-                                (direction, &event)
-                            {
-                                completed_summary = Some(summary.clone());
-                            }
-                            c.last_transfer = Some((direction, event));
+                            let record = Arc::new(TransferRecord {
+                                session_id: session_id.clone(),
+                                task_id,
+                                device_name: device_display_name(&c.summary()),
+                                timestamp: short_time_label(),
+                                direction,
+                                event,
+                            });
+                            self.transfer_history.insert(0, record.clone());
+                            self.transfer_history.truncate(50);
+                            completed = Some(record);
                         }
                     } else if c.transfers.contains_key(&task_id) {
                         c.transfer_directions.insert(task_id, direction);
                     }
                 }
-                if self.config.notify_on_receive
-                    && let Some(summary) = completed_summary
-                    && let Some(n) = &mut self.notifications
-                {
-                    n.received(self.config.language, &summary).await?;
-                }
                 if should_rearm {
                     self.arm_receive(&session_id);
+                }
+                if self.config.notify_on_receive
+                    && let Some(TransferRecord {
+                        direction: TransferDirection::Receive,
+                        event: TransferEvent::Complete(summary),
+                        ..
+                    }) = completed.as_deref()
+                    && let Some(n) = &mut self.notifications
+                {
+                    n.received(self.config.language, summary).await?;
                 }
             }
             CoreEvent::RelayScreenRequested {

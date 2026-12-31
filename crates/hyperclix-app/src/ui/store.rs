@@ -5,7 +5,10 @@ pub use crate::actor::{
 };
 
 use crate::{
-    config::Config, i18n::Language, logs::LogReader, state::Environment,
+    config::Config,
+    i18n::Language,
+    logs::LogReader,
+    state::{Environment, TransferRecord},
     ui::util::decode_render_image,
 };
 use gpui::{Context, RenderImage};
@@ -33,6 +36,7 @@ pub struct AppStore {
     pub account: Option<AccountSummary>,
     pub account_avatar: Option<Arc<RenderImage>>,
     pub sessions: Vec<SessionView>,
+    pub transfer_history: Vec<Arc<TransferRecord>>,
     pub selected_session_id: Option<String>,
     pub environment: Option<Environment>,
     pub checking_env: bool,
@@ -63,6 +67,7 @@ impl AppStore {
             account: initial.account,
             account_avatar: None,
             sessions: initial.sessions,
+            transfer_history: initial.transfer_history,
             selected_session_id: None,
             environment: None,
             checking_env: false,
@@ -178,6 +183,7 @@ impl AppStore {
                     self.account_avatar = None;
                 }
                 self.sessions = snap.sessions;
+                self.transfer_history = snap.transfer_history;
                 if let Some(sel) = &self.selected_session_id
                     && !self.sessions.iter().any(|s| &s.summary.session_id == sel)
                 {

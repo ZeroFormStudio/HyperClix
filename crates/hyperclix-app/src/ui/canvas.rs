@@ -4,6 +4,7 @@ use crate::{
     state::Peer,
     ui::{
         store::{AppStore, SessionView, UiCommand},
+        transfers,
         util::{
             DEVICE_TYPE_PHONE, default_device_name, device_icon, format_bytes, link_label,
             prompt_and_send_files, session_state_label,
@@ -27,7 +28,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use hyperclix_core::{BleDevice, LanEndpoint, RelayContent, TransferDirection, TransferEvent};
+use hyperclix_core::{BleDevice, LanEndpoint, RelayContent, TransferEvent};
 use std::net::Ipv4Addr;
 
 #[derive(Clone, Debug)]
@@ -1051,6 +1052,10 @@ impl DeviceCanvas {
             _ => None,
         };
 
+        let last_transfer = store
+            .transfer_history
+            .iter()
+            .find(|record| record.session_id == sid && session.transfers.is_empty());
         let transfer_label = session
             .transfers
             .first()
@@ -1073,12 +1078,9 @@ impl DeviceCanvas {
                 _ => lang.text("app.transfer.transferring").to_owned(),
             })
             .or_else(|| {
-                session.last_transfer.as_ref().map(|(dir, ev)| {
-                    let prefix = match dir {
-                        TransferDirection::Receive => lang.text("common.dir.incoming"),
-                        TransferDirection::Send => lang.text("common.dir.outgoing"),
-                    };
-                    match ev {
+                last_transfer.map(|record| {
+                    let prefix = transfers::direction_label(record.direction, lang);
+                    match &record.event {
                         TransferEvent::Complete(s) => {
                             format!("{prefix} · {}", format_bytes(s.bytes))
                         }
@@ -1352,11 +1354,39 @@ impl DeviceCanvas {
                                     .when_some(transfer_label, |r, text| {
                                         r.child(
                                             div()
+                                                .id("dock-transfer-details")
                                                 .flex_1()
                                                 .truncate()
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
-                                                .child(text),
+                                                .child(text)
+                                                .when_some(
+                                                    last_transfer.filter(|record| {
+                                                        matches!(
+                                                            record.event,
+                                                            TransferEvent::Complete(_)
+                                                        )
+                                                    }),
+                                                    |label, record| {
+                                                        let record = record.clone();
+                                                        label
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.text_color(theme.primary)
+                                                                    .underline()
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    transfers::open_details(
+                                                                        this.store.clone(),
+                                                                        record.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                    },
+                                                ),
                                         )
                                     }),
                             ),
@@ -2133,7 +2163,6 @@ mod tests {
             call: None,
             apps: Vec::new(),
             transfers: Vec::new(),
-            last_transfer: None,
         }
     }
 

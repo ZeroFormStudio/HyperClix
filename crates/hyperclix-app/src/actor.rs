@@ -4,7 +4,10 @@ use crate::{
     config::{self, Config, SavedDevice, WindowSize},
     media::MediaSession,
     notify,
-    state::{AppState, Environment, Event, Peer, device_display_name, probe_environment},
+    state::{
+        AppState, Environment, Event, Peer, TransferRecord, device_display_name, probe_environment,
+        short_time_label,
+    },
 };
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -61,7 +64,6 @@ pub struct SessionView {
     pub call: Option<CallSnapshot>,
     pub apps: Vec<PhoneApp>,
     pub transfers: Vec<ActiveTransfer>,
-    pub last_transfer: Option<(TransferDirection, TransferEvent)>,
 }
 
 impl SessionView {
@@ -113,6 +115,7 @@ pub struct StoreSnapshot {
     pub config: Config,
     pub account: Option<AccountSummary>,
     pub sessions: Vec<SessionView>,
+    pub transfer_history: Vec<Arc<TransferRecord>>,
 }
 
 pub enum AppSignal {
@@ -206,6 +209,7 @@ pub enum UiCommand {
         task_id: String,
     },
     OpenReceivedDir,
+    OpenTransferPath(PathBuf),
     OpenLogsDir,
     OpenUrl(String),
     SetClipboard {
@@ -282,7 +286,6 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
                 call: c.call_snapshot(),
                 apps: c.apps.clone(),
                 transfers,
-                last_transfer: c.last_transfer.clone(),
             }
         })
         .collect();
@@ -291,6 +294,7 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
         config: app.config().clone(),
         account: app.account(),
         sessions,
+        transfer_history: app.transfer_history.clone(),
     }
 }
 
@@ -648,6 +652,20 @@ pub async fn run_actor(
                             if let Err(err) = notify::open_path(path).await {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                             }
+                        }
+                    }
+                    UiCommand::OpenTransferPath(path) => {
+                        let result = match tokio::fs::try_exists(&path).await {
+                            Ok(true) => notify::open_path(path).await,
+                            Ok(false) => {
+                                let message = app.config().language.text("files.pathMissing").to_owned();
+                                let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, message));
+                                continue;
+                            }
+                            Err(err) => Err(err.into()),
+                        };
+                        if let Err(err) = result {
+                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
                     }
                     UiCommand::OpenLogsDir => {
@@ -1171,18 +1189,6 @@ fn match_saved_peer(
 fn decode_data_url(data_url: &str) -> Option<Vec<u8>> {
     let (_, b64) = data_url.split_once(",")?;
     STANDARD.decode(b64.trim()).ok()
-}
-
-/// Current UTC HH:MM:SS timestamp using only std (zero extra time crate).
-fn short_time_label() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let h = (secs / 3600) % 24;
-    let m = (secs / 60) % 60;
-    let s = secs % 60;
-    format!("{h:02}:{m:02}:{s:02} UTC")
 }
 
 async fn check_github_release() -> UpdateStatus {

@@ -4,6 +4,7 @@ use crate::{
     sys::window::CLIPBOARD_BACKEND_NAME,
     ui::{
         store::{AppStore, SessionView, UiCommand},
+        transfers,
         util::{device_icon, format_bytes, link_badge, prompt_and_send_files},
     },
 };
@@ -23,7 +24,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use hyperclix_core::{CameraOptions, TransferDirection, TransferEvent};
+use hyperclix_core::{CameraOptions, TransferEvent};
 
 const CAMERA_PRESETS: &[(u32, u32, &str)] = &[
     (1280, 720, "720p (1280×720)"),
@@ -300,12 +301,37 @@ impl Render for FilesPage {
         let store = self.store.read(cx);
         let lang = store.lang();
         let sessions = store.sessions.clone();
-        let Some(session) = self.effective_target(store).cloned() else {
-            return render_no_device_placeholder(&self.store, cx);
+        let Some(session) = self.effective_target(store) else {
+            if store.transfer_history.is_empty() {
+                return render_no_device_placeholder(&self.store, cx);
+            }
+            return v_flex()
+                .size_full()
+                .p_5()
+                .gap_4()
+                .child(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child(lang.text("nav.files").to_owned()),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.text("common.connectPhoneFirst").to_owned()),
+                )
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .overflow_y_scrollbar()
+                        .child(transfers::history(&self.store, cx)),
+                )
+                .into_any_element();
         };
         let sid = session.summary.session_id.clone();
         let device_name = session.name();
-        let ip_link = session.is_ip_link();
+        let ip_link = session.connected && session.is_ip_link();
         let received_dir = store
             .config
             .received_path()
@@ -456,10 +482,7 @@ impl Render for FilesPage {
                     .gap_2()
                     .children(all_transfers.into_iter().enumerate().map(
                         |(i, (tx_sid, tx_dev, task))| {
-                            let dir_label = match task.direction {
-                                TransferDirection::Receive => lang.text("common.dir.incoming"),
-                                TransferDirection::Send => lang.text("common.dir.outgoing"),
-                            };
+                            let dir_label = transfers::direction_label(task.direction, lang);
                             let (desc, pct) = match &task.event {
                                 TransferEvent::Preparing => {
                                     (lang.text("app.transfer.preparing").to_owned(), 0.0_f32)
@@ -485,7 +508,7 @@ impl Render for FilesPage {
                                     (
                                         format!(
                                             "{filename} ({}/{}) · {} / {}",
-                                            file_index + 1,
+                                            file_index,
                                             file_count,
                                             format_bytes(*transferred),
                                             format_bytes(*total)
@@ -561,44 +584,8 @@ impl Render for FilesPage {
                                 )
                         },
                     ))
-                    .when_some(session.last_transfer.as_ref(), |col, (dir, ev)| {
-                        let dir_label = match dir {
-                            TransferDirection::Receive => lang.text("common.dir.incoming"),
-                            TransferDirection::Send => lang.text("common.dir.outgoing"),
-                        };
-                        let summary_text = match ev {
-                            TransferEvent::Complete(s) => format!(
-                                "{} · {} ({})",
-                                lang.text("app.transfer.completed"),
-                                lang.format(
-                                    "dashboard.filesCount",
-                                    &[("count", &s.files.len().to_string())]
-                                ),
-                                format_bytes(s.bytes)
-                            ),
-                            TransferEvent::Failed { message } => message.clone(),
-                            TransferEvent::Cancelled => {
-                                lang.text("app.transfer.cancelled").to_owned()
-                            }
-                            _ => return col,
-                        };
-                        col.child(
-                            h_flex()
-                                .p_3()
-                                .gap_2()
-                                .rounded_lg()
-                                .border_1()
-                                .border_color(theme.border)
-                                .bg(theme.muted.opacity(0.2))
-                                .items_center()
-                                .child(Icon::new(IconName::CircleCheck).size_4())
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(format!("{dir_label} · {summary_text}")),
-                                ),
-                        )
+                    .when(!store.transfer_history.is_empty(), |col| {
+                        col.child(transfers::history(&self.store, cx))
                     }),
             )
             .into_any_element()

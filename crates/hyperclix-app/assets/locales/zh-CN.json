@@ -161,6 +161,9 @@
   "apps.loading": "正在加载手机应用…",
   "apps.empty": "暂无匹配应用",
 
+  "files.history": "传输记录",
+  "files.details": "传输详情",
+  "files.pathMissing": "找不到该文件或目录，可能已移动或删除。",
   "files.dropzone": "点击选择文件或直接拖入窗口发送",
   "files.dropzoneToDevice": "点击选择文件或拖入窗口，发送到 {device}",
   "files.sendTarget": "目标设备",

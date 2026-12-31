@@ -161,6 +161,9 @@
   "apps.loading": "Loading phone apps…",
   "apps.empty": "No matching apps",
 
+  "files.history": "Transfer history",
+  "files.details": "Transfer details",
+  "files.pathMissing": "This file or folder may have been moved or deleted.",
   "files.dropzone": "Click to choose files or drop them here to send",
   "files.dropzoneToDevice": "Click to choose files or drop here to send to {device}",
   "files.sendTarget": "Target device",
