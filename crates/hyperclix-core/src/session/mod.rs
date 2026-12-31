@@ -342,10 +342,38 @@ impl Session {
         let id = opts.lan_adapter().context("no LAN adapter selected")?;
         let adapter = LanAdapter::resolve(id).await?;
         let (ble_ev, _) = broadcast::channel(32);
-        let ble = Self::connect_ble(account.clone(), dev, opts.clone(), ble_ev).await?;
-        let ep = resolve_peer_lan(ble.peer_network_device().as_ref(), adapter.gateway);
-        let _ = ble.close().await;
-        Self::start_lan(account, adapter, ep?, opts, events).await
+        let ble = Self::connect_ble(account, dev, opts.clone(), ble_ev).await?;
+        ble.handoff_to_lan(adapter, opts, events).await
+    }
+
+    async fn handoff_to_lan(
+        self,
+        adapter: LanAdapter,
+        opts: ConnectOptions,
+        events: broadcast::Sender<CoreEvent>,
+    ) -> Result<Self> {
+        // Keep the authenticated bootstrap link alive until the LAN handshake finishes.
+        let peer = self.peer_network_device();
+        let result = match resolve_peer_lan(peer.as_ref(), adapter.gateway) {
+            Ok(ep) => {
+                tracing::info!(
+                    session = %self.id(),
+                    advertised_ip = peer.as_ref().and_then(NetworkDeviceExt::lan_ip_addr).is_some(),
+                    port = ep.port,
+                    "starting BLE to LAN handoff"
+                );
+                Self::start_lan(self.account().clone(), adapter, ep, opts, events).await
+            }
+            Err(err) => Err(err),
+        };
+        match &result {
+            Ok(lan) => {
+                tracing::info!(session = %self.id(), lan_session = %lan.id(), "BLE to LAN handoff ready")
+            }
+            Err(err) => tracing::warn!(session = %self.id(), "BLE to LAN handoff failed: {err:#}"),
+        }
+        let _ = self.close().await;
+        result
     }
 
     pub async fn connect_ble_to_p2p(
@@ -904,6 +932,36 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&pc_dir);
         let _ = std::fs::remove_dir_all(&ph_dir);
         (session, peer_task.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn lan_handoff_keeps_bootstrap_alive_through_sync_and_closes_it_on_failure() -> Result<()>
+    {
+        let (bootstrap, _peer) = ready_lan_pair().await;
+        let mut events = bootstrap.subscribe();
+        let local = Ipv4Addr::LOCALHOST;
+        let mut lan = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        let mut device = bootstrap.peer_network_device().unwrap();
+        device.lan_port = Some(lan.local_port()?.into());
+        bootstrap.shared.apply_peer_device(device);
+        let adapter = LanAdapter::resolve(&crate::sys::net::loopback_adapter()).await?;
+        let handoff = tokio::spawn(bootstrap.clone().handoff_to_lan(
+            adapter,
+            ConnectOptions::default(),
+            broadcast::channel(8).0,
+        ));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let sync = PhysicalFrame::decode(&lan.recv().await?)?;
+            assert!(matches!(sync.body, PhysicalBody::SyncRequest(_)));
+            assert_eq!(bootstrap.summary().state, SessionState::Ready);
+            lan.queue(&PhysicalFrame::close(123).encode())?;
+            lan.flush().await?;
+            assert!(handoff.await?.is_err());
+            while !matches!(events.recv().await?, CoreEvent::Disconnected { .. }) {}
+            assert_eq!(bootstrap.summary().state, SessionState::Disconnected);
+            Ok(())
+        })
+        .await?
     }
 
     #[tokio::test]
