@@ -100,3 +100,95 @@ jobs:
             echo "Forbidden direct dependency declared in Cargo.toml" >&2
             exit 1
           fi
+
+  rust-windows:
+    name: Rust Windows (clippy, test, guardrails)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      WINDOWS_FFMPEG_VERSION: "n9.1"
+      WINDOWS_FFMPEG_ASSET: "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+      - name: Ensure LLVM (libclang) and protoc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:LIBCLANG_PATH -or -not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) {
+            $llvmBin = 'C:\Program Files\LLVM\bin'
+            if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+              choco install llvm -y --no-progress
+            }
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
+      - name: Cache Windows FFmpeg (LGPL shared)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg
+          key: win-x86_64-ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-lgpl-shared-v1
+      - name: Download Windows FFmpeg (LGPL shared)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/$env:WINDOWS_FFMPEG_ASSET"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          Expand-Archive -Path $zip -DestinationPath $extract
+          $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+          if (-not $root) { throw "Extracted FFmpeg archive is empty" }
+          Move-Item -Path $root.FullName -Destination $dest
+          Remove-Item -Recurse -Force $extract, $zip
+      - name: Configure FFmpeg environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          if (-not (Test-Path (Join-Path $ffmpegDir 'include\libavcodec\avcodec.h'))) {
+            throw "FFmpeg headers missing under $ffmpegDir"
+          }
+          if (-not (Test-Path (Join-Path $ffmpegDir 'lib\avcodec.lib'))) {
+            throw "FFmpeg import libraries missing under $ffmpegDir"
+          }
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $ffmpegDir 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Clippy (workspace)
+        shell: pwsh
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        shell: pwsh
+        run: cargo test --workspace
+      - name: Enforce dependency boundaries
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          function Assert-None($label, $pattern, [string[]]$lines) {
+            $hits = $lines | Select-String -Pattern $pattern
+            if ($hits) {
+              $hits | ForEach-Object { [Console]::Error.WriteLine("${label}: $_") }
+              exit 1
+            }
+          }
+          $ws = cargo tree --workspace
+          Assert-None "Forbidden dependency in workspace" '\b(openssl|openssl-sys|tokio-openssl|interprocess|alsa|alsa-sys|tauri|webkit2gtk|gtk|gtk-sys)\b' $ws
+          $proto = cargo tree -p hyperclix-proto
+          Assert-None "Forbidden OS/GUI dependency in hyperclix-proto" '\b(zbus|rtnetlink|pipewire|wl-clipboard|webkit|tauri|gtk|wayland-client|x11rb|gpui|ksni)\b' $proto
+          $core = cargo tree -p hyperclix-core
+          Assert-None "Forbidden media/GUI dependency in hyperclix-core" '\b(webkit|tauri|gtk|wayland-client|x11rb|gpui|ffmpeg|pipewire|ksni)\b' $core
+          $p2pd = cargo tree -p hyperclix-p2pd
+          Assert-None "Forbidden media/GUI dependency in hyperclix-p2pd" '\b(ffmpeg|pipewire|webkit|tauri|gtk|x11rb|gpui|ksni)\b' $p2pd

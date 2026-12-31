@@ -138,7 +138,7 @@ jobs:
 
           dpkg-deb --build --root-owner-group "${DEB}" "dist/hyperclix_${DEB_VER}_amd64.deb"
           rm -rf "${DEB}"
-          sha256sum dist/* > dist/SHA256SUMS
+          (cd dist && sha256sum -- *.deb *.tar.gz > SHA256SUMS.linux)
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -146,8 +146,182 @@ jobs:
           name: hyperclix-linux-x86_64
           path: dist/*
 
+  build-windows-x86_64:
+    name: Windows x86_64 (MSVC / LGPL shared FFmpeg)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      WINDOWS_FFMPEG_VERSION: "n9.1"
+      WINDOWS_FFMPEG_ASSET: "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Ensure LLVM (libclang) and protoc
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:LIBCLANG_PATH -or -not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) {
+            $llvmBin = 'C:\Program Files\LLVM\bin'
+            if (-not (Test-Path (Join-Path $llvmBin 'libclang.dll'))) {
+              choco install llvm -y --no-progress
+            }
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
+            choco install protoc -y --no-progress
+          }
+          protoc --version
+
+      - name: Cache Windows FFmpeg (LGPL shared)
+        id: ffmpeg-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\ffmpeg
+          key: win-x86_64-ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-lgpl-shared-v1
+
+      - name: Download Windows FFmpeg (LGPL shared)
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $extract = Join-Path $env:RUNNER_TEMP 'ffmpeg-extract'
+          $dest = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/$env:WINDOWS_FFMPEG_ASSET"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          if (Test-Path $extract) { Remove-Item -Recurse -Force $extract }
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          Expand-Archive -Path $zip -DestinationPath $extract
+          $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+          if (-not $root) { throw "Extracted FFmpeg archive is empty" }
+          Move-Item -Path $root.FullName -Destination $dest
+          Remove-Item -Recurse -Force $extract, $zip
+
+      - name: Configure FFmpeg environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ffmpegDir = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          if (-not (Test-Path (Join-Path $ffmpegDir 'include\libavcodec\avcodec.h'))) {
+            throw "FFmpeg headers missing under $ffmpegDir"
+          }
+          if (-not (Test-Path (Join-Path $ffmpegDir 'lib\avcodec.lib'))) {
+            throw "FFmpeg import libraries missing under $ffmpegDir"
+          }
+          "FFMPEG_DIR=$ffmpegDir" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          (Join-Path $ffmpegDir 'bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64-release
+
+      - name: Build release binary
+        shell: pwsh
+        run: cargo build --locked --release -p hyperclix-app
+
+      - name: Package portable .zip
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rawVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '' }
+          if ([string]::IsNullOrWhiteSpace($rawVer)) {
+            $match = Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $match) { throw 'Failed to parse workspace version from Cargo.toml' }
+            $rawVer = $match.Matches[0].Groups[1].Value
+          }
+
+          New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
+          $stageName = "hyperclix-$rawVer-windows-x86_64"
+          $stage = Join-Path 'dist' $stageName
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $exePath = Join-Path $stage 'hyperclix.exe'
+          Copy-Item 'target\release\hyperclix-app.exe' -Destination $exePath
+
+          # Copy exact direct and transitive DLLs imported from FFMPEG_DIR\bin.
+          $ffmpegBin = Join-Path $env:FFMPEG_DIR 'bin'
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $copiedDlls = [System.Collections.Generic.List[string]]::new()
+          $queue.Enqueue($exePath)
+          [void]$visited.Add((Split-Path -Leaf $exePath))
+
+          while ($queue.Count -gt 0) {
+            $current = $queue.Dequeue()
+            $out = & dumpbin.exe /nologo /dependents $current
+            if ($LASTEXITCODE -ne 0) { throw "dumpbin failed for $current" }
+            foreach ($line in $out) {
+              $trimmed = $line.Trim()
+              if ($trimmed -match '^[A-Za-z0-9._-]+\.dll$' -and -not $visited.Contains($trimmed)) {
+                $candidate = Join-Path $ffmpegBin $trimmed
+                if (Test-Path $candidate) {
+                  [void]$visited.Add($trimmed)
+                  $destDll = Join-Path $stage $trimmed
+                  Copy-Item $candidate -Destination $destDll
+                  $copiedDlls.Add($trimmed)
+                  $queue.Enqueue($destDll)
+                }
+              }
+            }
+          }
+
+          foreach ($prefix in @('avcodec-', 'avformat-', 'avutil-', 'swscale-', 'swresample-')) {
+            if (-not ($copiedDlls | Where-Object { $_ -like "$prefix*.dll" })) {
+              throw "Expected FFmpeg DLL matching $prefix*.dll was not bundled"
+            }
+          }
+          Write-Host "Bundled FFmpeg DLLs: $($copiedDlls -join ', ')"
+
+          Copy-Item 'LICENSE' -Destination (Join-Path $stage 'LICENSE')
+          Copy-Item 'crates\hyperclix-core\vendor\kcp\LICENSE' -Destination (Join-Path $stage 'KCP-LICENSE.txt')
+          foreach ($lic in @('LICENSE.txt', 'LICENSE')) {
+            $src = Join-Path $env:FFMPEG_DIR $lic
+            if (Test-Path $src) {
+              Copy-Item $src -Destination (Join-Path $stage 'FFMPEG-LICENSE.txt')
+              break
+            }
+          }
+
+          $zipName = "$stageName.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          if (Test-Path $zipPath) { Remove-Item -Force $zipPath }
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal
+          Remove-Item -Recurse -Force $stage
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Out-File -FilePath 'dist\SHA256SUMS.windows' -Encoding ascii
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hyperclix-windows-x86_64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-linux-x86_64, build-windows-x86_64]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS SHA256SUMS.*
+          sha256sum -- *.deb *.tar.gz *.zip > SHA256SUMS
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/*
+          files: release-assets/*
