@@ -598,6 +598,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg_attr(
+        target_os = "windows",
+        ignore = "requires WASAPI call capture, not yet implemented on Windows"
+    )]
     async fn call_audio_manager_opens_mic_and_completes_source_rtsp_handshake() {
         let (mut manager, tx) = CallAudio::start();
         let (reply_tx, reply_rx) = oneshot::channel();
