@@ -1162,27 +1162,18 @@ fn match_saved_peer(
     ble: &[BleDevice],
     cfg: &Config,
 ) -> Option<Peer> {
-    if cfg.lan_adapter_id.is_some()
-        && let Some(ep) = lan
-            .iter()
-            .find(|e| e.name.eq_ignore_ascii_case(&saved.name))
-    {
-        return Some(Peer::Lan(ep.clone()));
-    }
-    let dev = ble.iter().find(|b| {
-        saved
-            .ble_address
-            .as_deref()
-            .is_some_and(|addr| addr.eq_ignore_ascii_case(&b.address))
-            || b.name.eq_ignore_ascii_case(&saved.name)
-    })?;
-    if cfg.lan_adapter_id.is_some() {
-        Some(Peer::BleToLan(dev.clone()))
-    } else if cfg.wifi_adapter_id.is_some() {
-        Some(Peer::BleToDirect(dev.clone()))
-    } else {
-        Some(Peer::Ble(dev.clone()))
-    }
+    let dev = saved
+        .ble_address
+        .as_ref()
+        .and_then(|addr| ble.iter().find(|b| addr.eq_ignore_ascii_case(&b.address)))
+        .or_else(|| {
+            ble.iter()
+                .find(|b| b.name.eq_ignore_ascii_case(&saved.name))
+        });
+    let ep = lan
+        .iter()
+        .find(|ep| cfg.lan_adapter_id.is_some() && ep.name.eq_ignore_ascii_case(&saved.name));
+    Peer::nearby(ep, dev)
 }
 
 /// Decode a `data:image/...;base64,...` URL into raw bytes.
@@ -1252,7 +1243,59 @@ fn is_newer_version(latest: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_newer_version;
+    use super::{
+        BleDevice, Config, LanEndpoint, Peer, SavedDevice, is_newer_version, match_saved_peer,
+    };
+
+    #[test]
+    fn reconnect_preserves_ble_and_only_the_matching_lan_endpoint() {
+        let mut cfg = Config {
+            lan_adapter_id: Some("radio".into()),
+            wifi_adapter_id: Some("radio".into()),
+            ..Config::default()
+        };
+        let saved = SavedDevice {
+            id: "phone".into(),
+            name: "Phone".into(),
+            ble_address: Some("AA:BB:CC:DD:EE:FF".into()),
+            device_type: 1,
+            auto_connect: true,
+        };
+        let ble = [BleDevice {
+            address: saved.ble_address.clone().unwrap(),
+            name: saved.name.clone(),
+            device_type: 1,
+            adapter_address: String::new(),
+            adapter_address_type: String::new(),
+            address_type: "random".into(),
+            rssi: None,
+            paired: false,
+            same_account: Some(true),
+            advertising_id: None,
+        }];
+        let mut lan = LanEndpoint::manual([192, 0, 2, 1].into(), 39880);
+        let route = |cfg: &Config, endpoints: &[LanEndpoint]| {
+            match_saved_peer(&saved, endpoints, &ble, cfg)
+        };
+        assert!(matches!(
+            route(&cfg, &[]),
+            Some(Peer::Nearby { lan: None, .. })
+        ));
+        assert!(matches!(
+            route(&cfg, std::slice::from_ref(&lan)),
+            Some(Peer::Nearby { lan: None, .. })
+        ));
+        lan.name = saved.name.clone();
+        assert!(matches!(
+            route(&cfg, std::slice::from_ref(&lan)),
+            Some(Peer::Nearby { lan: Some(_), .. })
+        ));
+        cfg.lan_adapter_id = None;
+        assert!(matches!(
+            route(&cfg, &[lan]),
+            Some(Peer::Nearby { lan: None, .. })
+        ));
+    }
 
     #[test]
     fn compares_semver_and_prerelease_versions() {

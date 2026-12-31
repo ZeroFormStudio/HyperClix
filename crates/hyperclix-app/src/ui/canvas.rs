@@ -634,7 +634,7 @@ impl DeviceCanvas {
         let device_type = orb.device_type();
         let ble_addr = orb.ble_address();
 
-        let lan_click = orb.lan.clone();
+        let lan_click = orb.lan.clone().filter(|_| has_lan);
         let ble_click = orb.ble.clone();
         let saved_click = orb.saved.clone();
         let label_click = label.clone();
@@ -686,26 +686,10 @@ impl DeviceCanvas {
                     .when(online, |d| d.shadow_sm())
                     .hover(|s| s.border_color(theme.primary).bg(theme.accent))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ep) = &lan_click
-                            && has_lan
-                        {
-                            this.store.read(cx).send(UiCommand::Connect {
-                                peer: Peer::Lan(ep.clone()),
-                                ble_address: ble_addr_click.clone(),
-                                device_type,
-                                name: label_click.clone(),
-                            });
-                        } else if let Some(dev) = &ble_click {
-                            let peer = if has_lan {
-                                Peer::BleToLan(dev.clone())
-                            } else if has_wifi {
-                                Peer::BleToDirect(dev.clone())
-                            } else {
-                                Peer::Ble(dev.clone())
-                            };
+                        if let Some(peer) = Peer::nearby(lan_click.as_ref(), ble_click.as_ref()) {
                             this.store.read(cx).send(UiCommand::Connect {
                                 peer,
-                                ble_address: Some(dev.address.clone()),
+                                ble_address: ble_addr_click.clone(),
                                 device_type,
                                 name: label_click.clone(),
                             });

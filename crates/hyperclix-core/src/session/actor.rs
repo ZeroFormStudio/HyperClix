@@ -150,11 +150,11 @@ impl SessionActor {
     pub(super) async fn run(mut self) {
         let sync = build_physical_sync(&self.shared.account, &self.opts, self.primary.medium());
         if let Err(err) = self.primary.queue(&sync.encode()) {
-            self.shutdown(format!("queue initial sync: {err}")).await;
+            self.shutdown(err.context("queue initial sync")).await;
             return;
         }
         if let Err(err) = self.primary.flush().await {
-            self.shutdown(format!("send initial sync: {err}")).await;
+            self.shutdown(err.context("send initial sync")).await;
             return;
         }
         let mut kcp_tick = KcpSocket::ticker();
@@ -167,7 +167,7 @@ impl SessionActor {
                 _ = kcp_tick.tick() => {
                     self.reap_abandoned_requests();
                     if let Err(err) = self.primary.flush().await
-                        && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                        && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                     {
                         break fatal;
                     }
@@ -176,7 +176,7 @@ impl SessionActor {
                 }
                 _ = hb_tick.tick() => {
                     if self.primary.last_received().elapsed() > PEER_IDLE_TIMEOUT
-                        && let Some(fatal) = self.handle_primary_loss("peer heartbeat timeout".into()).await
+                        && let Some(fatal) = self.handle_primary_loss(anyhow!("peer heartbeat timeout")).await
                     {
                         break fatal;
                     }
@@ -187,7 +187,7 @@ impl SessionActor {
                     if self.physical_ready {
                         let hb = PhysicalFrame::heartbeat(uptime, 1);
                         if let Err(err) = self.primary.queue(&hb.encode())
-                            && let Some(fatal) = self.handle_primary_loss(format!("queue heartbeat failed: {err}")).await
+                            && let Some(fatal) = self.handle_primary_loss(err.context("queue heartbeat failed")).await
                         {
                             break fatal;
                         }
@@ -204,23 +204,23 @@ impl SessionActor {
                         match self.dispatch_frame(&raw, FrameSource::Primary).await {
                             Ok(ControlFlow::Break(())) => {
                                 let _ = self.primary.flush().await;
-                                if let Some(fatal) = self.handle_primary_loss("peer closed physical session".into()).await {
+                                if let Some(fatal) = self.handle_primary_loss(anyhow!("peer closed physical session")).await {
                                     break fatal;
                                 }
                             }
                             Ok(ControlFlow::Continue(())) => {}
-                            Err(err) if self.ready_tx.is_some() => break format!("handshake failed: {err}"),
+                            Err(err) if self.ready_tx.is_some() => break anyhow!("handshake failed: {err}"),
                             Err(err) => tracing::warn!(session = %self.shared.id, "primary frame error: {err:#}"),
                         }
                         if let Err(err) = self.primary.flush().await
-                            && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                            && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                         {
                             break fatal;
                         }
                         self.flush_secondary().await;
                     }
                     Err(err) => {
-                        if let Some(fatal) = self.handle_primary_loss(format!("primary link closed: {err}")).await {
+                        if let Some(fatal) = self.handle_primary_loss(err.context("primary link closed")).await {
                             break fatal;
                         }
                     }
@@ -236,7 +236,7 @@ impl SessionActor {
                         Ok(ControlFlow::Continue(())) => {
                             self.flush_secondary().await;
                             if let Err(err) = self.primary.flush().await
-                                && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                                && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                             {
                                 break fatal;
                             }
@@ -255,7 +255,7 @@ impl SessionActor {
                             self.flush_staging().await;
                             self.flush_secondary().await;
                             if let Err(err) = self.primary.flush().await
-                                && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                                && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                             {
                                 break fatal;
                             }
@@ -267,7 +267,7 @@ impl SessionActor {
                 Some(outcome) = self.upgrade_rx.recv() => {
                     self.handle_upgrade_outcome(outcome).await;
                     if let Err(err) = self.primary.flush().await
-                        && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                        && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                     {
                         break fatal;
                     }
@@ -283,18 +283,18 @@ impl SessionActor {
                             let _ = sec.link.flush().await;
                         }
                         let _ = reply.send(Ok(()));
-                        break "local close".into();
+                        break anyhow!("local close");
                     }
                     Some(other) => {
                         self.handle_cmd(other).await;
                         if let Err(err) = self.primary.flush().await
-                            && let Some(fatal) = self.handle_primary_loss(format!("primary link flush failed: {err}")).await
+                            && let Some(fatal) = self.handle_primary_loss(err.context("primary link flush failed")).await
                         {
                             break fatal;
                         }
                         self.flush_secondary().await;
                     }
-                    None => break "session handle dropped".into(),
+                    None => break anyhow!("session handle dropped"),
                 }
             }
         };
@@ -1401,13 +1401,13 @@ impl SessionActor {
         sec.close().await;
     }
 
-    async fn handle_primary_loss(&mut self, reason: String) -> Option<String> {
+    async fn handle_primary_loss(&mut self, error: anyhow::Error) -> Option<anyhow::Error> {
         if self.secondary.is_none() {
-            return Some(reason);
+            return Some(error);
         }
-        match self.promote_secondary(&reason).await {
+        match self.promote_secondary(&format!("{error:#}")).await {
             Ok(()) => None,
-            Err(err) => Some(format!("{reason}; secondary promotion failed: {err}")),
+            Err(err) => Some(anyhow!("{error:#}; secondary promotion failed: {err}")),
         }
     }
 
@@ -1470,10 +1470,17 @@ impl SessionActor {
         self.set_state(SessionState::Ready);
     }
 
-    async fn shutdown(mut self, reason: String) {
+    async fn shutdown(mut self, error: anyhow::Error) {
+        let reason = format!("{error:#}");
         tracing::info!(session = %self.shared.id, link = %self.primary.kind(), %reason, "session disconnected");
         if let Some(tx) = self.ready_tx.take() {
-            let _ = tx.send(Err(anyhow!("{reason}")));
+            // Preserve transport errors for the initial LAN reachability check only.
+            let error = if self.physical_ready {
+                anyhow!(reason.clone())
+            } else {
+                error
+            };
+            let _ = tx.send(Err(error));
         }
         self.channels.close_all(&reason);
         self.upgrade_rx.close();
@@ -1864,7 +1871,7 @@ mod tests {
         actor.channels.insert(net);
 
         let fatal = actor
-            .handle_primary_loss("peer closed physical session".into())
+            .handle_primary_loss(anyhow!("peer closed physical session"))
             .await;
         assert!(fatal.is_none());
         assert!(actor.secondary.is_none());

@@ -64,10 +64,28 @@ pub async fn probe_environment(
 }
 
 pub enum Peer {
+    Nearby {
+        lan: Option<Box<LanEndpoint>>,
+        ble: BleDevice,
+    },
     Lan(LanEndpoint),
     Ble(BleDevice),
     BleToLan(BleDevice),
     BleToDirect(BleDevice),
+}
+
+impl Peer {
+    /// Preserve both discoveries until LAN reachability is known. Explicit menu
+    /// actions use the single-transport variants instead.
+    pub(crate) fn nearby(lan: Option<&LanEndpoint>, ble: Option<&BleDevice>) -> Option<Self> {
+        match ble {
+            Some(dev) => Some(Self::Nearby {
+                lan: lan.cloned().map(Box::new),
+                ble: dev.clone(),
+            }),
+            None => lan.cloned().map(Self::Lan),
+        }
+    }
 }
 
 pub struct Environment {
@@ -404,6 +422,9 @@ impl AppState {
         let sink = self.sink.clone();
         let future = async move {
             match peer {
+                Peer::Nearby { lan, ble } => {
+                    Session::connect_nearby(account, lan.map(|ep| *ep), ble, opts, sink).await
+                }
                 Peer::Lan(ep) => Session::connect_lan(account, ep, opts, sink).await,
                 Peer::Ble(dev) => Session::connect_ble(account, dev, opts, sink).await,
                 Peer::BleToLan(dev) => Session::connect_ble_to_lan(account, dev, opts, sink).await,

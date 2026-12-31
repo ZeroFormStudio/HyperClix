@@ -40,6 +40,9 @@ use std::{
 };
 use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
+/// First-reply budget when a selected Direct adapter offers another route.
+const LAN_SYNC_TIMEOUT: Duration = Duration::from_secs(2);
+
 fn sdk_client_options(service: String) -> channel::ClientOptions {
     let cast = service == service::CAST;
     channel::ClientOptions {
@@ -305,7 +308,83 @@ impl Session {
     ) -> Result<Self> {
         let id = opts.lan_adapter().context("no LAN adapter selected")?;
         let adapter = LanAdapter::resolve(id).await?;
-        Self::start_lan(account, adapter, ep, opts, events).await
+        Self::start_lan(account, adapter, ep, opts, events, false).await
+    }
+
+    /// Automatic connections use only a discovered or peer-advertised LAN address.
+    /// Keep the BLE session for a Direct upgrade if its LAN endpoint is unreachable.
+    pub async fn connect_nearby(
+        account: Account,
+        lan: Option<LanEndpoint>,
+        dev: BleDevice,
+        opts: ConnectOptions,
+        events: broadcast::Sender<CoreEvent>,
+    ) -> Result<Self> {
+        if let Some(ep) = lan.filter(|_| opts.lan_adapter().is_some()) {
+            if let Some(session) = Self::try_lan(&account, ep, &opts, &events).await? {
+                return Ok(session);
+            }
+            return Self::connect_ble_to_p2p(account, dev, opts, events).await;
+        }
+        Self::connect_ble(account, dev, opts.clone(), events)
+            .await?
+            .finish_nearby(&opts)
+            .await
+    }
+
+    async fn finish_nearby(self, opts: &ConnectOptions) -> Result<Self> {
+        let peer = self.peer_network_device();
+        if opts.lan_adapter().is_some()
+            && let Ok(ep) = resolve_peer_lan(peer.as_ref(), None)
+        {
+            let result = match Self::try_lan(self.account(), ep, opts, &self.shared.events).await {
+                Ok(None) => return self.into_direct().await,
+                Ok(Some(lan)) => Ok(lan),
+                Err(err) => Err(err),
+            };
+            let _ = self.close().await;
+            return result;
+        }
+        if opts.wifi_adapter().is_some() {
+            tracing::info!(session = %self.id(), "no usable LAN address for nearby peer");
+            return self.into_direct().await;
+        }
+        Ok(self)
+    }
+
+    /// None means the endpoint was unreachable before peer authentication
+    /// and we have a selected Wi-Fi Direct adapter.
+    async fn try_lan(
+        account: &Account,
+        ep: LanEndpoint,
+        opts: &ConnectOptions,
+        events: &broadcast::Sender<CoreEvent>,
+    ) -> Result<Option<Self>> {
+        let id = opts.lan_adapter().context("no LAN adapter selected")?;
+        let adapter = LanAdapter::resolve(id).await?;
+        let direct_available = opts.wifi_adapter().is_some();
+        tracing::info!(
+            port = ep.port,
+            direct_available,
+            "trying discovered LAN endpoint"
+        );
+        match Self::start_lan(
+            account.clone(),
+            adapter,
+            ep,
+            opts.clone(),
+            events.clone(),
+            direct_available,
+        )
+        .await
+        {
+            Ok(session) => Ok(Some(session)),
+            Err(err) if direct_available && unreachable_lan(&err) => {
+                tracing::info!("LAN endpoint unreachable, using BLE to Wi-Fi Direct: {err:#}");
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn start_lan(
@@ -314,11 +393,12 @@ impl Session {
         ep: LanEndpoint,
         opts: ConnectOptions,
         events: broadcast::Sender<CoreEvent>,
+        probe_lan: bool,
     ) -> Result<Self> {
         let link = Link::open_ip(IpLink::lan(adapter, ep.ip), ep.port).await?;
         let mut summary = SessionSummary::new(&link, ep.name, ep.device_type);
         summary.peer_port = Some(ep.port);
-        Self::spawn(account, link, summary, opts, events).await
+        Self::spawn(account, link, summary, opts, events, probe_lan).await
     }
 
     pub async fn connect_ble(
@@ -330,7 +410,7 @@ impl Session {
         let link = Link::open_ble(&dev, opts.timeout).await?;
         let mut summary = SessionSummary::new(&link, dev.name, u32::from(dev.device_type));
         summary.ble_address = Some(dev.address);
-        Self::spawn(account, link, summary, opts, events).await
+        Self::spawn(account, link, summary, opts, events, false).await
     }
 
     pub async fn connect_ble_to_lan(
@@ -362,7 +442,7 @@ impl Session {
                     port = ep.port,
                     "starting BLE to LAN handoff"
                 );
-                Self::start_lan(self.account().clone(), adapter, ep, opts, events).await
+                Self::start_lan(self.account().clone(), adapter, ep, opts, events, false).await
             }
             Err(err) => Err(err),
         };
@@ -384,12 +464,19 @@ impl Session {
     ) -> Result<Self> {
         opts.wifi_adapter()
             .context("no Wi-Fi Direct adapter selected")?;
-        let session = Self::connect_ble(account, dev, opts, events).await?;
-        if let Err(err) = session.upgrade_to_p2p().await {
-            let _ = session.close().await;
+        Self::connect_ble(account, dev, opts, events)
+            .await?
+            .into_direct()
+            .await
+    }
+
+    async fn into_direct(self) -> Result<Self> {
+        tracing::info!(session = %self.id(), "starting BLE to Wi-Fi Direct upgrade");
+        if let Err(err) = self.upgrade_to_p2p().await {
+            let _ = self.close().await;
             return Err(err);
         }
-        Ok(session)
+        Ok(self)
     }
 
     async fn spawn(
@@ -398,6 +485,7 @@ impl Session {
         summary: SessionSummary,
         opts: ConnectOptions,
         events: broadcast::Sender<CoreEvent>,
+        probe_lan: bool,
     ) -> Result<Self> {
         let timeout = opts.timeout;
         let _ = events.send(CoreEvent::SessionUpdated(summary.clone()));
@@ -408,21 +496,37 @@ impl Session {
             opts.name.clone(),
         ));
         let (cmd_tx, cmd_rx) = mpsc::channel(64);
-        let (ready_tx, ready_rx) = oneshot::channel();
+        let (ready_tx, mut ready_rx) = oneshot::channel();
         tokio::spawn(SessionActor::new(shared.clone(), opts, link, cmd_rx, ready_tx).run());
         let handle = Self { shared, cmd_tx };
-        match tokio::time::timeout(timeout, ready_rx).await {
-            Ok(Ok(Ok(()))) => Ok(handle),
-            Ok(Ok(Err(err))) => {
+        // Reuse the real KCP handshake. Only shorten the wait for the first
+        // physical reply, never the authentication or networking exchange.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let initial = if probe_lan {
+            timeout.min(LAN_SYNC_TIMEOUT)
+        } else {
+            timeout
+        };
+        let ready = match tokio::time::timeout(initial, &mut ready_rx).await {
+            Err(_) if probe_lan && handle.summary().state == SessionState::Connecting => {
                 let _ = handle.close().await;
-                Err(err)
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "LAN physical sync timed out",
+                )
+                .into());
             }
-            Ok(Err(_)) => Err(anyhow!("session stopped before becoming ready")),
-            Err(_) => {
-                let _ = handle.close().await;
-                Err(anyhow!("timed out waiting for peer handshake"))
-            }
-        }
+            Err(_) if initial < timeout => tokio::time::timeout_at(deadline, ready_rx).await,
+            result => result,
+        };
+        let err = match ready {
+            Ok(Ok(Ok(()))) => return Ok(handle),
+            Ok(Ok(Err(err))) => err,
+            Ok(Err(_)) => anyhow!("session stopped before becoming ready"),
+            Err(_) => anyhow!("timed out waiting for peer handshake"),
+        };
+        let _ = handle.close().await;
+        Err(err)
     }
 
     pub fn id(&self) -> &str {
@@ -603,6 +707,20 @@ impl Session {
         }
         closed.context("session close timed out")
     }
+}
+
+fn unreachable_lan(err: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    err.downcast_ref::<std::io::Error>().is_some_and(|io| {
+        matches!(
+            io.kind(),
+            ErrorKind::ConnectionRefused
+                | ErrorKind::ConnectionReset
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::TimedOut
+        )
+    })
 }
 
 fn resolve_peer_lan(
@@ -932,6 +1050,121 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&pc_dir);
         let _ = std::fs::remove_dir_all(&ph_dir);
         (session, peer_task.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn nearby_skips_gateway_and_reuses_the_bootstrap_for_direct() -> Result<()> {
+        let (session, _peer) = ready_lan_pair().await;
+        let mut device = session.peer_network_device().unwrap();
+        device.lan_ip = None;
+        device.lan_port = Some(39880);
+        session.shared.apply_peer_device(device);
+        let mut opts = ConnectOptions {
+            lan_adapter_id: Some("must-not-resolve".into()),
+            ..Default::default()
+        };
+        let ble = session.clone().finish_nearby(&opts).await?;
+        assert_eq!(ble.id(), session.id());
+
+        opts.wifi_adapter_id = Some("radio".into());
+        let (cmd_tx, mut commands) = mpsc::channel(1);
+        let handle = Session {
+            shared: session.shared.clone(),
+            cmd_tx,
+        };
+        let upgrade = tokio::spawn(async move { handle.finish_nearby(&opts).await });
+        let Some(ActorCmd::StartUpgrade(reply)) = commands.recv().await else {
+            panic!("expected Direct on the existing BLE session")
+        };
+        reply.send(Ok(())).unwrap();
+        assert_eq!(upgrade.await??.id(), session.id());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nearby_lan_refusal_allows_direct_only_on_a_selected_radio() -> Result<()> {
+        let (session, _peer) = ready_lan_pair().await;
+        let local = Ipv4Addr::LOCALHOST;
+        let socket = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        let ep = LanEndpoint::manual(local, socket.local_port()?);
+        drop(socket);
+        let mut opts = ConnectOptions {
+            lan_adapter_id: Some(crate::sys::net::loopback_adapter()),
+            wifi_adapter_id: Some("radio".into()),
+            timeout: Duration::from_secs(1),
+            ..Default::default()
+        };
+        let events = broadcast::channel(32).0;
+        assert!(
+            Session::try_lan(session.account(), ep.clone(), &opts, &events)
+                .await?
+                .is_none()
+        );
+        opts.wifi_adapter_id = None;
+        assert!(
+            Session::try_lan(session.account(), ep.clone(), &opts, &events)
+                .await
+                .is_err()
+        );
+        opts.wifi_adapter_id = Some("radio".into());
+        opts.lan_adapter_id = Some("missing-adapter".into());
+        assert!(
+            Session::try_lan(session.account(), ep, &opts, &events)
+                .await
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nearby_falls_back_on_lan_timeout_but_not_protocol_rejection() -> Result<()> {
+        let (session, _peer) = ready_lan_pair().await;
+        let local = Ipv4Addr::LOCALHOST;
+        let mut phone = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        let ep = LanEndpoint::manual(local, phone.local_port()?);
+        let opts = ConnectOptions {
+            lan_adapter_id: Some(crate::sys::net::loopback_adapter()),
+            wifi_adapter_id: Some("radio".into()),
+            timeout: Duration::from_secs(4),
+            ..Default::default()
+        };
+        let events = broadcast::channel(32).0;
+        let attempt = Session::try_lan(session.account(), ep, &opts, &events);
+        let reject = async {
+            let frame = PhysicalFrame::decode(&phone.recv().await?)?;
+            assert!(matches!(frame.body, PhysicalBody::SyncRequest(_)));
+            phone.queue(&PhysicalFrame::close(123).encode())?;
+            phone.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(attempt, reject)
+        })
+        .await?;
+        sent?;
+        assert!(result.is_err());
+
+        let silent = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        let address = LanEndpoint::manual(local, silent.local_port()?);
+        let attempt = Session::try_lan(session.account(), address, &opts, &events);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), attempt)
+                .await??
+                .is_none()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_transport_failures_allow_automatic_direct() {
+        use std::io::{Error, ErrorKind};
+        let err = anyhow::Error::new(Error::from(ErrorKind::ConnectionRefused))
+            .context("primary link closed");
+        assert!(unreachable_lan(&err));
+        assert!(!unreachable_lan(
+            &Error::from(ErrorKind::PermissionDenied).into()
+        ));
+        assert!(!unreachable_lan(&anyhow!("authentication rejected")));
     }
 
     #[tokio::test]
