@@ -1,15 +1,12 @@
 //! Windows native Wi-Fi Direct Autonomous Group Owner (GO) via WinRT
 //! `WiFiDirectAdvertisementPublisher` + `LegacySettings` on an isolated COM/MTA thread.
 //!
-//! Creates a concurrent `Microsoft Wi-Fi Direct Virtual Adapter` SoftAP without ever
-//! disconnecting or modifying the primary `WLAN` station adapter.
+//! Creates a concurrent Wi-Fi Direct GO port (a virtual adapter that WDI and WiFiCx drivers
+//! name differently) without ever disconnecting or modifying the primary `WLAN` station adapter.
 use super::{P2pAdapterInfo, P2pGoLease, P2pLease};
 use crate::{
     net::NetBindTarget,
-    sys::wifi::{
-        enum_wlan_interfaces, find_wlan_interface, format_guid, is_wifi_direct_virtual_adapter,
-        validate_station,
-    },
+    sys::wifi::{WlanHandle, find_wlan_interface, format_guid, parse_guid, validate_station},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use netdev::interface::types::InterfaceType;
@@ -30,7 +27,7 @@ use windows::{
     },
     Foundation::TypedEventHandler,
     Storage::Streams::{ByteOrder, DataWriter, UnicodeEncoding},
-    core::HSTRING,
+    core::{GUID, HSTRING},
 };
 
 const ALNUM: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -195,32 +192,94 @@ fn describe_wfd_error(err: WiFiDirectError) -> String {
     }
 }
 
+/// A usable 802.11 interface as NDIS reports it. `iface_name` is `GetAdaptersAddresses`
+/// `AdapterName`, a braced GUID string.
 struct VirtualAdapterEndpoint {
     iface_name: String,
     iface_index: u32,
     local_ip: Ipv4Addr,
+    guid: GUID,
+    description: String,
 }
 
-fn find_active_virtual_adapter(primary_guids: &[String]) -> Option<VirtualAdapterEndpoint> {
-    netdev::get_interfaces().into_iter().find_map(|iface| {
-        if !is_wifi_direct_virtual_adapter(&iface, primary_guids) || !iface.is_up() {
-            return None;
-        }
-        let local_ip = iface
-            .ipv4
-            .iter()
-            .map(|net| net.addr())
-            .find(|&ip| is_usable_go_ipv4(ip))?;
-        // Wait until Windows IPv4 DAD completes so subsequent KCP bind never races with 10049.
-        if std::net::UdpSocket::bind((local_ip, 0)).is_err() {
-            return None;
-        }
-        Some(VirtualAdapterEndpoint {
-            iface_name: iface.name,
-            iface_index: iface.index,
-            local_ip,
-        })
+/// Accept an interface only once Windows finished its IPv4 DAD so the subsequent KCP bind
+/// never races with 10049. `description` is lower-cased for case-insensitive matching.
+fn usable_candidate(iface: netdev::Interface) -> Option<VirtualAdapterEndpoint> {
+    if iface.if_type != InterfaceType::Wireless80211 || !iface.is_up() {
+        return None;
+    }
+    let guid = parse_guid(&iface.name)?;
+    let local_ip = iface
+        .ipv4
+        .iter()
+        .map(|net| net.addr())
+        .find(|&ip| is_usable_go_ipv4(ip))?;
+    std::net::UdpSocket::bind((local_ip, 0)).ok()?;
+    Some(VirtualAdapterEndpoint {
+        iface_name: iface.name,
+        iface_index: iface.index,
+        local_ip,
+        guid,
+        description: iface.description.unwrap_or_default().to_lowercase(),
     })
+}
+
+/// Strip the ` #N` suffix Windows appends to a port that shares its driver with another
+/// interface, so a WiFiCx GO port named like its physical adapter still matches by prefix.
+fn base_description(desc: &str) -> String {
+    let lower = desc.trim_end().to_lowercase();
+    match lower.rfind(" #") {
+        Some(idx) if lower[idx + 2..].chars().all(|c| c.is_ascii_digit()) => {
+            lower[..idx].trim_end().to_owned()
+        }
+        _ => lower,
+    }
+}
+
+/// Locate the Wi-Fi Direct GO port. Layer 1 asks the WLAN service for each interface's current
+/// SSID, which is exact on both WDI and WiFiCx; layer 2 only serves ports the WLAN service
+/// cannot answer for (WDI does not enumerate Wi-Fi Direct ports) and matches by description.
+fn find_go_interface(
+    our_ssid: &str,
+    station: &GUID,
+) -> std::io::Result<Option<VirtualAdapterEndpoint>> {
+    let client = WlanHandle::open()?;
+    let interfaces = netdev::get_interfaces();
+    let sta_base_desc = base_description(
+        interfaces
+            .iter()
+            .find(|iface| parse_guid(&iface.name).is_some_and(|g| g == *station))
+            .and_then(|iface| iface.description.as_deref())
+            .unwrap_or_default(),
+    );
+
+    let mut wlan_unknown = Vec::new();
+    for iface in interfaces {
+        let Some(c) = usable_candidate(iface) else {
+            continue;
+        };
+        match client.current_ssid(&c.guid) {
+            Ok(ssid) if ssid == our_ssid.as_bytes() => return Ok(Some(c)),
+            Ok(_) => continue,
+            Err(_) => wlan_unknown.push(c),
+        }
+    }
+
+    // Layer 2: the station itself is excluded, and a WiFiCx GO port is named after its
+    // physical adapter (with or without a trailing " #N").
+    let is_go_port = |c: &&VirtualAdapterEndpoint| {
+        c.guid != *station
+            && (c.description.contains("wi-fi direct")
+                || (!sta_base_desc.is_empty() && c.description.starts_with(&sta_base_desc)))
+    };
+    let matched: Vec<_> = wlan_unknown.iter().filter(is_go_port).collect();
+    if matched.len() > 1 {
+        tracing::warn!(
+            candidates = ?matched.iter().map(|c| &c.description).collect::<Vec<_>>(),
+            "multiple Wi-Fi Direct GO interface candidates"
+        );
+    }
+    Ok(wlan_unknown.into_iter().find(|c| is_go_port(&c)))
 }
 
 struct GoCredentials {
@@ -479,18 +538,10 @@ fn run_publisher_thread(
 pub(super) async fn start_group(adapter_id: &str, timeout: Duration) -> Result<P2pGoLease> {
     let station = adapter_id.trim().to_owned();
     ensure!(!station.is_empty(), "no Wi-Fi Direct adapter selected");
-    validate_station(&station)?;
-
-    let primary_guids = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-        let _ = find_wlan_interface(&station)
-            .with_context(|| format!("selected Wi-Fi adapter `{station}` not found"))?;
-        Ok(enum_wlan_interfaces()?
-            .into_iter()
-            .map(|(guid, _)| format_guid(&guid))
-            .collect())
-    })
-    .await
-    .context("Windows WLAN adapter validation task failed")??;
+    let (station_guid, _) = tokio::task::spawn_blocking(move || find_wlan_interface(&station))
+        .await
+        .context("Windows WLAN adapter validation task failed")?
+        .with_context(|| format!("selected Wi-Fi adapter `{adapter_id}` not found"))?;
 
     let started_at = Instant::now();
     let (ready_rx, stop_signal) = spawn_publisher_worker(timeout)?;
@@ -515,16 +566,20 @@ pub(super) async fn start_group(adapter_id: &str, timeout: Duration) -> Result<P
 
     let deadline = started_at + timeout;
     let endpoint = loop {
-        let guids = primary_guids.clone();
-        let found = tokio::task::spawn_blocking(move || find_active_virtual_adapter(&guids))
-            .await
-            .context("Windows Wi-Fi Direct virtual adapter lookup failed")?;
+        let probe_ssid = ssid.clone();
+        let probe_guid = station_guid;
+        let found =
+            tokio::task::spawn_blocking(move || find_go_interface(&probe_ssid, &probe_guid))
+                .await
+                .context("Windows Wi-Fi Direct GO interface lookup failed")??;
         if let Some(ep) = found {
             break ep;
         }
         if Instant::now() >= deadline {
             stop_signal.stop().await;
-            bail!("timed out waiting for Microsoft Wi-Fi Direct Virtual Adapter IPv4 assignment");
+            bail!(
+                "timed out waiting for the Windows Wi-Fi Direct GO interface (SSID {ssid}) IPv4 assignment"
+            );
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     };
@@ -580,6 +635,23 @@ mod tests {
         assert!(ssid[7..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(pass.len(), 12);
         assert!(pass.bytes().all(|b| b.is_ascii_alphanumeric()));
+    }
+
+    #[test]
+    fn strips_numeric_port_suffix_from_descriptions() {
+        let base = "MediaTek MT7925 Wireless Network Adapter";
+        for desc in [format!("{base} #5"), base.to_owned()] {
+            assert_eq!(base_description(&desc), base.to_lowercase());
+        }
+        assert_eq!(
+            base_description("Intel(R) Wi-Fi 7 BE200 #12"),
+            "Intel(R) Wi-Fi 7 BE200".to_lowercase()
+        );
+        // A '#' that is not a trailing numeric port index belongs to the name.
+        assert_eq!(
+            base_description("Some Card #802.11n"),
+            "Some Card #802.11n".to_lowercase()
+        );
     }
 
     #[tokio::test]

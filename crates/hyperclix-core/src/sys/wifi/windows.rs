@@ -1,25 +1,23 @@
 //! Windows WLAN API station lookup and Wi-Fi Direct concurrency probe (`Win32_NetworkManagement_WiFi`).
 use super::WifiConcurrencyInfo;
-use netdev::interface::types::InterfaceType;
-use std::{io, ptr};
+use std::{ffi::c_void, io, ptr};
 use windows::{
     Win32::{
         Foundation::HANDLE,
         NetworkManagement::WiFi::{
-            WFD_API_VERSION, WFDCloseHandle, WFDOpenHandle, WLAN_INTERFACE_INFO_LIST,
-            WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle,
+            WFD_API_VERSION, WFDCloseHandle, WFDOpenHandle, WLAN_CONNECTION_ATTRIBUTES,
+            WLAN_INTERFACE_INFO_LIST, WlanCloseHandle, WlanEnumInterfaces, WlanFreeMemory,
+            WlanOpenHandle, WlanQueryInterface, wlan_intf_opcode_current_connection,
         },
     },
     core::GUID,
 };
 
-const WIFI_DIRECT_VIRTUAL_ADAPTER_SUBSTR: &str = "Wi-Fi Direct Virtual Adapter";
-
 /// RAII wrapper around a Win32 Native Wi-Fi client handle.
-struct WlanHandle(HANDLE);
+pub(crate) struct WlanHandle(HANDLE);
 
 impl WlanHandle {
-    fn open() -> io::Result<Self> {
+    pub(crate) fn open() -> io::Result<Self> {
         let mut version = 0u32;
         let mut client = HANDLE::default();
         let rc = unsafe { WlanOpenHandle(2, None, &mut version, &mut client) };
@@ -31,6 +29,34 @@ impl WlanHandle {
 
     fn raw(&self) -> HANDLE {
         self.0
+    }
+
+    /// SSID of the connection the WLAN service tracks for the interface addressed by GUID.
+    /// Unlike `WlanEnumInterfaces`, this also reaches Wi-Fi Direct ports, which the WLAN
+    /// service does not enumerate on WDI drivers.
+    pub(crate) fn current_ssid(&self, guid: &GUID) -> io::Result<Vec<u8>> {
+        let mut size = 0u32;
+        let mut data: *mut c_void = ptr::null_mut();
+        let rc = unsafe {
+            WlanQueryInterface(
+                self.0,
+                guid,
+                wlan_intf_opcode_current_connection,
+                None,
+                &mut size,
+                &mut data,
+                None,
+            )
+        };
+        if rc != 0 || data.is_null() {
+            return Err(io::Error::from_raw_os_error(rc as i32));
+        }
+        let ssid = unsafe { &*data.cast::<WLAN_CONNECTION_ATTRIBUTES>() }
+            .wlanAssociationAttributes
+            .dot11Ssid;
+        let bytes = ssid.ucSSID[..(ssid.uSSIDLength as usize).min(32)].to_vec();
+        unsafe { WlanFreeMemory(data) };
+        Ok(bytes)
     }
 }
 
@@ -85,7 +111,7 @@ fn utf16_cstr(buf: &[u16]) -> String {
 }
 
 /// Enumerate all primary physical WLAN interfaces exposed by `WlanEnumInterfaces`.
-pub(crate) fn enum_wlan_interfaces() -> io::Result<Vec<(GUID, String)>> {
+fn enum_wlan_interfaces() -> io::Result<Vec<(GUID, String)>> {
     let client = WlanHandle::open()?;
     let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = ptr::null_mut();
     let enum_rc = unsafe { WlanEnumInterfaces(client.raw(), None, &mut list_ptr) };
@@ -122,19 +148,14 @@ pub(crate) fn find_wlan_interface(adapter_id: &str) -> io::Result<(GUID, String)
         })
 }
 
-/// Match a `Microsoft Wi-Fi Direct Virtual Adapter` that is distinct from primary STA adapters.
-pub(crate) fn is_wifi_direct_virtual_adapter(
-    iface: &netdev::Interface,
-    primary_guids: &[String],
-) -> bool {
-    iface.if_type == InterfaceType::Wireless80211
-        && iface
-            .description
-            .as_deref()
-            .is_some_and(|desc| desc.contains(WIFI_DIRECT_VIRTUAL_ADAPTER_SUBSTR))
-        && !primary_guids
-            .iter()
-            .any(|g| normalize_guid(g).eq_ignore_ascii_case(normalize_guid(&iface.name)))
+/// Parse a `netdev` interface name (`GetAdaptersAddresses` `AdapterName`, a braced GUID).
+pub(crate) fn parse_guid(name: &str) -> Option<GUID> {
+    let hex = normalize_guid(name).replace('-', "");
+    let mut bytes = [0u8; 16];
+    for (i, byte) in bytes.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()?;
+    }
+    Some(GUID::from_u128(u128::from_be_bytes(bytes)))
 }
 
 fn check_wfd_service() -> Result<(), u32> {
@@ -157,11 +178,9 @@ pub(crate) fn is_station(id: &str) -> bool {
 pub(super) fn probe_wifi_concurrency(adapter_id: &str) -> io::Result<WifiConcurrencyInfo> {
     validate_station(adapter_id)?;
     let wanted = normalize_guid(adapter_id);
-    let primary_ifaces = enum_wlan_interfaces()?;
-    let (_, desc) = primary_ifaces
-        .iter()
+    let (_, desc) = enum_wlan_interfaces()?
+        .into_iter()
         .find(|(guid, _)| normalize_guid(&format_guid(guid)).eq_ignore_ascii_case(wanted))
-        .cloned()
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -185,23 +204,8 @@ pub(super) fn probe_wifi_concurrency(adapter_id: &str) -> io::Result<WifiConcurr
         });
     }
 
-    let primary_guids: Vec<String> = primary_ifaces
-        .iter()
-        .map(|(guid, _)| format_guid(guid))
-        .collect();
-    let has_virtual = netdev::get_interfaces()
-        .iter()
-        .any(|iface| is_wifi_direct_virtual_adapter(iface, &primary_guids));
-
-    if !has_virtual {
-        return Ok(WifiConcurrencyInfo {
-            max_managed_concurrent: 1,
-            max_channels: 1,
-            supports_concurrent_p2p: false,
-            detail: format!("{label} · Microsoft Wi-Fi Direct Virtual Adapter not found"),
-        });
-    }
-
+    // Wi-Fi Direct ports are created on demand and named differently by WDI and WiFiCx drivers,
+    // so capability is read from the Wi-Fi Direct service, not from a virtual adapter's presence.
     Ok(WifiConcurrencyInfo {
         max_managed_concurrent: 2,
         max_channels: 2,
@@ -220,6 +224,24 @@ mod tests {
             assert!(validate_station(bad).is_err());
         }
         assert!(validate_station("{12345678-1234-1234-1234-1234567890AB}").is_ok());
+    }
+
+    #[test]
+    fn parses_interface_guids_from_adapter_names() {
+        let guid = GUID::from_u128(0x0011_2233_4455_6677_8899_aabb_ccdd_eeff);
+        assert_eq!(parse_guid(&format_guid(&guid)), Some(guid));
+        assert_eq!(
+            parse_guid("00112233-4455-6677-8899-aabbccddeeff"),
+            Some(guid)
+        );
+        for bad in [
+            "",
+            "{ECB3470A-E776}",
+            "FlClash",
+            "{ECB3470A-G776-457C-B19F-D901134D2ADA}",
+        ] {
+            assert_eq!(parse_guid(bad), None, "{bad}");
+        }
     }
 
     #[test]
