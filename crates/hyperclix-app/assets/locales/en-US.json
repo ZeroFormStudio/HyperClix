@@ -178,6 +178,8 @@
   "clipboard.sendToPhone": "Send",
   "clipboard.sessionHistory": "Session history ({count})",
   "clipboard.empty": "No sync history yet",
+  "clipboard.expand": "Show more",
+  "clipboard.collapse": "Show less",
   "clipboard.resend": "Resend",
   "clipboard.manualOnlyHint": "Automatic system clipboard sync requires {backend}; manual sending and copying from session history remain available.",
 

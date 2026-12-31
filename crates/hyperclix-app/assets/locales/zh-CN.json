@@ -178,6 +178,8 @@
   "clipboard.sendToPhone": "发送",
   "clipboard.sessionHistory": "本次会话记录 ({count})",
   "clipboard.empty": "暂无同步记录",
+  "clipboard.expand": "展开全文",
+  "clipboard.collapse": "收起",
   "clipboard.resend": "重发",
   "clipboard.manualOnlyHint": "当前桌面环境不支持系统剪贴板自动同步（需 {backend}），仍可手动发送文本并从下方会话记录复制。",
 

@@ -160,6 +160,15 @@ impl AppStore {
         cx.notify();
     }
 
+    pub fn clipboard_text(&self, id: u64) -> Option<&str> {
+        self.clipboard_history
+            .iter()
+            .find(|entry| entry.id == id)?
+            .content
+            .text
+            .as_deref()
+    }
+
     pub fn clear_clipboard_history(&mut self, cx: &mut Context<Self>) {
         self.clipboard_history.clear();
         cx.notify();

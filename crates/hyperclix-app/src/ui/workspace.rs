@@ -3,7 +3,7 @@ use crate::{
     media::DEFAULT_VIRTUAL_CAMERA_NAME,
     sys::window::CLIPBOARD_BACKEND_NAME,
     ui::{
-        store::{AppStore, SessionView, UiCommand},
+        store::{AppStore, ClipboardHistoryEntry, SessionView, UiCommand},
         transfers,
         util::{device_icon, format_bytes, link_badge, prompt_and_send_files},
     },
@@ -25,6 +25,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use hyperclix_core::{CameraOptions, TransferEvent};
+use std::collections::HashSet;
 
 const CAMERA_PRESETS: &[(u32, u32, &str)] = &[
     (1280, 720, "720p (1280×720)"),
@@ -592,10 +593,28 @@ impl Render for FilesPage {
     }
 }
 
+const PREVIEW_CHARS: usize = 120;
+const PREVIEW_LINES: usize = 3;
+
+/// Return a borrowed prefix only when the text needs an expand control.
+fn clipboard_excerpt(text: &str) -> Option<&str> {
+    let mut lines = 1;
+    for (count, (offset, ch)) in text.char_indices().enumerate() {
+        if ch == '\n' || (ch == '\r' && !text[offset..].starts_with("\r\n")) {
+            lines += 1;
+        }
+        if count == PREVIEW_CHARS || lines > PREVIEW_LINES {
+            return Some(text[..offset].trim_end());
+        }
+    }
+    None
+}
+
 /// Clipboard sync controls, manual text push, and in-memory session history.
 pub struct ClipboardPage {
     store: Entity<AppStore>,
     draft: Entity<InputState>,
+    expanded: HashSet<u64>,
     target_session: Option<String>,
 }
 
@@ -623,10 +642,17 @@ impl ClipboardPage {
             },
         )
         .detach();
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.observe(&store, |this, store, cx| {
+            let history = &store.read(cx).clipboard_history;
+            this.expanded
+                .retain(|id| history.iter().any(|entry| entry.id == *id));
+            cx.notify();
+        })
+        .detach();
         Self {
             store,
             draft,
+            expanded: HashSet::new(),
             target_session: None,
         }
     }
@@ -651,6 +677,131 @@ impl ClipboardPage {
         store.send(UiCommand::PublishClipboard { session_id, text });
         state.update(cx, |s, cx| s.set_value("", window, cx));
     }
+
+    fn render_entry(
+        &self,
+        entry: &ClipboardHistoryEntry,
+        any_enabled: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let lang = self.store.read(cx).lang();
+        let theme = cx.theme();
+        let eid = entry.id;
+        let direction = lang.text(if entry.incoming {
+            "common.dir.incoming"
+        } else {
+            "common.dir.outgoing"
+        });
+        let text = entry.content.text.as_deref();
+        let excerpt = text.and_then(clipboard_excerpt);
+        let expanded = self.expanded.contains(&eid);
+        let preview = match (text, excerpt, expanded) {
+            (_, Some(prefix), false) => format!("{prefix}…"),
+            (Some(text), _, _) => text.to_owned(),
+            _ => lang.text("dashboard.richText").to_owned(),
+        };
+        let files = entry.content.files.len();
+
+        v_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .p_3()
+            .gap_1p5()
+            .rounded_lg()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!(
+                                "{direction} · {} · {}",
+                                entry.device_name, entry.timestamp
+                            )),
+                    )
+                    .when(excerpt.is_some(), |row| {
+                        let (icon, label) = if expanded {
+                            (IconName::ChevronUp, "clipboard.collapse")
+                        } else {
+                            (IconName::ChevronDown, "clipboard.expand")
+                        };
+                        row.child(
+                            Button::new(("clip-toggle", eid))
+                                .icon(icon)
+                                .label(lang.text(label).to_owned())
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if !this.expanded.remove(&eid) {
+                                        this.expanded.insert(eid);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(text.is_some(), |row| {
+                        row.child(
+                            Button::new(("clip-copy", eid))
+                                .icon(IconName::Copy)
+                                .label(lang.text("common.copy").to_owned())
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(text) = this.store.read(cx).clipboard_text(eid) {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            text.to_owned(),
+                                        ));
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new(("clip-resend", eid))
+                                .icon(IconName::Send)
+                                .label(lang.text("clipboard.resend").to_owned())
+                                .ghost()
+                                .xsmall()
+                                .disabled(!any_enabled)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let store = this.store.read(cx);
+                                    if let Some(text) = store.clipboard_text(eid) {
+                                        store.send(UiCommand::PublishClipboard {
+                                            session_id: this.effective_target(store),
+                                            text: text.to_owned(),
+                                        });
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .when(files > 0, |card| {
+                card.child(
+                    div().text_sm().child(
+                        lang.format("dashboard.filesCount", &[("count", &files.to_string())]),
+                    ),
+                )
+            })
+            .when(text.is_some() || files == 0, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .text_sm()
+                        .text_color(theme.foreground)
+                        .when(excerpt.is_some() && !expanded, |d| {
+                            d.line_clamp(PREVIEW_LINES)
+                        })
+                        .child(preview),
+                )
+            })
+    }
 }
 
 impl Render for ClipboardPage {
@@ -665,7 +816,7 @@ impl Render for ClipboardPage {
             .as_ref()
             .is_some_and(|e| !e.system_clipboard);
         let effective_target = self.effective_target(store);
-        let history = store.clipboard_history.clone();
+        let history = &store.clipboard_history;
 
         v_flex()
             .size_full()
@@ -693,15 +844,12 @@ impl Render for ClipboardPage {
                             .child(lang.text("clipboard.connectedDevices").to_owned()),
                     )
                     .when(manual_only, |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(lang.format(
-                                    "clipboard.manualOnlyHint",
-                                    &[("backend", CLIPBOARD_BACKEND_NAME)],
-                                )),
-                        )
+                        col.child(div().text_xs().text_color(theme.muted_foreground).child(
+                            lang.format(
+                                "clipboard.manualOnlyHint",
+                                &[("backend", CLIPBOARD_BACKEND_NAME)],
+                            ),
+                        ))
                     })
                     .child(if sessions.is_empty() {
                         div()
@@ -722,7 +870,10 @@ impl Render for ClipboardPage {
                                         h_flex()
                                             .gap_2()
                                             .items_center()
-                                            .child(Icon::new(device_icon(s.summary.device_type)).size_4())
+                                            .child(
+                                                Icon::new(device_icon(s.summary.device_type))
+                                                    .size_4(),
+                                            )
                                             .child(div().text_sm().child(s.name())),
                                     )
                                     .child(
@@ -819,12 +970,10 @@ impl Render for ClipboardPage {
                         h_flex()
                             .justify_between()
                             .items_center()
-                            .child(
-                                div().text_sm().font_medium().child(lang.format(
-                                    "clipboard.sessionHistory",
-                                    &[("count", &history.len().to_string())],
-                                )),
-                            )
+                            .child(div().text_sm().font_medium().child(lang.format(
+                                "clipboard.sessionHistory",
+                                &[("count", &history.len().to_string())],
+                            )))
                             .when(!history.is_empty(), |row| {
                                 row.child(
                                     Button::new("clip-clear-history")
@@ -838,141 +987,28 @@ impl Render for ClipboardPage {
                                 )
                             }),
                     )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .overflow_y_scrollbar()
-                            .gap_2()
-                            .child(if history.is_empty() {
-                                div()
-                                    .py_8()
-                                    .text_center()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child(lang.text("clipboard.empty").to_owned())
-                                    .into_any_element()
-                            } else {
-                                v_flex()
-                                    .gap_2()
-                                    .children(history.into_iter().map(|entry| {
-                                        let dir_label = if entry.incoming {
-                                            lang.text("common.dir.incoming")
-                                        } else {
-                                            lang.text("common.dir.outgoing")
-                                        };
-                                        let preview = if !entry.content.files.is_empty() {
-                                            lang.format(
-                                                "dashboard.filesCount",
-                                                &[(
-                                                    "count",
-                                                    &entry.content.files.len().to_string(),
-                                                )],
-                                            )
-                                        } else if let Some(t) = &entry.content.text {
-                                            t.clone()
-                                        } else {
-                                            lang.text("dashboard.richText").to_owned()
-                                        };
-                                        let copy_text = entry.content.text.clone();
-                                        let resend_text = entry.content.text.clone();
-                                        let eid = entry.id;
-                                        v_flex()
-                                            .p_3()
-                                            .gap_1p5()
-                                            .rounded_lg()
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .bg(theme.background)
-                                            .child(
-                                                h_flex()
-                                                    .justify_between()
-                                                    .items_center()
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .child(format!(
-                                                                "{dir_label} · {} · {}",
-                                                                entry.device_name, entry.timestamp
-                                                            )),
-                                                    )
-                                                    .child(
-                                                        h_flex()
-                                                            .gap_1()
-                                                            .when_some(copy_text, |r, txt| {
-                                                                r.child(
-                                                                    Button::new(
-                                                                        SharedString::from(
-                                                                            format!(
-                                                                                "clip-copy-{eid}"
-                                                                            ),
-                                                                        ),
-                                                                    )
-                                                                    .icon(IconName::Copy)
-                                                                    .label(
-                                                                        lang.text("common.copy")
-                                                                            .to_owned(),
-                                                                    )
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .on_click(move |_, _, cx| {
-                                                                        cx.write_to_clipboard(
-                                                                            ClipboardItem::new_string(
-                                                                                txt.clone(),
-                                                                            ),
-                                                                        );
-                                                                    }),
-                                                                )
-                                                            })
-                                                            .when_some(resend_text, |r, txt| {
-                                                                r.child(
-                                                                    Button::new(
-                                                                        SharedString::from(
-                                                                            format!(
-                                                                                "clip-resend-{eid}"
-                                                                            ),
-                                                                        ),
-                                                                    )
-                                                                    .icon(IconName::Send)
-                                                                    .label(
-                                                                        lang.text(
-                                                                            "clipboard.resend",
-                                                                        )
-                                                                        .to_owned(),
-                                                                    )
-                                                                    .ghost()
-                                                                    .xsmall()
-                                                                    .disabled(!any_enabled)
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            let store =
-                                                                                this.store.read(cx);
-                                                                            let session_id =
-                                                                                this.effective_target(
-                                                                                    store,
-                                                                                );
-                                                                            store.send(
-                                                                                UiCommand::PublishClipboard {
-                                                                                    session_id,
-                                                                                    text: txt.clone(),
-                                                                                },
-                                                                            );
-                                                                        },
-                                                                    )),
-                                                                )
-                                                            }),
-                                                    ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(theme.foreground)
-                                                    .child(preview),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    ),
+                    .child(v_flex().flex_1().overflow_y_scrollbar().gap_2().child(
+                        if history.is_empty() {
+                            div()
+                                .py_8()
+                                .text_center()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(lang.text("clipboard.empty").to_owned())
+                                .into_any_element()
+                        } else {
+                            v_flex()
+                                .gap_2()
+                                .w_full()
+                                .flex_shrink_0()
+                                .children(
+                                    history
+                                        .iter()
+                                        .map(|entry| self.render_entry(entry, any_enabled, cx)),
+                                )
+                                .into_any_element()
+                        },
+                    )),
             )
     }
 }
@@ -1174,5 +1210,30 @@ impl Render for CameraPage {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_excerpt_preserves_short_text_and_utf8_boundaries() {
+        assert_eq!(clipboard_excerpt(""), None);
+        let exact = "中".repeat(PREVIEW_CHARS);
+        assert_eq!(clipboard_excerpt(&exact), None);
+        let long = format!("{exact}📋");
+        assert_eq!(clipboard_excerpt(&long), Some(exact.as_str()));
+        assert!(long.ends_with('📋'));
+    }
+
+    #[test]
+    fn clipboard_excerpt_limits_multiline_text_including_crlf() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let three = ["一", "二", "三"].join(newline);
+            assert_eq!(clipboard_excerpt(&three), None);
+            let four = format!("{three}{newline}四");
+            assert_eq!(clipboard_excerpt(&four), Some(three.as_str()));
+        }
     }
 }
