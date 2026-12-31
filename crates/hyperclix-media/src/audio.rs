@@ -201,7 +201,7 @@ pub(super) struct RawPcmDecoder {
     control: Arc<PlayerControl>,
     pending: Vec<u8>,
     accum: Vec<f32>,
-    format: Option<(u8, u8, u32)>,
+    format: Option<RawPcmFormat>,
     first_frame_logged: bool,
     dropped_audio_logged: bool,
 }
@@ -247,14 +247,23 @@ impl RawPcmDecoder {
                 continue;
             }
             match parse_raw_pcm_unit(&self.pending) {
-                Ok(Some((fmt, pcm, consumed))) => {
-                    if let Some(f) = fmt {
+                Ok(Some(ParsedPcmUnit {
+                    format,
+                    pcm,
+                    consumed,
+                })) => {
+                    if let Some(f) = format {
                         self.format = Some(f);
                     }
                     let active_fmt = self.format;
                     let pcm_owned = pcm.to_vec();
                     self.pending.drain(..consumed);
-                    let Some((channels, bits, rate)) = active_fmt else {
+                    let Some(RawPcmFormat {
+                        channels,
+                        bits,
+                        rate,
+                    }) = active_fmt
+                    else {
                         continue;
                     };
                     if bits != 16 || (channels != 1 && channels != 2) || rate != AUDIO_RATE {
@@ -304,14 +313,26 @@ impl RawPcmDecoder {
     }
 }
 
-#[allow(clippy::type_complexity)]
-fn parse_raw_pcm_unit(buf: &[u8]) -> Result<Option<(Option<(u8, u8, u32)>, &[u8], usize)>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RawPcmFormat {
+    channels: u8,
+    bits: u8,
+    rate: u32,
+}
+
+struct ParsedPcmUnit<'a> {
+    format: Option<RawPcmFormat>,
+    pcm: &'a [u8],
+    consumed: usize,
+}
+
+fn parse_raw_pcm_unit(buf: &[u8]) -> Result<Option<ParsedPcmUnit<'_>>> {
     if buf.len() < 18 || buf[0] != PCM_SYNC {
         return Ok(None);
     }
     let flags = buf[1];
     let mut off = 2usize;
-    let mut fmt = None;
+    let mut format = None;
     if flags & PCM_FLAG_FORMAT != 0 {
         if buf.len() < off + 14 {
             return Ok(None);
@@ -321,7 +342,11 @@ fn parse_raw_pcm_unit(buf: &[u8]) -> Result<Option<(Option<(u8, u8, u32)>, &[u8]
         let channels = buf[off + 4];
         let bits = buf[off + 5];
         let rate = u32::from_be_bytes(buf[off + 6..off + 10].try_into()?);
-        fmt = Some((channels, bits, rate));
+        format = Some(RawPcmFormat {
+            channels,
+            bits,
+            rate,
+        });
         off += fmt_len;
     }
     ensure!(flags & PCM_FLAG_FRAME != 0, "PCM unit missing frame header");
@@ -349,7 +374,11 @@ fn parse_raw_pcm_unit(buf: &[u8]) -> Result<Option<(Option<(u8, u8, u32)>, &[u8]
     if buf.len() < off + data_len {
         return Ok(None);
     }
-    Ok(Some((fmt, &buf[off..off + data_len], off + data_len)))
+    Ok(Some(ParsedPcmUnit {
+        format,
+        pcm: &buf[off..off + data_len],
+        consumed: off + data_len,
+    }))
 }
 
 pub(super) struct AudioChunk {
@@ -686,10 +715,17 @@ mod tests {
         unit.extend_from_slice(&(-11028i16).to_le_bytes());
         unit.extend_from_slice(&(16384i16).to_le_bytes());
         unit.extend_from_slice(&(-16384i16).to_le_bytes());
-        let (fmt, pcm, consumed) = parse_raw_pcm_unit(&unit).unwrap().unwrap();
-        assert_eq!(fmt, Some((2, 16, 48000)));
-        assert_eq!(pcm.len(), 8);
-        assert_eq!(consumed, unit.len());
+        let parsed = parse_raw_pcm_unit(&unit).unwrap().unwrap();
+        assert_eq!(
+            parsed.format,
+            Some(RawPcmFormat {
+                channels: 2,
+                bits: 16,
+                rate: 48000,
+            })
+        );
+        assert_eq!(parsed.pcm.len(), 8);
+        assert_eq!(parsed.consumed, unit.len());
     }
 
     #[test]
