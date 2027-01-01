@@ -10,7 +10,7 @@ use super::{
     logical::{ChannelTable, LogicalChannel, LogicalPhase, LogicalWaiter, PhysicalSlot},
     upgrade::{
         PreparedUpgrade, SecondaryLink, StagingLink, StagingRole, UpgradeOutcome, UpgradeRequest,
-        close_link, upgrade_timeout,
+        WifiCapabilities, close_link, upgrade_timeout,
     },
 };
 use crate::{
@@ -95,6 +95,7 @@ impl FrameSource {
 pub(super) struct SessionActor {
     shared: Arc<SessionShared>,
     opts: ConnectOptions,
+    wifi_caps: WifiCapabilities,
     primary: Link,
     secondary: Option<SecondaryLink>,
     staging: Option<StagingLink>,
@@ -128,6 +129,7 @@ impl SessionActor {
             shared,
             channels: ChannelTable::new(opts.timeout, upgrade_timeout(opts.timeout)),
             opts,
+            wifi_caps: WifiCapabilities::LOCAL,
             primary,
             secondary: None,
             staging: None,
@@ -148,7 +150,16 @@ impl SessionActor {
     }
 
     pub(super) async fn run(mut self) {
-        let sync = build_physical_sync(&self.shared.account, &self.opts, self.primary.medium());
+        self.wifi_caps = WifiCapabilities::resolve_local(
+            self.opts.wifi_adapter(self.shared.account.device_type),
+        )
+        .await;
+        let sync = build_physical_sync(
+            &self.shared.account,
+            &self.opts,
+            self.wifi_caps,
+            self.primary.medium(),
+        );
         if let Err(err) = self.primary.queue(&sync.encode()) {
             self.shutdown(err.context("queue initial sync")).await;
             return;
@@ -915,7 +926,9 @@ impl SessionActor {
                 match result {
                     Ok(stale) if !pending || self.staging.is_some() => stale.close().await,
                     Ok(mut staging) => {
-                        if let Err(err) = staging.sync(&self.shared.account, &self.opts) {
+                        if let Err(err) =
+                            staging.sync(&self.shared.account, &self.opts, self.wifi_caps)
+                        {
                             staging.close().await;
                             self.fail_upgrade_channel(full, format!("queue upgrade sync: {err}"));
                             return;
@@ -1025,7 +1038,7 @@ impl SessionActor {
 
     fn on_staging_sync_request(&mut self) -> Result<()> {
         let st = self.staging.as_mut().context("no staging link")?;
-        st.respond_sync(&self.shared.account, &self.opts)
+        st.respond_sync(&self.shared.account, &self.opts, self.wifi_caps)
     }
 
     fn on_staging_sync_reply(&mut self) -> Result<()> {

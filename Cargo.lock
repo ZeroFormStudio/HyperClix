@@ -3325,15 +3325,20 @@ dependencies = [
 name = "hyperclix-p2pd"
 version = "2.0.1"
 dependencies = [
+ "aes",
  "anyhow",
  "clap",
  "dhcproto",
  "etherparse",
  "futures-util",
  "hex",
+ "hmac",
  "libc",
+ "pbkdf2",
  "rand 0.8.8",
  "rtnetlink",
+ "sha1",
+ "subtle",
  "tokio",
  "uuid",
  "zbus 5.19.0",

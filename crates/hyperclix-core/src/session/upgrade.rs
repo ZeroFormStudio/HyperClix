@@ -35,8 +35,19 @@ pub(super) fn upgrade_timeout(base: Duration) -> Duration {
 pub struct WifiCapabilities(pub u32);
 
 impl WifiCapabilities {
+    const SUPPORT_P2P_STATION_COEXIST: u32 = 1 << 6;
+    const SUPPORT_P2P: u32 = 1 << 11;
+    const SUPPORT_BAND_5G: u32 = 1 << 12;
+    const SUPPORT_GO: u32 = 1 << 21;
+    const SUPPORT_GC: u32 = 1 << 22;
+
     /// Linux GC-only role (joins phone GO via `hyperclix-p2pd`).
-    pub const GC_ONLY: Self = Self((1 << 6) | (1 << 11) | (1 << 12) | (1 << 22));
+    pub const GC_ONLY: Self = Self(
+        Self::SUPPORT_P2P_STATION_COEXIST
+            | Self::SUPPORT_P2P
+            | Self::SUPPORT_BAND_5G
+            | Self::SUPPORT_GC,
+    );
     /// Windows Autonomous GO role (hosts concurrent `Microsoft Wi-Fi Direct Virtual Adapter`).
     pub const GO_ONLY: Self = Self((1 << 0) | (1 << 2) | (1 << 4) | (1 << 10) | (1 << 12));
 
@@ -45,6 +56,50 @@ impl WifiCapabilities {
 
     #[cfg(target_os = "windows")]
     pub const LOCAL: Self = Self::GO_ONLY;
+
+    /// Select Linux P2P GC capability flags from the probed adapter hardware.
+    /// Single-managed + P2P-client radios (e.g. Intel `iwlwifi`) advertise `SUPPORT_GO`
+    /// and omit `SUPPORT_BAND_5G` when all non-DFS 5 GHz P2P channels carry `NO_IR`.
+    pub fn p2p_gc_for_hardware(info: &crate::sys::wifi::WifiConcurrencyInfo) -> Self {
+        let mut flags = Self::SUPPORT_P2P | Self::SUPPORT_GC | Self::SUPPORT_P2P_STATION_COEXIST;
+        let is_p2pcl = info.max_managed_concurrent < 2 && info.supports_concurrent_p2p;
+        let advertise_go = match std::env::var("HYPERCLIX_P2P_ADVERTISE_GO").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => is_p2pcl,
+        };
+        let disable_5g = match std::env::var("HYPERCLIX_P2P_NO_5G").as_deref() {
+            Ok("1") => true,
+            Ok("0") => false,
+            _ => is_p2pcl && info.five_ghz_no_ir,
+        };
+        if !disable_5g {
+            flags |= Self::SUPPORT_BAND_5G;
+        }
+        if advertise_go {
+            flags |= Self::SUPPORT_GO;
+        }
+        Self(flags)
+    }
+
+    pub(super) async fn resolve_local(wifi_adapter: Option<&str>) -> Self {
+        #[cfg(target_os = "linux")]
+        if let Some(station) = wifi_adapter
+            && let Ok(info) = crate::sys::wifi::probe_wifi_concurrency(station).await
+        {
+            let caps = Self::p2p_gc_for_hardware(&info);
+            tracing::info!(
+                station,
+                caps = format_args!("0x{:08x}", caps.0),
+                five_ghz_no_ir = info.five_ghz_no_ir,
+                "resolved Linux P2P Wi-Fi capabilities"
+            );
+            return caps;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = wifi_adapter;
+        Self::LOCAL
+    }
 
     pub fn encode(self) -> Vec<u8> {
         lyra::WifiCapabilities {
@@ -306,17 +361,27 @@ impl StagingLink {
         Ok(())
     }
 
-    pub(super) fn sync(&mut self, account: &Account, opts: &ConnectOptions) -> Result<()> {
-        let frame = build_physical_sync(account, opts, self.link.medium());
+    pub(super) fn sync(
+        &mut self,
+        account: &Account,
+        opts: &ConnectOptions,
+        wifi_caps: WifiCapabilities,
+    ) -> Result<()> {
+        let frame = build_physical_sync(account, opts, wifi_caps, self.link.medium());
         self.link.queue(&frame.encode())
     }
 
-    pub(super) fn respond_sync(&mut self, account: &Account, opts: &ConnectOptions) -> Result<()> {
+    pub(super) fn respond_sync(
+        &mut self,
+        account: &Account,
+        opts: &ConnectOptions,
+        wifi_caps: WifiCapabilities,
+    ) -> Result<()> {
         ensure!(
             matches!(self.role, StagingRole::Server { .. }),
             "received PhysicalSync on client staging link"
         );
-        let frame = build_physical_sync_reply(account, opts, self.link.medium());
+        let frame = build_physical_sync_reply(account, opts, wifi_caps, self.link.medium());
         self.link.queue(&frame.encode())
     }
 
@@ -464,5 +529,47 @@ pub(super) async fn close_link(link: Link, lease: Option<P2pLease>) {
     let _ = link.close().await;
     if let Some(lease) = lease {
         let _ = lease.leave().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WifiCapabilities;
+    use crate::sys::wifi::WifiConcurrencyInfo;
+
+    #[test]
+    fn p2p_gc_capabilities_adapt_for_p2pcl_and_5ghz_no_ir() {
+        let multi = WifiConcurrencyInfo {
+            max_managed_concurrent: 2,
+            max_channels: 2,
+            supports_concurrent_p2p: true,
+            five_ghz_no_ir: true,
+            detail: String::new(),
+        };
+        assert_eq!(
+            WifiCapabilities::p2p_gc_for_hardware(&multi),
+            WifiCapabilities::GC_ONLY
+        );
+
+        let p2pcl_5g = WifiConcurrencyInfo {
+            max_managed_concurrent: 1,
+            max_channels: 2,
+            supports_concurrent_p2p: true,
+            five_ghz_no_ir: false,
+            detail: String::new(),
+        };
+        assert_eq!(
+            WifiCapabilities::p2p_gc_for_hardware(&p2pcl_5g).0,
+            0x0060_1840
+        );
+
+        let p2pcl_no_ir = WifiConcurrencyInfo {
+            five_ghz_no_ir: true,
+            ..p2pcl_5g
+        };
+        assert_eq!(
+            WifiCapabilities::p2p_gc_for_hardware(&p2pcl_no_ir).0,
+            0x0060_0840
+        );
     }
 }

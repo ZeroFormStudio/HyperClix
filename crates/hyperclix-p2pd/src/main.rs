@@ -10,9 +10,13 @@ mod dbus;
 #[cfg(target_os = "linux")]
 mod dhcp;
 #[cfg(target_os = "linux")]
+mod eapol;
+#[cfg(target_os = "linux")]
 mod lease;
 #[cfg(target_os = "linux")]
 mod net;
+#[cfg(target_os = "linux")]
+mod p2pcl;
 #[cfg(target_os = "linux")]
 mod wpa;
 

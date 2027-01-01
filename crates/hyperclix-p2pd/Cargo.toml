@@ -8,15 +8,20 @@ publish.workspace = true
 description = "Sandboxed non-root Wi-Fi Direct GC helper daemon for HyperClix (hcp2p0..7 only)"
 
 [target.'cfg(target_os = "linux")'.dependencies]
+aes.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dhcproto.workspace = true
 etherparse.workspace = true
 futures-util.workspace = true
 hex.workspace = true
+hmac.workspace = true
 libc.workspace = true
+pbkdf2.workspace = true
 rand.workspace = true
 rtnetlink.workspace = true
+sha1.workspace = true
+subtle.workspace = true
 tokio = { workspace = true, features = ["fs", "process", "signal"] }
 uuid.workspace = true
 zbus.workspace = true

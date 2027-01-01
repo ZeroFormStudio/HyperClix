@@ -13,6 +13,8 @@ pub struct WifiConcurrencyInfo {
     pub max_managed_concurrent: u32,
     pub max_channels: u32,
     pub supports_concurrent_p2p: bool,
+    /// `true` when all enabled non-DFS 5 GHz P2P channels carry `NO_IR`/`PASSIVE-SCAN`.
+    pub five_ghz_no_ir: bool,
     pub detail: String,
 }
 

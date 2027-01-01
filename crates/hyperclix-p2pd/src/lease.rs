@@ -1,10 +1,12 @@
 //! Isolated `hcp2p0..7` interface lease creation and guaranteed teardown.
 use crate::{
     dhcp::dhcpv4_acquire,
+    eapol,
     net::{
-        find_tool, netlink_addr_replace, netlink_flush_addrs, netlink_set_link_state, pick_vif_mac,
-        pick_vif_name, read_ifindex, run_cmd, runtime_base_dir,
+        find_tool, netlink_addr_replace, netlink_flush_addrs, netlink_set_link_state, parse_mac,
+        pick_vif_mac, pick_vif_name, read_ifindex, run_cmd, runtime_base_dir,
     },
+    p2pcl,
     wpa::{unmanage_in_network_manager, wait_wpa_completed, wpa_ctrl_command, write_wpa_conf},
 };
 use anyhow::{Context, Result, ensure};
@@ -34,8 +36,9 @@ pub(crate) struct Lease {
     pub vif: String,
     pub ifindex: u32,
     pub local_ip: Ipv4Addr,
-    pub run_dir: PathBuf,
+    pub run_dir: Option<PathBuf>,
     pub wpa_child: Option<Child>,
+    pub p2pcl: bool,
 }
 
 impl Lease {
@@ -44,8 +47,9 @@ impl Lease {
             nl,
             Some(self.vif.as_str()),
             Some(self.ifindex),
-            Some(&self.run_dir),
+            self.run_dir.as_deref(),
             &mut self.wpa_child,
+            self.p2pcl,
         )
         .await;
     }
@@ -56,6 +60,7 @@ pub(crate) struct CleanupGuard {
     pub ifindex: Option<u32>,
     pub run_dir: Option<PathBuf>,
     pub wpa_child: Option<Child>,
+    pub p2pcl: bool,
 }
 
 impl CleanupGuard {
@@ -65,6 +70,7 @@ impl CleanupGuard {
             ifindex: None,
             run_dir: None,
             wpa_child: None,
+            p2pcl: false,
         }
     }
 
@@ -75,9 +81,11 @@ impl CleanupGuard {
             self.ifindex,
             self.run_dir.as_deref(),
             &mut self.wpa_child,
+            self.p2pcl,
         )
         .await;
         self.vif = None;
+        self.ifindex = None;
         self.run_dir = None;
     }
 
@@ -87,8 +95,9 @@ impl CleanupGuard {
             vif: self.vif.take().context("missing vif")?,
             ifindex: self.ifindex.take().context("missing ifindex")?,
             local_ip,
-            run_dir: self.run_dir.take().context("missing run_dir")?,
+            run_dir: self.run_dir.take(),
             wpa_child: self.wpa_child.take(),
+            p2pcl: self.p2pcl,
         })
     }
 }
@@ -98,10 +107,20 @@ impl Drop for CleanupGuard {
         // A cancelled association still owns the child and the temporary interface.
         let mut child = self.wpa_child.take();
         let vif = self.vif.take();
+        let ifindex = self.ifindex.take();
         let dir = self.run_dir.take();
+        let p2pcl = self.p2pcl;
         if child.is_some() || vif.is_some() || dir.is_some() {
             tokio::spawn(async move {
-                teardown_resources(None, vif.as_deref(), None, dir.as_deref(), &mut child).await;
+                teardown_resources(
+                    None,
+                    vif.as_deref(),
+                    ifindex,
+                    dir.as_deref(),
+                    &mut child,
+                    p2pcl,
+                )
+                .await;
             });
         }
     }
@@ -113,6 +132,7 @@ async fn teardown_resources(
     ifindex: Option<u32>,
     run_dir: Option<&std::path::Path>,
     wpa_child: &mut Option<Child>,
+    p2pcl: bool,
 ) {
     if let (Some(vif), Some(run_dir)) = (vif, run_dir) {
         let ctrl_socket = run_dir.join("ctrl").join(vif);
@@ -125,6 +145,14 @@ async fn teardown_resources(
         )
     {
         let _ = child.kill().await;
+    }
+    if p2pcl && let Some(ifindex) = ifindex {
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Ok(mut nl_cmd) = p2pcl::Nl80211::open() {
+                nl_cmd.disconnect(ifindex);
+            }
+        })
+        .await;
     }
     if let (Some(handle), Some(ifindex)) = (nl, ifindex) {
         let _ = netlink_flush_addrs(handle, ifindex).await;
@@ -159,6 +187,12 @@ pub(crate) async fn establish_lease(
     }
 }
 
+fn read_iface_mac(iface: &str) -> Result<[u8; 6]> {
+    let raw = fs::read_to_string(format!("/sys/class/net/{iface}/address"))
+        .with_context(|| format!("failed to read MAC address for {iface}"))?;
+    parse_mac(raw.trim()).context("failed to parse virtual interface MAC address")
+}
+
 async fn establish_lease_inner(
     nl: &rtnetlink::Handle,
     guard: &mut CleanupGuard,
@@ -168,13 +202,22 @@ async fn establish_lease_inner(
     let deadline = Instant::now() + timeout;
 
     let station = req.station.to_owned();
-    let (vif_mac, vif, iw, wpa_supplicant) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let (use_p2pcl, vif, iw) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
-            pick_vif_mac(&station)?,
+            p2pcl::station_needs_p2pcl(&station),
             pick_vif_name()?,
             find_tool("iw")?,
-            find_tool("wpa_supplicant")?,
         ))
+    })
+    .await??;
+
+    if use_p2pcl {
+        return establish_p2pcl_lease(nl, guard, req, &vif, &iw, deadline).await;
+    }
+
+    let station = req.station.to_owned();
+    let (vif_mac, wpa_supplicant) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((pick_vif_mac(&station)?, find_tool("wpa_supplicant")?))
     })
     .await??;
 
@@ -284,6 +327,129 @@ async fn establish_lease_inner(
         .with_context(|| {
             format!("failed to assign P2P IPv4 {local_ip}/{prefix_len} to {vif} via rtnetlink")
         })?;
+
+    Ok(local_ip)
+}
+
+async fn establish_p2pcl_lease(
+    nl: &rtnetlink::Handle,
+    guard: &mut CleanupGuard,
+    req: &LeaseRequest<'_>,
+    vif: &str,
+    iw: &std::path::Path,
+    deadline: Instant,
+) -> Result<Ipv4Addr> {
+    eprintln!(
+        "[hyperclix-p2pd] establishing lease on {} via {vif} (mode=__p2pcl)",
+        req.station
+    );
+    guard.p2pcl = true;
+    // Let the firmware assign its native P2P-client MAC; `wpa_supplicant` is bypassed
+    // because its nl80211 driver forces `__p2pcl` back to `managed` (-EBUSY on iwlwifi).
+    run_cmd(
+        iw,
+        &[
+            "dev",
+            req.station,
+            "interface",
+            "add",
+            vif,
+            "type",
+            "__p2pcl",
+        ],
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "failed to create concurrent __p2pcl virtual interface {vif} on {}",
+            req.station
+        )
+    })?;
+    guard.vif = Some(vif.to_owned());
+
+    let iface = vif.to_owned();
+    let (ifindex, vif_mac) = tokio::task::spawn_blocking(move || -> Result<_> {
+        Ok((read_ifindex(&iface)?, read_iface_mac(&iface)?))
+    })
+    .await??;
+    guard.ifindex = Some(ifindex);
+
+    unmanage_in_network_manager(vif).await;
+
+    netlink_set_link_state(nl, ifindex, true)
+        .await
+        .with_context(|| format!("failed to bring up virtual interface {vif} via rtnetlink"))?;
+
+    let ssid_owned = req.ssid.to_owned();
+    let password_owned = req.password.to_owned();
+    let station_for_scan = req.station.to_owned();
+    let vif_for_join = vif.to_owned();
+    let iw_for_join = iw.to_path_buf();
+    let (scan_ms, assoc_eapol_ms) = tokio::task::spawn_blocking(move || -> Result<(u128, u128)> {
+        let t0 = Instant::now();
+        let (bssid, freq_mhz) = p2pcl::iw_scan_find_bssid(
+            &iw_for_join,
+            &station_for_scan,
+            &vif_for_join,
+            &ssid_owned,
+            deadline,
+        )?;
+        let scan_ms = t0.elapsed().as_millis();
+        let t1 = Instant::now();
+        // Open PAE socket BEFORE CONNECT so EAPOL Msg 1/4 arriving right after assoc is caught.
+        let pae = eapol::open_pae_socket(ifindex)?;
+        let mut nl_cmd = p2pcl::Nl80211::open()?;
+        let connect_timeout = deadline.saturating_duration_since(Instant::now());
+        let actual_bssid =
+            nl_cmd.connect_wpa2_psk(ifindex, &ssid_owned, bssid, freq_mhz, connect_timeout)?;
+        let hs_timeout = deadline.saturating_duration_since(Instant::now());
+        let keys = eapol::complete_4way_handshake(
+            &pae,
+            actual_bssid,
+            vif_mac,
+            &ssid_owned,
+            &password_owned,
+            hs_timeout,
+        )?;
+        nl_cmd.install_ccmp_key(ifindex, actual_bssid, 0, true, &keys.tk, &[0u8; 6])?;
+        nl_cmd.install_ccmp_key(
+            ifindex,
+            actual_bssid,
+            keys.gtk_idx,
+            false,
+            &keys.gtk,
+            &keys.gtk_rsc,
+        )?;
+        nl_cmd.authorize_station(ifindex, actual_bssid);
+        Ok((scan_ms, t1.elapsed().as_millis()))
+    })
+    .await
+    .context("concurrent __p2pcl join task exited unexpectedly")??;
+
+    let t_dhcp = Instant::now();
+    let (local_ip, prefix_len) = if let Some(ip) = req.client_ip {
+        (ip, 24u8)
+    } else {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(
+            !remaining.is_zero(),
+            "__p2pcl WPA2 association completed after overall timeout"
+        );
+        let vif_clone = vif.to_owned();
+        tokio::task::spawn_blocking(move || dhcpv4_acquire(&vif_clone, vif_mac, remaining))
+            .await
+            .context("DHCPv4 task exited unexpectedly")??
+    };
+    let dhcp_ms = t_dhcp.elapsed().as_millis();
+
+    netlink_addr_replace(nl, ifindex, local_ip, prefix_len)
+        .await
+        .with_context(|| {
+            format!("failed to assign P2P IPv4 {local_ip}/{prefix_len} to {vif} via rtnetlink")
+        })?;
+    eprintln!(
+        "[hyperclix-p2pd] __p2pcl ready: vif={vif} ip={local_ip}/{prefix_len} scan={scan_ms}ms assoc_eapol={assoc_eapol_ms}ms dhcp={dhcp_ms}ms"
+    );
 
     Ok(local_ip)
 }

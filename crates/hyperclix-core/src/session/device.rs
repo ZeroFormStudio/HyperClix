@@ -46,7 +46,12 @@ fn supported_media(opts: &ConnectOptions, device_type: u32) -> u64 {
     media
 }
 
-fn build_physical_device(account: &Account, opts: &ConnectOptions, medium: u64) -> PhysicalDevice {
+fn build_physical_device(
+    account: &Account,
+    opts: &ConnectOptions,
+    wifi_caps: WifiCapabilities,
+    medium: u64,
+) -> PhysicalDevice {
     let supported = supported_media(opts, account.device_type) | medium;
     PhysicalDevice {
         short_id: Some(account.short_id().into_bytes()),
@@ -57,18 +62,19 @@ fn build_physical_device(account: &Account, opts: &ConnectOptions, medium: u64) 
         supported_medium: Some(supported),
         wifi_proto: opts
             .wifi_adapter(account.device_type)
-            .map(|_| WifiCapabilities::LOCAL.encode()),
+            .map(|_| wifi_caps.encode()),
     }
 }
 
 pub(super) fn build_physical_sync(
     account: &Account,
     opts: &ConnectOptions,
+    wifi_caps: WifiCapabilities,
     medium: u64,
 ) -> PhysicalFrame {
     PhysicalFrame::sync_request(
         epoch_ms(),
-        build_physical_device(account, opts, medium),
+        build_physical_device(account, opts, wifi_caps, medium),
         medium,
     )
 }
@@ -76,11 +82,12 @@ pub(super) fn build_physical_sync(
 pub(super) fn build_physical_sync_reply(
     account: &Account,
     opts: &ConnectOptions,
+    wifi_caps: WifiCapabilities,
     medium: u64,
 ) -> PhysicalFrame {
     PhysicalFrame::sync_reply(
         epoch_ms(),
-        build_physical_device(account, opts, medium),
+        build_physical_device(account, opts, wifi_caps, medium),
         medium,
     )
 }
@@ -221,7 +228,7 @@ mod tests {
             wifi_adapter_id: Some("radio".into()),
             ..Default::default()
         };
-        let physical = build_physical_device(&account, &opts, MEDIUM_LAN);
+        let physical = build_physical_device(&account, &opts, WifiCapabilities::LOCAL, MEDIUM_LAN);
         assert_eq!(physical.device_type, Some(21));
         assert_eq!(physical.supported_medium, Some(MEDIUM_LAN));
         assert!(physical.wifi_proto.is_none());

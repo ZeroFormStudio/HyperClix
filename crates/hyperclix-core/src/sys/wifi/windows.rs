@@ -224,6 +224,7 @@ fn assess_concurrency(
             max_managed_concurrent: 1,
             max_channels: 1,
             supports_concurrent_p2p: false,
+            five_ghz_no_ir: false,
             detail: format!(
                 "{label} · Windows Wi-Fi Direct service unavailable (WFDOpenHandle error {rc})"
             ),
@@ -235,6 +236,7 @@ fn assess_concurrency(
             max_managed_concurrent: 1,
             max_channels: 1,
             supports_concurrent_p2p: false,
+            five_ghz_no_ir: false,
             detail: format!(
                 "{label} · Multiple enabled WLAN adapters detected; Windows Wi-Fi Direct cannot target a single radio"
             ),
@@ -246,6 +248,7 @@ fn assess_concurrency(
             max_managed_concurrent: 1,
             max_channels: 1,
             supports_concurrent_p2p: false,
+            five_ghz_no_ir: false,
             detail: format!("{label} · Wi-Fi radio is turned off or not ready"),
         };
     }
@@ -256,6 +259,7 @@ fn assess_concurrency(
         max_managed_concurrent: 2,
         max_channels: 2,
         supports_concurrent_p2p: true,
+        five_ghz_no_ir: false,
         detail: format!("{label} · Windows Wi-Fi Direct concurrent GO supported"),
     }
 }

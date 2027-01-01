@@ -14,14 +14,50 @@ const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 const NL80211_CMD_GET_WIPHY: u8 = 1;
 const NL80211_ATTR_WIPHY: u16 = 1;
+const NL80211_ATTR_WIPHY_BANDS: u16 = 22;
 const NL80211_ATTR_INTERFACE_COMBINATIONS: u16 = 120;
 const NL80211_ATTR_SPLIT_WIPHY_DUMP: u16 = 174;
+const NL80211_BAND_ATTR_FREQS: u16 = 1;
+const NL80211_FREQUENCY_ATTR_FREQ: u16 = 1;
+const NL80211_FREQUENCY_ATTR_DISABLED: u16 = 2;
+const NL80211_FREQUENCY_ATTR_NO_IR: u16 = 3;
 const NL80211_IFTYPE_STATION: u16 = 2;
+const NL80211_IFTYPE_P2P_CLIENT: u16 = 8;
 const NL80211_IFACE_LIMIT_MAX: u16 = 1;
 const NL80211_IFACE_LIMIT_TYPES: u16 = 2;
 const NL80211_IFACE_COMB_LIMITS: u16 = 1;
 const NL80211_IFACE_COMB_MAXNUM: u16 = 2;
 const NL80211_IFACE_COMB_NUM_CHANNELS: u16 = 4;
+
+const NON_DFS_5GHZ_P2P_FREQS: [u32; 8] = [5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct WiphyConcurrency {
+    max_managed: u32,
+    supports_p2pcl: bool,
+    max_channels: u32,
+}
+
+impl WiphyConcurrency {
+    const ONE: Self = Self {
+        max_managed: 1,
+        supports_p2pcl: false,
+        max_channels: 1,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WiphyReport {
+    concurrency: Option<WiphyConcurrency>,
+    five_ghz_enabled: u32,
+    five_ghz_no_ir: u32,
+}
+
+impl WiphyReport {
+    fn is_five_ghz_restricted(self) -> bool {
+        self.five_ghz_enabled > 0 && self.five_ghz_no_ir == self.five_ghz_enabled
+    }
+}
 
 /// Reject ephemeral group devices and addresses before persisting user selections.
 pub fn validate_station(id: &str) -> io::Result<()> {
@@ -56,21 +92,38 @@ pub(super) fn probe_wifi_concurrency(adapter_id: &str) -> io::Result<WifiConcurr
         .trim()
         .parse()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let (max_m, max_c) = query_wiphy(phy)?;
-    let ok = max_m >= 2;
+    let report = query_wiphy(phy)?;
+    let best = report
+        .concurrency
+        .unwrap_or(WiphyConcurrency::ONE)
+        .max(WiphyConcurrency::ONE);
+    let max_m = best.max_managed;
+    let max_c = best.max_channels.max(1);
+    let five_ghz_no_ir = report.is_five_ghz_restricted();
+    let ok = max_m >= 2 || best.supports_p2pcl;
+    let detail = if max_m >= 2 {
+        format!(
+            "{adapter_id} · Supports {max_m} concurrent managed interfaces ({max_c} ch, P2P supported)"
+        )
+    } else if best.supports_p2pcl && five_ghz_no_ir {
+        format!(
+            "{adapter_id} · Supports 1 managed + 1 P2P-client (__p2pcl) (5 GHz NO_IR: auto 2.4 GHz P2P; use OTHER_PC (21) for full Wi-Fi 6 LAN speed)"
+        )
+    } else if best.supports_p2pcl {
+        format!(
+            "{adapter_id} · Supports 1 managed + 1 P2P-client (__p2pcl) ({max_c} ch, P2P supported)"
+        )
+    } else {
+        format!(
+            "{adapter_id} · Hardware supports {max_m} managed interface(s); concurrent P2P unavailable"
+        )
+    };
     Ok(WifiConcurrencyInfo {
         max_managed_concurrent: max_m,
         max_channels: max_c,
         supports_concurrent_p2p: ok,
-        detail: if ok {
-            format!(
-                "{adapter_id} · Supports {max_m} concurrent managed interfaces ({max_c} ch, P2P supported)"
-            )
-        } else {
-            format!(
-                "{adapter_id} · Hardware supports {max_m} managed interface(s); concurrent P2P unavailable"
-            )
-        },
+        five_ghz_no_ir,
+        detail,
     })
 }
 
@@ -167,7 +220,7 @@ fn genl_call(
     Ok(())
 }
 
-fn query_wiphy(phy: u32) -> io::Result<(u32, u32)> {
+fn query_wiphy(phy: u32) -> io::Result<WiphyReport> {
     let mut sock = Socket::new(NETLINK_GENERIC)?;
     sock.bind_auto()?;
     sock.connect(&SocketAddr::new(0, 0))?;
@@ -191,7 +244,7 @@ fn query_wiphy(phy: u32) -> io::Result<(u32, u32)> {
         },
     )?;
     let fam = fam.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "nl80211 not found"))?;
-    let mut selected = None;
+    let mut selected: Option<WiphyReport> = None;
     genl_call(
         &sock,
         NLM_F_REQUEST | NLM_F_DUMP,
@@ -206,18 +259,29 @@ fn query_wiphy(phy: u32) -> io::Result<(u32, u32)> {
             if g.family != fam {
                 return false;
             }
-            let (mut idx, mut comb) = (None, None);
+            let (mut idx, mut comb, mut bands) = (None, None, None);
             for n in NlasIterator::new(&g.attrs).flatten() {
-                if n.kind() == NL80211_ATTR_WIPHY {
-                    idx = parse_u32(n.value()).ok();
-                } else if n.kind() == NL80211_ATTR_INTERFACE_COMBINATIONS {
-                    comb = Some(n);
+                match n.kind() {
+                    NL80211_ATTR_WIPHY => idx = parse_u32(n.value()).ok(),
+                    NL80211_ATTR_INTERFACE_COMBINATIONS => comb = Some(n),
+                    NL80211_ATTR_WIPHY_BANDS => bands = Some(n),
+                    _ => {}
                 }
             }
             if idx == Some(phy) {
-                let entry = selected.get_or_insert((1u32, 1u32));
+                let entry = selected.get_or_insert_with(WiphyReport::default);
                 if let Some(c) = comb {
-                    *entry = (*entry).max(parse_combinations(c.value()));
+                    let parsed = parse_combinations(c.value());
+                    entry.concurrency = Some(
+                        entry
+                            .concurrency
+                            .map_or(parsed, |existing| existing.max(parsed)),
+                    );
+                }
+                if let Some(b) = bands {
+                    let (enabled, no_ir) = parse_wiphy_bands_5ghz_no_ir(b.value());
+                    entry.five_ghz_enabled = entry.five_ghz_enabled.saturating_add(enabled);
+                    entry.five_ghz_no_ir = entry.five_ghz_no_ir.saturating_add(no_ir);
                 }
             }
             false
@@ -227,10 +291,72 @@ fn query_wiphy(phy: u32) -> io::Result<(u32, u32)> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "selected Wi-Fi adapter not found"))
 }
 
-fn parse_combinations(bytes: &[u8]) -> (u32, u32) {
-    let mut best = (1u32, 1u32);
+/// Count enabled non-DFS 5 GHz P2P frequencies and how many of them carry `NO_IR`.
+fn parse_wiphy_bands_5ghz_no_ir(bytes: &[u8]) -> (u32, u32) {
+    let mut enabled = 0u32;
+    let mut no_ir = 0u32;
+    for band in NlasIterator::new(bytes).flatten() {
+        for field in NlasIterator::new(band.value()).flatten() {
+            if field.kind() != NL80211_BAND_ATTR_FREQS {
+                continue;
+            }
+            for freq_nla in NlasIterator::new(field.value()).flatten() {
+                let mut freq_mhz = 0u32;
+                let mut disabled = false;
+                let mut restricted = false;
+                for attr in NlasIterator::new(freq_nla.value()).flatten() {
+                    match attr.kind() {
+                        NL80211_FREQUENCY_ATTR_FREQ => {
+                            if let Ok(v) = parse_u32(attr.value()) {
+                                freq_mhz = v;
+                            }
+                        }
+                        NL80211_FREQUENCY_ATTR_DISABLED => disabled = true,
+                        NL80211_FREQUENCY_ATTR_NO_IR => restricted = true,
+                        _ => {}
+                    }
+                }
+                if !disabled && NON_DFS_5GHZ_P2P_FREQS.contains(&freq_mhz) {
+                    enabled = enabled.saturating_add(1);
+                    if restricted {
+                        no_ir = no_ir.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    (enabled, no_ir)
+}
+
+fn parse_limit(limit_bytes: &[u8]) -> (u32, bool, bool) {
+    let mut limit_max = 0u32;
+    let mut has_managed = false;
+    let mut has_p2pcl = false;
+    for lf in NlasIterator::new(limit_bytes).flatten() {
+        match lf.kind() {
+            NL80211_IFACE_LIMIT_MAX => {
+                limit_max = parse_u32(lf.value()).unwrap_or(0);
+            }
+            NL80211_IFACE_LIMIT_TYPES => {
+                for t in NlasIterator::new(lf.value()).flatten() {
+                    if t.kind() == NL80211_IFTYPE_STATION {
+                        has_managed = true;
+                    } else if t.kind() == NL80211_IFTYPE_P2P_CLIENT {
+                        has_p2pcl = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (limit_max, has_managed, has_p2pcl)
+}
+
+fn parse_combinations(bytes: &[u8]) -> WiphyConcurrency {
+    let mut best = WiphyConcurrency::ONE;
     for comb in NlasIterator::new(bytes).flatten() {
-        let (mut max_total, mut ch, mut managed) = (0u32, 1u32, 0u32);
+        let (mut max_total, mut ch, mut managed, mut p2pcl_separate, mut shared) =
+            (0u32, 1u32, 0u32, 0u32, 0u32);
         for f in NlasIterator::new(comb.value()).flatten() {
             match f.kind() {
                 NL80211_IFACE_COMB_MAXNUM => {
@@ -241,30 +367,33 @@ fn parse_combinations(bytes: &[u8]) -> (u32, u32) {
                 }
                 NL80211_IFACE_COMB_LIMITS => {
                     for lim in NlasIterator::new(f.value()).flatten() {
-                        let (mut lmax, mut sta) = (0u32, false);
-                        for lf in NlasIterator::new(lim.value()).flatten() {
-                            if lf.kind() == NL80211_IFACE_LIMIT_MAX {
-                                lmax = parse_u32(lf.value()).unwrap_or(0);
-                            } else if lf.kind() == NL80211_IFACE_LIMIT_TYPES {
-                                sta = NlasIterator::new(lf.value())
-                                    .flatten()
-                                    .any(|t| t.kind() == NL80211_IFTYPE_STATION);
-                            }
-                        }
-                        if sta {
+                        let (lmax, has_sta, has_p2pcl) = parse_limit(lim.value());
+                        if has_sta && has_p2pcl {
                             managed = managed.saturating_add(lmax);
+                            shared = shared.saturating_add(lmax);
+                        } else if has_sta {
+                            managed = managed.saturating_add(lmax);
+                        } else if has_p2pcl {
+                            p2pcl_separate = p2pcl_separate.saturating_add(lmax);
                         }
                     }
                 }
                 _ => {}
             }
         }
-        let m = if max_total > 0 {
+        let max_managed = if max_total > 0 {
             managed.min(max_total)
         } else {
             managed
         };
-        best = best.max((m, ch.max(1)));
+        let eff_total = if max_total == 0 { u32::MAX } else { max_total };
+        let supports_p2pcl =
+            eff_total >= 2 && ((managed >= 1 && p2pcl_separate >= 1) || shared >= 2);
+        best = best.max(WiphyConcurrency {
+            max_managed,
+            supports_p2pcl,
+            max_channels: ch.max(1),
+        });
     }
     best
 }
@@ -298,7 +427,68 @@ mod tests {
         ]);
         assert_eq!(
             parse_combinations(&emit_nlas(&[DefaultNla::new(1, comb)])),
-            (2, 2)
+            WiphyConcurrency {
+                max_managed: 2,
+                supports_p2pcl: false,
+                max_channels: 2,
+            }
         );
+
+        // Single-managed + P2P-client radio (e.g. Intel iwlwifi).
+        let sta_types = emit_nlas(&[DefaultNla::new(NL80211_IFTYPE_STATION, vec![])]);
+        let sta_lim = emit_nlas(&[
+            DefaultNla::new(NL80211_IFACE_LIMIT_MAX, 1u32.to_ne_bytes().to_vec()),
+            DefaultNla::new(NL80211_IFACE_LIMIT_TYPES, sta_types),
+        ]);
+        let p2p_types = emit_nlas(&[DefaultNla::new(NL80211_IFTYPE_P2P_CLIENT, vec![])]);
+        let p2p_lim = emit_nlas(&[
+            DefaultNla::new(NL80211_IFACE_LIMIT_MAX, 1u32.to_ne_bytes().to_vec()),
+            DefaultNla::new(NL80211_IFACE_LIMIT_TYPES, p2p_types),
+        ]);
+        let iwl_comb = emit_nlas(&[
+            DefaultNla::new(
+                NL80211_IFACE_COMB_LIMITS,
+                emit_nlas(&[DefaultNla::new(1, sta_lim), DefaultNla::new(2, p2p_lim)]),
+            ),
+            DefaultNla::new(NL80211_IFACE_COMB_MAXNUM, 3u32.to_ne_bytes().to_vec()),
+            DefaultNla::new(NL80211_IFACE_COMB_NUM_CHANNELS, 2u32.to_ne_bytes().to_vec()),
+        ]);
+        assert_eq!(
+            parse_combinations(&emit_nlas(&[DefaultNla::new(1, iwl_comb)])),
+            WiphyConcurrency {
+                max_managed: 1,
+                supports_p2pcl: true,
+                max_channels: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_5ghz_no_ir_band_flags() {
+        let freq_nla = |mhz: u32, no_ir: bool| {
+            let mut attrs = vec![DefaultNla::new(
+                NL80211_FREQUENCY_ATTR_FREQ,
+                mhz.to_ne_bytes().to_vec(),
+            )];
+            if no_ir {
+                attrs.push(DefaultNla::new(NL80211_FREQUENCY_ATTR_NO_IR, vec![]));
+            }
+            emit_nlas(&attrs)
+        };
+        let freqs = emit_nlas(&[
+            DefaultNla::new(1, freq_nla(5180, true)),
+            DefaultNla::new(2, freq_nla(5745, true)),
+        ]);
+        let band = emit_nlas(&[DefaultNla::new(NL80211_BAND_ATTR_FREQS, freqs)]);
+        let bands = emit_nlas(&[DefaultNla::new(1, band)]);
+        assert_eq!(parse_wiphy_bands_5ghz_no_ir(&bands), (2, 2));
+
+        let mixed = emit_nlas(&[
+            DefaultNla::new(1, freq_nla(5180, true)),
+            DefaultNla::new(2, freq_nla(5745, false)),
+        ]);
+        let mixed_band = emit_nlas(&[DefaultNla::new(NL80211_BAND_ATTR_FREQS, mixed)]);
+        let mixed_bands = emit_nlas(&[DefaultNla::new(1, mixed_band)]);
+        assert_eq!(parse_wiphy_bands_5ghz_no_ir(&mixed_bands), (2, 1));
     }
 }
