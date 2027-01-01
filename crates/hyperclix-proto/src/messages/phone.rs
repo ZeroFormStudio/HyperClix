@@ -25,9 +25,8 @@ pub fn ring_request(enabled: bool, name: &str) -> Vec<u8> {
     if !enabled {
         return vec![RINGER, REQUEST, STOP];
     }
-    // The display label has two slash-separated UTF-8 fields.
     let mut packet = vec![RINGER, REQUEST, START];
-    packet.extend_from_slice(b"HyperClix/");
+    // A slash makes the phone interpret the first field as an owner's name.
     packet.extend_from_slice(name.replace(['/', '\0'], " ").as_bytes());
     packet
 }
@@ -106,7 +105,11 @@ mod tests {
     #[test]
     fn ringer_separates_command_results_from_state_changes() -> Result<()> {
         assert_eq!(QUERY_RING, [3, 0, 3]);
-        assert_eq!(ring_request(true, "PC"), b"\x03\0\x01HyperClix/PC");
+        assert_eq!(ring_request(true, "PC"), b"\x03\0\x01PC");
+        assert_eq!(
+            &ring_request(true, "书房/电脑")[3..],
+            "书房 电脑".as_bytes()
+        );
         assert_eq!(ring_request(false, "PC"), [3, 0, 2]);
         assert_eq!(
             decode(&[6, 1, 3, 101])?,
