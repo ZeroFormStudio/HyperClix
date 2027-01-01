@@ -79,6 +79,18 @@ pub(crate) enum PeerAuth {
 }
 
 impl PeerAuth {
+    pub(super) fn expected_message(&self) -> &'static str {
+        match self {
+            Self::ClientInit { .. } => "PairServerNotify",
+            Self::ClientWaitProof { .. } => "PairServerFinished",
+            Self::ServerPairInit => "PairClientNotify",
+            Self::ServerPairWaitClient { .. } => "PairClientFinished",
+            Self::ServerCertInit => "CertificateNotify",
+            Self::ServerCertWaitClient { .. } => "CertificateFinished",
+            Self::Done => "none",
+        }
+    }
+
     pub fn start_client() -> (Self, Vec<u8>) {
         let (secret, own_point, nonce) = generate_ephemeral();
         let suite = make_suite(
@@ -482,6 +494,8 @@ mod tests {
         // 1. PairClient (PC) <-> PairServer (Phone), even when expected_short is mismatched/empty on client.
         let (mut client, m1) = PeerAuth::start_client();
         let mut server = PeerAuth::start_server(&m1).unwrap();
+        assert_eq!(client.expected_message(), "PairServerNotify");
+        assert_eq!(server.expected_message(), "PairClientNotify");
         let o2 = server
             .step(&phone, pc.device_type, Some(&pc.short_id()), &m1)
             .await
@@ -490,6 +504,8 @@ mod tests {
             .step(&pc, 1, Some(""), o2.reply.as_deref().unwrap())
             .await
             .unwrap();
+        assert_eq!(client.expected_message(), "PairServerFinished");
+        assert_eq!(server.expected_message(), "PairClientFinished");
         let o4 = server
             .step(
                 &phone,
@@ -519,10 +535,12 @@ mod tests {
         }
         .encode();
         let mut cert_srv = PeerAuth::start_server(&notify).unwrap();
+        assert_eq!(cert_srv.expected_message(), "CertificateNotify");
         let rep = cert_srv
             .step(&pc, 1, Some(&phone.short_id()), &notify)
             .await
             .unwrap();
+        assert_eq!(cert_srv.expected_message(), "CertificateFinished");
         let AuthFrame::CertificateReply {
             suite,
             encrypted_signature,

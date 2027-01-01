@@ -7,7 +7,7 @@ use crate::sys::p2p::P2pAdapterInfo;
 use anyhow::{Context, Result, anyhow, bail};
 use hyperclix_proto::{
     aes_encrypt,
-    messages::lyra::{LogicalBody, LogicalEnvelope},
+    messages::lyra::{LogicalBody, LogicalEnvelope, UidFeatureStatus},
 };
 use std::{
     collections::HashMap,
@@ -58,6 +58,7 @@ pub(super) struct LogicalChannel {
     pub(super) trust: u32,
     pub(super) outbound: bool,
     pub(super) phase: LogicalPhase,
+    pub(super) peer_uid_feature: UidFeatureStatus,
     pub(super) key: Option<Zeroizing<[u8; 32]>>,
     pub(super) pending_request: Option<(Vec<u8>, Option<Vec<u8>>)>,
     pub(super) quick_request: Option<Vec<u8>>,
@@ -89,6 +90,7 @@ impl LogicalChannel {
             trust,
             outbound,
             phase: LogicalPhase::Syncing,
+            peer_uid_feature: UidFeatureStatus::Missing,
             key: None,
             pending_request: None,
             quick_request: None,

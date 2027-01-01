@@ -76,5 +76,8 @@ windows = { workspace = true, features = [
     "Storage_Streams",
 ] }
 
+[dev-dependencies]
+tracing-subscriber.workspace = true
+
 [lints]
 workspace = true

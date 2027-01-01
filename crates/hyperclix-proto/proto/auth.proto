@@ -83,9 +83,16 @@ message CertificateAuthMessage {
   optional CertificateProof proof = 5;
 }
 
+message AuthAlert {
+  optional int32 code = 1;
+  // Field 2 is untrusted peer text. Do not retain it for diagnostics.
+}
+
 message AuthEnvelope {
   optional uint64 family = 1;
   optional uint64 subkind = 2;
+  // Decode separately so an invalid alert body still reports a rejection.
+  optional bytes alert = 3;
   optional PairAuthMessage pair = 6;
   optional CertificateAuthMessage certificate = 7;
 }

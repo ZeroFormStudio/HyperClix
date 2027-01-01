@@ -24,6 +24,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use hyperclix_proto::{
     aes_decrypt, aes_encrypt, epoch_ms,
     messages::{
+        auth::AuthRejection,
         data::{DataFrame, DataKind, NetworkingPayload},
         device::{
             DeviceService, NetworkingMessage, encode_networking_reply, encode_networking_sync,
@@ -31,8 +32,8 @@ use hyperclix_proto::{
         lyra::{
             AuthExchange, LogicalBody, LogicalEnvelope, LogicalSync, MEDIUM_BLE, MEDIUM_LAN1,
             MEDIUM_P2P, PhysicalBody, PhysicalFrame, PhysicalHeartbeatAck, ServiceRequest,
-            decode_quick_peer_port, encode_user_info, make_service_request, make_service_response,
-            uid_feature,
+            UidFeatureStatus, decode_quick_peer_port, encode_user_info, make_service_request,
+            make_service_response, uid_feature,
         },
         sdk::{self, ChannelBody, ChannelControl},
         upgrade::{self, UpgradeOffer},
@@ -538,7 +539,7 @@ impl SessionActor {
         };
         let has_key = self.channels.get(full).is_ok_and(|c| c.key.is_some());
         match LogicalBody::decode_inner(&raw)? {
-            LogicalBody::Sync(_) => {
+            LogicalBody::Sync(sync) => {
                 let should_start = self
                     .channels
                     .get(full)
@@ -546,6 +547,10 @@ impl SessionActor {
                 if should_start {
                     let (auth, notify) = PeerAuth::start_client();
                     let ch = self.channels.get_mut(full)?;
+                    ch.peer_uid_feature = UidFeatureStatus::check(
+                        &self.shared.account.uid,
+                        sync.uid_feature.as_deref(),
+                    );
                     ch.remote = if env.local != 0 {
                         env.local
                     } else {
@@ -622,6 +627,23 @@ impl SessionActor {
         let Err(err) = self.handle_auth(full, exchange).await else {
             return Ok(());
         };
+        if let Some(alert) = err.downcast_ref::<AuthRejection>()
+            && let Ok(ch) = self.channels.get(full)
+            && let LogicalPhase::Authing(auth) = &ch.phase
+        {
+            tracing::warn!(
+                session = %self.shared.id,
+                full,
+                outbound = ch.outbound,
+                local_type = self.shared.account.device_type,
+                region = self.shared.account.region.as_str(),
+                peer_type = self.peer_type,
+                expected = auth.expected_message(),
+                uid_feature = ?ch.peer_uid_feature,
+                alert_code = ?alert,
+                "peer authentication alert"
+            );
+        }
         if self.ready_tx.is_some() && self.networking_full == Some(full) {
             return Err(err);
         }
@@ -1335,6 +1357,8 @@ impl SessionActor {
             self.networking_full = Some(full);
         }
         let mut ch = LogicalChannel::new(physical, local, remote, full, svc, trust, false);
+        ch.peer_uid_feature =
+            UidFeatureStatus::check(&self.shared.account.uid, sync.uid_feature.as_deref());
         if cache_kind == Some(1) {
             ch.quick_request = cache.clone();
         }
@@ -2250,6 +2274,74 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn initial_networking_alert_logs_only_diagnostic_fields() -> Result<()> {
+        use prost::Message as _;
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        static LOG: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(|| LOG.make_writer())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let (mut actor, _session, _peer) = staged_actor(7, true).await?;
+        let _ = actor.handle_physical(
+            PhysicalFrame::sync_reply(0, Default::default(), MEDIUM_LAN),
+            FrameSource::Primary,
+        )?;
+        let full = actor
+            .networking_full
+            .context("missing networking channel")?;
+        let mut env = LogicalEnvelope {
+            local: 128,
+            remote: actor.channels.get(full)?.local,
+            full,
+            encrypted: false,
+            body: LogicalBody::Sync(LogicalSync {
+                uid_feature: Some(uid_feature("different-account")),
+                ..Default::default()
+            })
+            .encode_inner(),
+        };
+        actor
+            .handle_logical(env.clone(), FrameSource::Primary)
+            .await?;
+        let reject = wire::auth::AuthEnvelope {
+            family: Some(2),
+            subkind: Some(1),
+            alert: Some(b"\x08\x2a\x12\x06secret".to_vec()),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        env.body = LogicalBody::Auth(AuthExchange {
+            kind: Some(1),
+            payload: Some(reject),
+        })
+        .encode_inner();
+        let err = actor
+            .handle_logical(env, FrameSource::Primary)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<AuthRejection>(),
+            Some(&AuthRejection::Code(42))
+        );
+        let logs = String::from_utf8(LOG.lock().unwrap().clone())?;
+        let alert = logs
+            .lines()
+            .find(|l| l.contains("peer authentication alert"))
+            .context("missing rejection diagnostics")?;
+        assert!(alert.contains("outbound=true"));
+        assert!(alert.contains("expected=\"PairServerNotify\""));
+        assert!(alert.contains("alert_code=Code(42)"));
+        assert!(alert.contains("uid_feature=Mismatch"));
+        assert!(!logs.contains("secret") && !logs.contains("different-account"));
+        Ok(())
     }
 
     #[tokio::test]

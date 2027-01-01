@@ -45,7 +45,7 @@ pub fn unmesh(data: &[u8]) -> Result<(u8, &[u8])> {
 mod tests {
     use super::*;
     use crate::messages::{
-        auth::{AuthFrame, make_suite},
+        auth::{AuthFrame, AuthRejection, make_suite},
         camera::{self, CameraEnvelope, HardwareInfo},
         clipboard::{ClipboardEnvelope, ClipboardTextRequest, KIND_TEXT_REQUEST},
         device::{
@@ -131,9 +131,50 @@ mod tests {
         let decoded = AuthFrame::decode(&raw).unwrap();
         assert_eq!(decoded, AuthFrame::PairClientNotify { suite });
         let pb_env = auth::AuthEnvelope::decode(raw.as_slice()).unwrap();
+        assert!(pb_env.alert.is_none());
         let notify = pb_env.pair.unwrap().notify.unwrap();
         assert_eq!(notify.flag2.unwrap().encode_to_vec(), &[8, 1]);
         assert_eq!(notify.flag3.unwrap().encode_to_vec(), &[8, 1]);
+    }
+
+    #[test]
+    fn auth_alert_extracts_only_the_signed_code_and_preserves_rejection() {
+        use AuthRejection::*;
+        for (body, expected) in [
+            (None, MissingAlert),
+            (Some(vec![]), MissingCode),
+            (Some(b"\x12\x06secret".to_vec()), MissingCode),
+            (Some(b"\x08\x00".to_vec()), Code(0)),
+            (Some(b"\x08\xac\x02\x12\x06secret".to_vec()), Code(300)),
+            (
+                Some(auth::AuthAlert { code: Some(-7) }.encode_to_vec()),
+                Code(-7),
+            ),
+            (Some(vec![0x08, 0x80]), MalformedAlert),
+        ] {
+            let mut raw = vec![0x08, 2, 0x10, 1];
+            if let Some(body) = body {
+                raw.extend([0x1a, body.len() as u8]);
+                raw.extend(body);
+            }
+            let err = AuthFrame::decode(&raw).unwrap_err();
+            assert_eq!(err.downcast_ref::<AuthRejection>(), Some(&expected));
+            assert_eq!(err.to_string(), "peer rejected account authentication");
+            assert!(!format!("{err:?}").contains("secret"));
+        }
+    }
+
+    #[test]
+    fn sync_uid_feature_distinguishes_mismatch_from_unavailable_data() {
+        use crate::messages::lyra::{UidFeatureStatus, uid_feature};
+        use UidFeatureStatus::*;
+        let feature = uid_feature("10001");
+        assert_eq!(UidFeatureStatus::check("10001", Some(&feature)), Match);
+        assert_eq!(UidFeatureStatus::check("10002", Some(&feature)), Mismatch);
+        assert_eq!(UidFeatureStatus::check("10001", None), Missing);
+        for raw in [&[][..], &[0xff], &[0x0a, 1, 0, 0x12, 1, 0]] {
+            assert_eq!(UidFeatureStatus::check("10001", Some(raw)), Malformed);
+        }
     }
 
     #[test]

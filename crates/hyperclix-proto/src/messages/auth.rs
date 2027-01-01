@@ -2,8 +2,25 @@
 use crate::Result;
 use crate::wire::auth as pb;
 pub use crate::wire::auth::{Credential, EncryptionSuite, KeyPoint};
-use anyhow::ensure;
 use prost::Message as _;
+use std::fmt;
+
+/// Keep the existing failure text for callers. Only the session log uses the peer's code.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AuthRejection {
+    Code(i32),
+    MissingAlert,
+    MissingCode,
+    MalformedAlert,
+}
+
+impl fmt::Display for AuthRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("peer rejected account authentication")
+    }
+}
+
+impl std::error::Error for AuthRejection {}
 
 pub fn make_suite(nonce: Vec<u8>, capability: u64, cipher: u64, point: Vec<u8>) -> EncryptionSuite {
     EncryptionSuite {
@@ -76,7 +93,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
-                certificate: None,
+                ..Default::default()
             },
             Self::PairServerNotify {
                 suite,
@@ -94,7 +111,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
-                certificate: None,
+                ..Default::default()
             },
             Self::PairClientFinished {
                 encrypted_credential,
@@ -110,7 +127,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
-                certificate: None,
+                ..Default::default()
             },
             Self::PairServerFinished { encrypted_proof } => pb::AuthEnvelope {
                 family: Some(2),
@@ -122,12 +139,11 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
-                certificate: None,
+                ..Default::default()
             },
             Self::CertificateNotify { suite, marker } => pb::AuthEnvelope {
                 family: Some(4),
                 subkind: Some(5),
-                pair: None,
                 certificate: Some(pb::CertificateAuthMessage {
                     kind: Some(1),
                     notify: Some(pb::CertificateNotify {
@@ -136,6 +152,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             Self::CertificateReply {
                 suite,
@@ -143,7 +160,6 @@ impl AuthFrame {
             } => pb::AuthEnvelope {
                 family: Some(4),
                 subkind: Some(5),
-                pair: None,
                 certificate: Some(pb::CertificateAuthMessage {
                     kind: Some(2),
                     reply: Some(pb::CertificateReply {
@@ -154,6 +170,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             Self::CertificateFinished {
                 encrypted_signature,
@@ -161,7 +178,6 @@ impl AuthFrame {
             } => pb::AuthEnvelope {
                 family: Some(4),
                 subkind: Some(5),
-                pair: None,
                 certificate: Some(pb::CertificateAuthMessage {
                     kind: Some(3),
                     finished: Some(pb::CertificateFinished {
@@ -170,11 +186,11 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
             Self::CertificateProof { encrypted_proof } => pb::AuthEnvelope {
                 family: Some(4),
                 subkind: Some(5),
-                pair: None,
                 certificate: Some(pb::CertificateAuthMessage {
                     kind: Some(4),
                     proof: Some(pb::CertificateProof {
@@ -182,6 +198,7 @@ impl AuthFrame {
                     }),
                     ..Default::default()
                 }),
+                ..Default::default()
             },
         };
         envelope.encode_to_vec()
@@ -189,7 +206,15 @@ impl AuthFrame {
 
     pub fn decode(data: &[u8]) -> Result<Self> {
         let outer = pb::AuthEnvelope::decode(data)?;
-        ensure!(outer.subkind() != 1, "peer rejected account authentication");
+        if outer.subkind() == 1 {
+            let rejection = match outer.alert.as_deref().map(pb::AuthAlert::decode) {
+                Some(Ok(pb::AuthAlert { code: Some(code) })) => AuthRejection::Code(code),
+                Some(Ok(_)) => AuthRejection::MissingCode,
+                Some(Err(_)) => AuthRejection::MalformedAlert,
+                None => AuthRejection::MissingAlert,
+            };
+            return Err(rejection.into());
+        }
         match (outer.family(), outer.subkind()) {
             (2, 4) => {
                 let msg = outer.pair.unwrap_or_default();
