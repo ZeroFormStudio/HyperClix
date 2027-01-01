@@ -17,7 +17,7 @@ use hyperclix_core::{
     TransferDirection, TransferEvent, TransferTask, WifiConcurrencyInfo, features::apps, net,
     paths, probe_wifi_concurrency,
 };
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, net::Ipv4Addr, path::PathBuf, sync::Arc};
 use tokio::sync::{broadcast, mpsc};
 
 /// Human-readable device label derived from a `SessionSummary`.
@@ -113,6 +113,7 @@ enum SessionHandle {
 pub struct Connection {
     handle: SessionHandle,
     wifi_adapter_id: Option<String>,
+    last_lan_peer_ip: Option<Ipv4Addr>,
     phone: Option<PhoneControl>,
     clipboard: Option<Clipboard>,
     relay: Option<RelayMonitor>,
@@ -134,6 +135,7 @@ impl Connection {
         Self {
             handle: SessionHandle::Connecting(Box::new(summary)),
             wifi_adapter_id: None,
+            last_lan_peer_ip: None,
             phone: None,
             clipboard: None,
             relay: None,
@@ -496,12 +498,18 @@ impl AppState {
             anyhow::bail!("device is already connected");
         }
         let ip_link = summary.link_kind != LinkKind::Ble;
+        let lan_peer_ip = (summary.link_kind == LinkKind::Lan)
+            .then_some(summary.peer_ip)
+            .flatten();
         let entry = self
             .sessions
             .entry(id.clone())
             .or_insert_with(|| Connection::pending(summary));
         entry.handle = SessionHandle::Connected(session);
         entry.wifi_adapter_id = wifi_adapter_id;
+        if lan_peer_ip.is_some() {
+            entry.last_lan_peer_ip = lan_peer_ip;
+        }
         if self.config.auto_clipboard
             && let Err(e) = self.set_clipboard(&id, true).await
         {
@@ -843,12 +851,21 @@ impl AppState {
 
     pub async fn set_audio_handoff(&mut self, id: &str, on: bool) -> Result<()> {
         let local_name = self.config.connect_options().name;
+        let lan_adapter_id = self.config.lan_adapter_id.clone();
         let hub = self.audio_handoff_hub.clone();
         let c = self.connection_mut(id)?;
+        let peer_lan_hint = c.last_lan_peer_ip;
         if on && c.audio_handoff.is_none() {
             let (mut media, media_tx) = AudioHandoff::start();
-            match AudioHandoffController::start(c.session()?, &hub, Some(media_tx), local_name)
-                .await
+            match AudioHandoffController::start(
+                c.session()?,
+                &hub,
+                Some(media_tx),
+                local_name,
+                lan_adapter_id.as_deref(),
+                peer_lan_hint,
+            )
+            .await
             {
                 Ok(controller) => {
                     c.audio_handoff = Some(controller);
@@ -1156,9 +1173,16 @@ impl AppState {
             CoreEvent::LinkChanged {
                 session_id,
                 link_kind,
+                peer_ip,
                 ..
             } => {
                 // An upgrade during connect is handled when the session handle is installed.
+                if link_kind == LinkKind::Lan
+                    && let Some(connection) = self.sessions.get_mut(&session_id)
+                    && peer_ip.is_some()
+                {
+                    connection.last_lan_peer_ip = peer_ip;
+                }
                 if link_kind != LinkKind::Ble
                     && let Some(connection) = self.sessions.get(&session_id)
                     && let Ok(session) = connection.session()

@@ -1,9 +1,9 @@
 //! Phone-to-PC audio handoff controller: `smartplay` service, shared TCP 8899 dispatch,
 //! SafetyData v1 control handshake, and flat signaling to the in-process media layer.
 use crate::{
-    net::{self, NetBindTarget},
+    net::{self, LanAdapter, NetBindTarget},
     session::{ChannelEvent, CoreEvent, Session},
-    transport::discovery,
+    transport::{discovery, link::LinkKind},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream::FuturesUnordered};
@@ -34,6 +34,7 @@ use hyperclix_proto::{
             encode_safety_auth_json, encode_safety_envelope, hmac_sha256_hex, is_safety_frame,
             parse_playback_state, parse_safety_auth_ack, parse_safety_auth_msg,
         },
+        device::NetworkDeviceExt as _,
     },
     service,
 };
@@ -278,17 +279,17 @@ struct ControllerInner {
     controls: StdMutex<Option<mpsc::Sender<PlaybackAction>>>,
     mdns_stop: watch::Sender<bool>,
     prefetched_key: StdMutex<Option<MirrorKey>>,
-    _registration: StdMutex<Option<RegistrationGuard>>,
+    _registrations: StdMutex<Vec<RegistrationGuard>>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
 
 impl Drop for ControllerInner {
     fn drop(&mut self) {
         let _ = self.mdns_stop.send(true);
-        self._registration
+        self._registrations
             .get_mut()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .clear();
         let tasks = self.tasks.get_mut().unwrap_or_else(|e| e.into_inner());
         for t in tasks.drain(..) {
             t.abort();
@@ -302,12 +303,17 @@ impl Drop for ControllerInner {
 }
 
 impl AudioHandoffController {
-    /// Publish `smartplay`, start active `_lyra-mdns._udp` advertisement, and register on TCP 8899.
+    /// Publish `smartplay`, start active discovery advertisements, and register on TCP 8899.
+    /// When the session is on Wi-Fi Direct (`LinkKind::Direct`) and the user also selected a
+    /// working LAN adapter with a known peer LAN IP, also keep a companion LAN receiver active
+    /// because Android phone audio handoff routes over Wi-Fi STA rather than the P2P interface.
     pub async fn start(
         session: &Session,
         hub: &AudioHandoffHub,
         media_tx: Option<mpsc::Sender<AudioHandoffRequest>>,
         local_name: String,
+        lan_adapter_id: Option<&str>,
+        peer_lan_hint: Option<Ipv4Addr>,
     ) -> Result<Self> {
         let local_ip = session
             .local_ip()
@@ -317,6 +323,47 @@ impl AudioHandoffController {
             .context("audio handoff requires a peer IPv4 address")?;
         let bind_target = session.bind_target().unwrap_or_default();
         let (registration, rx, bound_port) = hub.register(local_ip, &bind_target, peer_ip)?;
+
+        let mut registrations = vec![registration];
+        let mut companion = None;
+        if session.link_kind() == LinkKind::Direct
+            && let Some(lan_id) = lan_adapter_id.map(str::trim).filter(|id| !id.is_empty())
+            && let Some(peer_lan_ip) = session
+                .peer_network_device()
+                .and_then(|dev| dev.lan_ip_addr())
+                .or(peer_lan_hint)
+        {
+            match LanAdapter::resolve(lan_id).await {
+                Ok(lan) if lan.address != local_ip => {
+                    match hub.register(lan.address, &lan.target, peer_lan_ip) {
+                        Ok((lan_reg, lan_rx, lan_port)) => {
+                            registrations.push(lan_reg);
+                            companion = Some((
+                                lan_id.to_owned(),
+                                lan.address,
+                                lan.target,
+                                lan_rx,
+                                lan_port,
+                            ));
+                        }
+                        Err(err) => {
+                            tracing::debug!(
+                                lan_id,
+                                local_ip = %lan.address,
+                                "audio handoff companion LAN listener skipped: {err:#}"
+                            );
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        lan_id,
+                        "audio handoff companion LAN adapter unavailable: {err:#}"
+                    );
+                }
+            }
+        }
 
         let (app, name) = service::parts(service::SMARTPLAY);
         session.set_service(app, name, Some(Vec::new())).await?;
@@ -335,7 +382,7 @@ impl AudioHandoffController {
             controls: StdMutex::new(None),
             mdns_stop,
             prefetched_key: StdMutex::new(None),
-            _registration: StdMutex::new(Some(registration)),
+            _registrations: StdMutex::new(registrations),
             tasks: StdMutex::new(Vec::new()),
         });
         session.emit(CoreEvent::AudioHandoffUpdated {
@@ -343,26 +390,28 @@ impl AudioHandoffController {
             state: Some(initial),
         });
 
+        let identity = receiver_discovery_identity(
+            &session.account().full_id(),
+            &session.account().short_id(),
+            &local_name,
+        );
         let mut tasks = Vec::new();
         // Actively publish `_lyra-mdns._udp`, `_mi-connect._udp`, and UDP 5355 `_miplay_lan._tcp`
         // under a dedicated speaker identity so the phone never overwrites the PC's Lyra peer type.
         if let Some(adapter_id) = bind_target.name.clone() {
-            let identity = receiver_discovery_identity(
-                &session.account().full_id(),
-                &session.account().short_id(),
-                &local_name,
-            );
+            let primary_identity = identity.clone();
+            let stop_rx = mdns_stop_rx.clone();
             tasks.push(tokio::spawn(async move {
                 if let Err(err) = discovery::advertise_audio_lan(
                     &adapter_id,
-                    &identity,
+                    &primary_identity,
                     bound_port,
                     bound_port,
-                    mdns_stop_rx,
+                    stop_rx,
                 )
                 .await
                 {
-                    tracing::warn!("audio handoff LAN discovery advertisement ended: {err:#}");
+                    tracing::warn!("audio handoff discovery advertisement ended: {err:#}");
                 }
             }));
         }
@@ -380,6 +429,36 @@ impl AudioHandoffController {
             bind_target,
             Arc::downgrade(&inner),
         )));
+
+        if let Some((lan_id, lan_ip, lan_target, lan_rx, lan_port)) = companion {
+            let lan_adapter = lan_id.clone();
+            tasks.push(tokio::spawn(async move {
+                if let Err(err) = discovery::advertise_audio_lan(
+                    &lan_adapter,
+                    &identity,
+                    lan_port,
+                    lan_port,
+                    mdns_stop_rx,
+                )
+                .await
+                {
+                    tracing::warn!("audio handoff companion LAN discovery ended: {err:#}");
+                }
+            }));
+            tasks.push(tokio::spawn(run_control_dispatch(
+                lan_rx,
+                lan_ip,
+                lan_target,
+                Arc::downgrade(&inner),
+            )));
+            tracing::info!(
+                session = %session.id(),
+                adapter = %lan_id,
+                local_ip = %lan_ip,
+                port = lan_port,
+                "audio handoff companion LAN receiver started for Direct session"
+            );
+        }
 
         inner
             .tasks
@@ -419,10 +498,10 @@ impl AudioHandoffController {
     pub async fn stop(&self) {
         let _ = self.inner.mdns_stop.send(true);
         self.inner
-            ._registration
+            ._registrations
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take();
+            .clear();
         let tasks: Vec<_> = self
             .inner
             .tasks
@@ -998,11 +1077,20 @@ async fn handle_command(
                 _ => {}
             }
             if let Some(meta) = AudioMediaMetadata::parse(payload) {
+                tracing::debug!(
+                    cmd = format_args!("{cmd:#06x}"),
+                    has_title = !meta.title.is_empty(),
+                    has_artist = !meta.artist.is_empty(),
+                    has_album = !meta.album.is_empty(),
+                    duration_ms = meta.duration_ms,
+                    cover_bytes = meta.cover_art.as_ref().map_or(0, Vec::len),
+                    has_cover_url = meta.cover_url.is_some(),
+                    "audio handoff media metadata received"
+                );
                 update_snapshot(inner, |snap| {
-                    if meta.title != snap.metadata.title || meta.artist != snap.metadata.artist {
+                    if snap.metadata.merge_from(meta) {
                         snap.position_ms = 0;
                     }
-                    snap.metadata = meta;
                 });
             } else if cmd != CMD_NOTIFY {
                 tracing::debug!(
@@ -1058,9 +1146,15 @@ mod tests {
         let (session, _peer) = crate::session::tests::ready_lan_pair().await;
         let hub = AudioHandoffHub::with_port(0);
         let (media_tx, mut media_rx) = mpsc::channel(8);
-        let controller =
-            AudioHandoffController::start(&session, &hub, Some(media_tx), "HyperClix Test".into())
-                .await?;
+        let controller = AudioHandoffController::start(
+            &session,
+            &hub,
+            Some(media_tx),
+            "HyperClix Test".into(),
+            None,
+            None,
+        )
+        .await?;
         let port = {
             let listeners = hub.listeners.lock().unwrap();
             listeners.values().next().unwrap().local_port

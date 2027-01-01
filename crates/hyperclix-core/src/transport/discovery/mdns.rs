@@ -157,21 +157,36 @@ pub(super) async fn publish_audio(
         )
     };
 
+    let send_log =
+        async |sock: &tokio::net::UdpSocket, pkt: &[u8], dst: std::net::SocketAddr, label: &str| {
+            if let Err(err) = sock.send_to(pkt, dst).await {
+                tracing::debug!(%dst, label, "audio discovery send failed: {err}");
+            }
+        };
+    let mdns_dst = std::net::SocketAddr::from((GROUP, PORT));
+    let lan_dst = std::net::SocketAddr::from((GROUP, LAN_DISCOVERY_PORT));
+
     // Initial 3-round burst across all discovery channels so phones with cold caches see us immediately.
     for round in 0..3 {
         if *stop.borrow() {
             return Ok(());
         }
-        let _ = mdns_sock
-            .send_to(&build_lyra(0, 120, "announcement")?, (GROUP, PORT))
-            .await;
-        let _ = mdns_sock
-            .send_to(&build_micon(0, 120)?, (GROUP, PORT))
-            .await;
+        send_log(
+            &mdns_sock,
+            &build_lyra(0, 120, "announcement")?,
+            mdns_dst,
+            "lyra-announce",
+        )
+        .await;
+        send_log(
+            &mdns_sock,
+            &build_micon(0, 120)?,
+            mdns_dst,
+            "micon-announce",
+        )
+        .await;
         if let Some(sock) = &lan_sock {
-            let _ = sock
-                .send_to(&build_lan(0, 60), (GROUP, LAN_DISCOVERY_PORT))
-                .await;
+            send_log(sock, &build_lan(0, 60), lan_dst, "lan5355-announce").await;
         }
         if round < 2 {
             tokio::select! {
@@ -197,16 +212,10 @@ pub(super) async fn publish_audio(
                 }
             }
             _ = refresh.tick() => {
-                let _ = mdns_sock
-                    .send_to(&build_lyra(0, 120, "refresh")?, (GROUP, PORT))
-                    .await;
-                let _ = mdns_sock
-                    .send_to(&build_micon(0, 120)?, (GROUP, PORT))
-                    .await;
+                send_log(&mdns_sock, &build_lyra(0, 120, "refresh")?, mdns_dst, "lyra-refresh").await;
+                send_log(&mdns_sock, &build_micon(0, 120)?, mdns_dst, "micon-refresh").await;
                 if let Some(sock) = &lan_sock {
-                    let _ = sock
-                        .send_to(&build_lan(0, 60), (GROUP, LAN_DISCOVERY_PORT))
-                        .await;
+                    send_log(sock, &build_lan(0, 60), lan_dst, "lan5355-refresh").await;
                 }
             }
             received = mdns_sock.recv_from(&mut mdns_buf) => {
@@ -229,17 +238,17 @@ pub(super) async fn publish_audio(
                 if wants_lyra {
                     // Always multicast so HyperOS's multicast browse socket receives the reply.
                     let mcast_pkt = build_lyra(txid, 120, "reply")?;
-                    let _ = mdns_sock.send_to(&mcast_pkt, (GROUP, PORT)).await;
+                    send_log(&mdns_sock, &mcast_pkt, mdns_dst, "lyra-mcast-reply").await;
                     if sender.port() != PORT {
-                        let _ = mdns_sock.send_to(&mcast_pkt, sender).await;
+                        send_log(&mdns_sock, &mcast_pkt, sender, "lyra-ucast-reply").await;
                     }
                     tracing::debug!(%sender, "answered _lyra-mdns audio discovery query");
                 }
                 if wants_micon {
                     let mcast_pkt = build_micon(txid, 120)?;
-                    let _ = mdns_sock.send_to(&mcast_pkt, (GROUP, PORT)).await;
+                    send_log(&mdns_sock, &mcast_pkt, mdns_dst, "micon-mcast-reply").await;
                     if sender.port() != PORT {
-                        let _ = mdns_sock.send_to(&mcast_pkt, sender).await;
+                        send_log(&mdns_sock, &mcast_pkt, sender, "micon-ucast-reply").await;
                     }
                     tracing::debug!(%sender, "answered _mi-connect audio discovery query");
                 }
@@ -258,21 +267,23 @@ pub(super) async fn publish_audio(
                     .any(|q| [&lan_svc, &lan_inst, &host].contains(&q.name()))
                 {
                     let pkt = build_lan(query.id, 10);
-                    let _ = lan_sock.as_ref().unwrap().send_to(&pkt, sender).await;
+                    send_log(lan_sock.as_ref().unwrap(), &pkt, sender, "lan5355-reply").await;
                     tracing::debug!(%sender, "answered UDP 5355 _miplay_lan discovery query");
                 }
             }
         }
     }
 
-    let _ = mdns_sock
-        .send_to(&build_lyra(0, 0, "goodbye")?, (GROUP, PORT))
-        .await;
-    let _ = mdns_sock.send_to(&build_micon(0, 0)?, (GROUP, PORT)).await;
+    send_log(
+        &mdns_sock,
+        &build_lyra(0, 0, "goodbye")?,
+        mdns_dst,
+        "lyra-goodbye",
+    )
+    .await;
+    send_log(&mdns_sock, &build_micon(0, 0)?, mdns_dst, "micon-goodbye").await;
     if let Some(sock) = &lan_sock {
-        let _ = sock
-            .send_to(&build_lan(0, 0), (GROUP, LAN_DISCOVERY_PORT))
-            .await;
+        send_log(sock, &build_lan(0, 0), lan_dst, "lan5355-goodbye").await;
     }
     Ok(())
 }
