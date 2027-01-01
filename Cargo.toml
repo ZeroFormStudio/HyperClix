@@ -97,6 +97,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Windows-only system crate (features enabled strictly per-crate)
 windows = { version = "0.62", default-features = false, features = ["std"] }
+winresource = "0.1"
 
 [profile.dev]
 debug = 1
