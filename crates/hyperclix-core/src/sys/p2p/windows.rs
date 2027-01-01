@@ -3,10 +3,10 @@
 //!
 //! Creates a concurrent Wi-Fi Direct GO port (a virtual adapter that WDI and WiFiCx drivers
 //! name differently) without ever disconnecting or modifying the primary `WLAN` station adapter.
-use super::{P2pAdapterInfo, P2pGoLease, P2pLease};
+use super::{P2pAdapterInfo, P2pGoLease, P2pLease, go_port};
 use crate::{
-    net::NetBindTarget,
-    sys::wifi::{WlanHandle, find_wlan_interface, format_guid, parse_guid, validate_station},
+    net::{self, NetBindTarget},
+    sys::wifi::{WlanHandle, parse_guid},
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use netdev::interface::types::InterfaceType;
@@ -88,40 +88,26 @@ fn build_go_information_element() -> Result<WiFiDirectInformationElement> {
     Ok(element)
 }
 
-struct GoStopSignal {
-    tx: Option<std_mpsc::Sender<Option<oneshot::Sender<()>>>>,
-}
+/// Dropping the sole sender releases the publisher. Explicit shutdown also waits for it.
+struct GoStopSignal(std_mpsc::Sender<oneshot::Sender<()>>);
 
 impl GoStopSignal {
-    async fn stop(mut self) {
-        let Some(tx) = self.tx.take() else {
-            return;
-        };
+    async fn stop(self) {
         let (done_tx, done_rx) = oneshot::channel();
-        if tx.send(Some(done_tx)).is_ok() {
+        if self.0.send(done_tx).is_ok() {
             let _ = tokio::time::timeout(GO_STOP_TIMEOUT, done_rx).await;
         }
     }
 }
 
-impl Drop for GoStopSignal {
-    fn drop(&mut self) {
-        if let Some(tx) = self.tx.take() {
-            let _ = tx.send(None);
-        }
-    }
-}
-
 pub(super) struct P2pLeaseInner {
-    iface_name: String,
-    iface_index: u32,
-    local_ip: Ipv4Addr,
-    stop: Option<GoStopSignal>,
+    endpoint: VirtualAdapterEndpoint,
+    stop: GoStopSignal,
 }
 
 impl P2pLeaseInner {
     pub(super) fn local_ip(&self) -> Ipv4Addr {
-        self.local_ip
+        self.endpoint.local_ip
     }
 
     pub(super) fn peer_ip(&self) -> Option<Ipv4Addr> {
@@ -129,33 +115,23 @@ impl P2pLeaseInner {
     }
 
     pub(super) fn bind_target(&self) -> NetBindTarget {
-        NetBindTarget {
-            name: Some(self.iface_name.clone()),
-            index: (self.iface_index != 0).then_some(self.iface_index),
-        }
+        self.endpoint.bind_target.clone()
     }
 
-    pub(super) async fn leave(mut self) -> Result<()> {
-        if let Some(stop) = self.stop.take() {
-            stop.stop().await;
-        }
+    pub(super) async fn leave(self) -> Result<()> {
+        self.stop.stop().await;
         Ok(())
     }
 }
 
 pub(super) async fn prepare_adapter(adapter_id: &str) -> Result<P2pAdapterInfo> {
     let station = adapter_id.trim().to_owned();
-    validate_station(&station)?;
     tokio::task::spawn_blocking(move || {
-        let (guid, _) = find_wlan_interface(&station)
-            .with_context(|| format!("wireless adapter `{station}` not found"))?;
-        let guid_id = format_guid(&guid);
+        let guid = WlanHandle::open()?.station(&station)?.guid;
         let iface = netdev::get_interfaces()
             .into_iter()
             .find(|i| {
-                i.if_type == InterfaceType::Wireless80211
-                    && (i.name.eq_ignore_ascii_case(&guid_id)
-                        || i.name.eq_ignore_ascii_case(&station))
+                i.if_type == InterfaceType::Wireless80211 && parse_guid(&i.name) == Some(guid)
             })
             .with_context(|| format!("wireless adapter `{station}` not found in netdev"))?;
         let mac = iface
@@ -192,120 +168,88 @@ fn describe_wfd_error(err: WiFiDirectError) -> String {
     }
 }
 
-/// A usable 802.11 interface as NDIS reports it. `iface_name` is `GetAdaptersAddresses`
-/// `AdapterName`, a braced GUID string.
-struct VirtualAdapterEndpoint {
-    iface_name: String,
-    iface_index: u32,
-    local_ip: Ipv4Addr,
-    guid: GUID,
-    description: String,
-}
-
-/// Accept an interface only once Windows finished its IPv4 DAD so the subsequent KCP bind
-/// never races with 10049. `description` is lower-cased for case-insensitive matching.
-fn usable_candidate(iface: netdev::Interface) -> Option<VirtualAdapterEndpoint> {
-    if iface.if_type != InterfaceType::Wireless80211 || !iface.is_up() {
-        return None;
-    }
-    let guid = parse_guid(&iface.name)?;
-    let local_ip = iface
+/// Query only active ports distinct from the selected station. Compare descriptions
+/// from the same NDIS enumeration, since WLAN and NDIS can label a station differently.
+fn find_go_interface(
+    client: &WlanHandle,
+    station: GUID,
+    ssid: &str,
+) -> Result<Option<VirtualAdapterEndpoint>> {
+    let interfaces = netdev::get_interfaces();
+    let Some(sta) = interfaces
+        .iter()
+        .find(|i| parse_guid(&i.name) == Some(station))
+    else {
+        return Ok(None);
+    };
+    let ports = interfaces.iter().filter_map(|iface| {
+        if iface.if_type != InterfaceType::Wireless80211 || !iface.is_up() {
+            return None;
+        }
+        let guid = parse_guid(&iface.name)?;
+        if guid == station {
+            return None;
+        }
+        Some((iface, client.ssid_matches(&guid, ssid.as_bytes())))
+    });
+    let Some(port) = go_port::select(sta.description.as_deref().unwrap_or_default(), ports)? else {
+        return Ok(None);
+    };
+    let Some(local_ip) = port
         .ipv4
         .iter()
         .map(|net| net.addr())
-        .find(|&ip| is_usable_go_ipv4(ip))?;
-    std::net::UdpSocket::bind((local_ip, 0)).ok()?;
-    Some(VirtualAdapterEndpoint {
-        iface_name: iface.name,
-        iface_index: iface.index,
-        local_ip,
-        guid,
-        description: iface.description.unwrap_or_default().to_lowercase(),
-    })
-}
-
-/// Strip the ` #N` suffix Windows appends to a port that shares its driver with another
-/// interface, so a WiFiCx GO port named like its physical adapter still matches by prefix.
-fn base_description(desc: &str) -> String {
-    let lower = desc.trim_end().to_lowercase();
-    match lower.rfind(" #") {
-        Some(idx) if lower[idx + 2..].chars().all(|c| c.is_ascii_digit()) => {
-            lower[..idx].trim_end().to_owned()
-        }
-        _ => lower,
-    }
-}
-
-/// Locate the Wi-Fi Direct GO port. Layer 1 asks the WLAN service for each interface's current
-/// SSID, which is exact on both WDI and WiFiCx; layer 2 only serves ports the WLAN service
-/// cannot answer for (WDI does not enumerate Wi-Fi Direct ports) and matches by description.
-fn find_go_interface(
-    our_ssid: &str,
-    station: &GUID,
-) -> std::io::Result<Option<VirtualAdapterEndpoint>> {
-    let client = WlanHandle::open()?;
-    let interfaces = netdev::get_interfaces();
-    let sta_base_desc = base_description(
-        interfaces
-            .iter()
-            .find(|iface| parse_guid(&iface.name).is_some_and(|g| g == *station))
-            .and_then(|iface| iface.description.as_deref())
-            .unwrap_or_default(),
-    );
-
-    let mut wlan_unknown = Vec::new();
-    for iface in interfaces {
-        let Some(c) = usable_candidate(iface) else {
-            continue;
-        };
-        match client.current_ssid(&c.guid) {
-            Ok(ssid) if ssid == our_ssid.as_bytes() => return Ok(Some(c)),
-            Ok(_) => continue,
-            Err(_) => wlan_unknown.push(c),
-        }
-    }
-
-    // Layer 2: the station itself is excluded, and a WiFiCx GO port is named after its
-    // physical adapter (with or without a trailing " #N").
-    let is_go_port = |c: &&VirtualAdapterEndpoint| {
-        c.guid != *station
-            && (c.description.contains("wi-fi direct")
-                || (!sta_base_desc.is_empty() && c.description.starts_with(&sta_base_desc)))
+        .find(|&ip| is_usable_go_ipv4(ip))
+    else {
+        return Ok(None);
     };
-    let matched: Vec<_> = wlan_unknown.iter().filter(is_go_port).collect();
-    if matched.len() > 1 {
-        tracing::warn!(
-            candidates = ?matched.iter().map(|c| &c.description).collect::<Vec<_>>(),
-            "multiple Wi-Fi Direct GO interface candidates"
-        );
+    let bind_target = NetBindTarget {
+        name: Some(port.name.clone()),
+        index: (port.index != 0).then_some(port.index),
+    };
+    // During IPv4 DAD the address is listed but not yet bindable (WSAEADDRNOTAVAIL).
+    // Test the same pinned UDP path as KCP and surface other errors immediately.
+    match net::udp_socket(local_ip, 0, Some(&bind_target), false, None) {
+        Ok(_) => Ok(Some(VirtualAdapterEndpoint {
+            bind_target,
+            local_ip,
+        })),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => Ok(None),
+        Err(err) => Err(err).context("bind Windows Wi-Fi Direct GO interface"),
     }
-    Ok(wlan_unknown.into_iter().find(|c| is_go_port(&c)))
 }
 
-struct GoCredentials {
+struct VirtualAdapterEndpoint {
+    bind_target: NetBindTarget,
+    local_ip: Ipv4Addr,
+}
+
+struct StartedGroup {
     ssid: String,
     password: String,
+    endpoint: VirtualAdapterEndpoint,
 }
 
 fn spawn_publisher_worker(
+    station: String,
     timeout: Duration,
-) -> Result<(oneshot::Receiver<Result<GoCredentials>>, GoStopSignal)> {
+) -> Result<(oneshot::Receiver<Result<StartedGroup>>, GoStopSignal)> {
     let (ready_tx, ready_rx) = oneshot::channel();
-    let (stop_tx, stop_rx) = std_mpsc::channel::<Option<oneshot::Sender<()>>>();
+    let (stop_tx, stop_rx) = std_mpsc::channel();
     std::thread::Builder::new()
         .name("hyperclix-winrt-wfd-go".into())
         // Use windows-rs's implicit MTA. Tearing down the last explicit apartment at
         // lease end can unload Wi-Fi Direct while its disconnect callbacks still run.
-        .spawn(move || run_publisher_thread(timeout, ready_tx, stop_rx))
+        .spawn(move || run_publisher_thread(&station, timeout, ready_tx, stop_rx))
         .context("spawn Windows Wi-Fi Direct GO thread")?;
-    Ok((ready_rx, GoStopSignal { tx: Some(stop_tx) }))
+    Ok((ready_rx, GoStopSignal(stop_tx)))
 }
 
 struct ActivePublisher {
+    listener: WiFiDirectConnectionListener,
     publisher: WiFiDirectAdvertisementPublisher,
     status_token: i64,
     status_rx: std_mpsc::Receiver<Result<PublisherStatus>>,
-    listener: WiFiDirectConnectionListener,
     conn_token: i64,
     peers: Arc<Mutex<Vec<WiFiDirectDevice>>>,
 }
@@ -336,8 +280,8 @@ fn stop_publisher(
     let _ = publisher.RemoveStatusChanged(status_token);
 }
 
-impl ActivePublisher {
-    fn shutdown(self) {
+impl Drop for ActivePublisher {
+    fn drop(&mut self) {
         let _ = self.listener.RemoveConnectionRequested(self.conn_token);
         if let Ok(mut peers) = self.peers.lock() {
             for peer in peers.drain(..) {
@@ -345,8 +289,6 @@ impl ActivePublisher {
             }
         }
         stop_publisher(&self.publisher, self.status_token, &self.status_rx);
-        drop(self.listener);
-        drop(self.publisher);
     }
 }
 
@@ -401,11 +343,19 @@ fn attach_connection_listener(
 }
 
 fn run_publisher_thread(
+    station: &str,
     timeout: Duration,
-    ready_tx: oneshot::Sender<Result<GoCredentials>>,
-    stop_rx: std_mpsc::Receiver<Option<oneshot::Sender<()>>>,
+    ready_tx: oneshot::Sender<Result<StartedGroup>>,
+    stop_rx: std_mpsc::Receiver<oneshot::Sender<()>>,
 ) {
-    let start_result = (|| -> Result<(ActivePublisher, GoCredentials)> {
+    let start_result = (|| -> Result<(ActivePublisher, StartedGroup)> {
+        let client = WlanHandle::open()?;
+        let selected = client.station(station)?;
+        // WinRT cannot target a particular radio if several stations are enabled.
+        ensure!(
+            selected.only_station,
+            "Windows cannot target Wi-Fi adapter `{station}` with multiple WLAN interfaces enabled"
+        );
         let peers = Arc::new(Mutex::new(Vec::new()));
         let publisher = WiFiDirectAdvertisementPublisher::new()
             .context("create WiFiDirectAdvertisementPublisher")?;
@@ -508,23 +458,42 @@ fn run_publisher_thread(
             .and_then(|cred| cred.Password())
             .context("read Wi-Fi Direct LegacySettings passphrase")?
             .to_string();
-        if ssid.is_empty() || password.is_empty() {
-            active.shutdown();
-            bail!("Windows Wi-Fi Direct GO returned empty SSID or passphrase");
-        }
-        Ok((active, GoCredentials { ssid, password }))
+        ensure!(
+            !ssid.is_empty() && !password.is_empty(),
+            "Windows Wi-Fi Direct GO returned empty SSID or passphrase"
+        );
+        tracing::info!(%ssid, "Windows Wi-Fi Direct GO advertisement started");
+
+        // This dedicated worker owns the WLAN handle. The caller bounds startup
+        // with a single timeout and closes the ready channel on cancellation.
+        let endpoint = loop {
+            ensure!(
+                !ready_tx.is_closed(),
+                "Windows Wi-Fi Direct GO startup cancelled"
+            );
+            if let Some(endpoint) = find_go_interface(&client, selected.guid, &ssid)? {
+                break endpoint;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        };
+        Ok((
+            active,
+            StartedGroup {
+                ssid,
+                password,
+                endpoint,
+            },
+        ))
     })();
 
     match start_result {
-        Ok((active, creds)) => {
-            if ready_tx.send(Ok(creds)).is_ok() {
-                let done_tx = stop_rx.recv().ok().flatten();
-                active.shutdown();
+        Ok((active, group)) => {
+            if ready_tx.send(Ok(group)).is_ok() {
+                let done_tx = stop_rx.recv().ok();
+                drop(active);
                 if let Some(tx) = done_tx {
                     let _ = tx.send(());
                 }
-            } else {
-                active.shutdown();
             }
         }
         Err(err) => {
@@ -538,76 +507,30 @@ fn run_publisher_thread(
 pub(super) async fn start_group(adapter_id: &str, timeout: Duration) -> Result<P2pGoLease> {
     let station = adapter_id.trim().to_owned();
     ensure!(!station.is_empty(), "no Wi-Fi Direct adapter selected");
-    let (station_guid, _) = tokio::task::spawn_blocking(move || find_wlan_interface(&station))
-        .await
-        .context("Windows WLAN adapter validation task failed")?
-        .with_context(|| format!("selected Wi-Fi adapter `{adapter_id}` not found"))?;
-
-    let started_at = Instant::now();
-    let (ready_rx, stop_signal) = spawn_publisher_worker(timeout)?;
-
-    let GoCredentials { ssid, password } = match tokio::time::timeout(timeout, ready_rx).await {
-        Ok(Ok(Ok(creds))) => creds,
-        Ok(Ok(Err(err))) => {
-            stop_signal.stop().await;
-            return Err(err);
-        }
-        Ok(Err(_)) => {
-            stop_signal.stop().await;
-            bail!("Windows Wi-Fi Direct GO worker exited unexpectedly");
-        }
+    let (ready_rx, stop_signal) = spawn_publisher_worker(station, timeout)?;
+    let ready = tokio::time::timeout(timeout, ready_rx).await;
+    let StartedGroup {
+        ssid,
+        password,
+        endpoint,
+    } = match ready {
+        Ok(result) => result.context("Windows Wi-Fi Direct GO worker exited unexpectedly")??,
         Err(_) => {
             stop_signal.stop().await;
-            bail!("timed out starting Windows Wi-Fi Direct GO");
+            bail!("timed out starting Windows Wi-Fi Direct GO and waiting for its IPv4 address");
         }
     };
 
-    tracing::info!(%ssid, "Windows Wi-Fi Direct GO advertisement started");
-
-    let deadline = started_at + timeout;
-    let endpoint = loop {
-        let probe_ssid = ssid.clone();
-        let probe_guid = station_guid;
-        let found =
-            tokio::task::spawn_blocking(move || find_go_interface(&probe_ssid, &probe_guid))
-                .await
-                .context("Windows Wi-Fi Direct GO interface lookup failed")??;
-        if let Some(ep) = found {
-            break ep;
-        }
-        if Instant::now() >= deadline {
-            stop_signal.stop().await;
-            bail!(
-                "timed out waiting for the Windows Wi-Fi Direct GO interface (SSID {ssid}) IPv4 assignment"
-            );
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
-    };
-
-    let bind_target = NetBindTarget {
-        name: Some(endpoint.iface_name.clone()),
-        index: (endpoint.iface_index != 0).then_some(endpoint.iface_index),
-    };
-    tracing::info!(
-        %ssid,
-        iface = %endpoint.iface_name,
-        index = endpoint.iface_index,
-        local_ip = %endpoint.local_ip,
-        "Windows Wi-Fi Direct GO virtual adapter ready"
-    );
-
+    tracing::info!(%ssid, target = ?endpoint.bind_target, local_ip = %endpoint.local_ip, "Windows Wi-Fi Direct GO virtual adapter ready");
     let lease = P2pLease(P2pLeaseInner {
-        iface_name: endpoint.iface_name,
-        iface_index: endpoint.iface_index,
-        local_ip: endpoint.local_ip,
-        stop: Some(stop_signal),
+        endpoint,
+        stop: stop_signal,
     });
-
     Ok(P2pGoLease {
         ssid,
         password,
-        local_ip: endpoint.local_ip,
-        bind_target,
+        local_ip: lease.local_ip(),
+        bind_target: lease.bind_target(),
         lease,
     })
 }
@@ -635,23 +558,6 @@ mod tests {
         assert!(ssid[7..].bytes().all(|b| b.is_ascii_hexdigit()));
         assert_eq!(pass.len(), 12);
         assert!(pass.bytes().all(|b| b.is_ascii_alphanumeric()));
-    }
-
-    #[test]
-    fn strips_numeric_port_suffix_from_descriptions() {
-        let base = "MediaTek MT7925 Wireless Network Adapter";
-        for desc in [format!("{base} #5"), base.to_owned()] {
-            assert_eq!(base_description(&desc), base.to_lowercase());
-        }
-        assert_eq!(
-            base_description("Intel(R) Wi-Fi 7 BE200 #12"),
-            "Intel(R) Wi-Fi 7 BE200".to_lowercase()
-        );
-        // A '#' that is not a trailing numeric port index belongs to the name.
-        assert_eq!(
-            base_description("Some Card #802.11n"),
-            "Some Card #802.11n".to_lowercase()
-        );
     }
 
     #[tokio::test]

@@ -1,4 +1,7 @@
 //! Wi-Fi Direct P2P transport lease (`hyperclix-p2pd` GC on Linux, WinRT Autonomous GO on Windows).
+#[cfg(any(target_os = "windows", test))]
+mod go_port;
+
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod imp;

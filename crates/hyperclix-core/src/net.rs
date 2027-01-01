@@ -180,7 +180,7 @@ pub(crate) fn bind_multicast(
     UdpSocket::from_std(socket.into())
 }
 
-fn udp_socket(
+pub(crate) fn udp_socket(
     local_ip: Ipv4Addr,
     port: u16,
     target: Option<&NetBindTarget>,

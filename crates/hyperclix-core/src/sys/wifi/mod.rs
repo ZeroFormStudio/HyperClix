@@ -19,7 +19,7 @@ pub struct WifiConcurrencyInfo {
 pub(crate) use imp::is_station;
 pub use imp::validate_station;
 #[cfg(target_os = "windows")]
-pub(crate) use imp::{WlanHandle, find_wlan_interface, format_guid, parse_guid};
+pub(crate) use imp::{WlanHandle, parse_guid};
 
 /// Probe only the selected Wi-Fi Direct adapter, off the async worker threads.
 pub async fn probe_wifi_concurrency(adapter_id: &str) -> std::io::Result<WifiConcurrencyInfo> {
