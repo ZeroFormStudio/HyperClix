@@ -19,6 +19,14 @@ pub enum ThemePreference {
     Dark,
 }
 
+#[derive(Default, Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VirtualCameraBackend {
+    #[default]
+    PipeWire,
+    V4l2,
+}
+
 /// Persisted peer identity for quick reconnect (never stores temporary IP addresses or leases).
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedDevice {
@@ -78,6 +86,10 @@ pub struct Config {
     pub floating_viewer_window: bool,
     pub hw_decode: bool,
     pub audio_playback: bool,
+    pub virtual_camera_enabled: bool,
+    pub virtual_camera_backend: VirtualCameraBackend,
+    pub virtual_camera_name: String,
+    pub virtual_camera_v4l2_device: String,
     pub log_level: String,
     pub saved_devices: Vec<SavedDevice>,
     pub app_window_sizes: BTreeMap<String, WindowSize>,
@@ -107,6 +119,10 @@ impl Default for Config {
             floating_viewer_window: false,
             hw_decode: true,
             audio_playback: true,
+            virtual_camera_enabled: false,
+            virtual_camera_backend: VirtualCameraBackend::PipeWire,
+            virtual_camera_name: String::new(),
+            virtual_camera_v4l2_device: String::new(),
             log_level: "info".into(),
             saved_devices: Vec::new(),
             app_window_sizes: BTreeMap::new(),
@@ -156,6 +172,8 @@ impl Config {
         for sz in self.app_window_sizes.values_mut() {
             *sz = WindowSize::normalized(sz.width, sz.height);
         }
+        self.virtual_camera_name = self.virtual_camera_name.trim().to_owned();
+        self.virtual_camera_v4l2_device = self.virtual_camera_v4l2_device.trim().to_owned();
         self.saved_devices
             .retain(|d| !d.id.trim().is_empty() && !d.name.trim().is_empty());
         self.received_path()?;
@@ -272,6 +290,10 @@ mod tests {
         }
         config.auto_relay = false;
         config.reverse_scroll = true;
+        config.virtual_camera_enabled = true;
+        config.virtual_camera_backend = VirtualCameraBackend::V4l2;
+        config.virtual_camera_name = "  Studio Phone  ".into();
+        config.virtual_camera_v4l2_device = "  /dev/video4  ".into();
         config.app_window_sizes.insert(
             "com.example.app".into(),
             WindowSize {
@@ -280,6 +302,10 @@ mod tests {
             },
         );
         config = config.clone().save(&path, Some(&config)).await?;
+        assert!(config.virtual_camera_enabled);
+        assert_eq!(config.virtual_camera_backend, VirtualCameraBackend::V4l2);
+        assert_eq!(config.virtual_camera_name, "Studio Phone");
+        assert_eq!(config.virtual_camera_v4l2_device, "/dev/video4");
         assert_eq!(
             config.app_window_sizes["com.example.app"],
             WindowSize {

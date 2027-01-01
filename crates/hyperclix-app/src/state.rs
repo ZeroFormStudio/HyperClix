@@ -4,7 +4,7 @@ use crate::{
     clipboard::ClipboardBridge,
     config::{self, Config},
     logs::{LogHub, LogReader, log_environment},
-    media::{AudioHandoff, CallAudio, MediaSession, PlaybackOptions},
+    media::{AudioHandoff, CallAudio, MediaSession, PlaybackOptions, VirtualCameraTarget},
     notify::{self, Notifications},
     sys::{self, instance::Instance, tray::TrayHandle},
 };
@@ -748,7 +748,7 @@ impl AppState {
         &mut self,
         id: &str,
         options: CameraOptions,
-        virtual_camera: Option<String>,
+        virtual_camera: Option<VirtualCameraTarget>,
     ) -> Result<MediaSession> {
         if let Some(existing) = self.connection(id)?.find_camera_media().cloned() {
             return Ok(existing);

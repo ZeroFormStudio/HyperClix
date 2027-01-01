@@ -2,7 +2,7 @@
 //! direct in-memory frame publishing, and optional `sys::vcam` virtual camera feed.
 use super::{PlayerControl, audio::AudioTrack};
 use crate::{
-    media::{DEFAULT_VIRTUAL_CAMERA_NAME, FrameFormat, PlaybackOptions, VideoFrame, YuvFormat},
+    media::{FrameFormat, PlaybackOptions, VideoFrame, YuvFormat},
     sys::{
         hwaccel,
         vcam::{VcamFormat, VirtualCamera},
@@ -400,44 +400,52 @@ impl VideoOutput {
             format == av::format::Pixel::YUVJ420P || frame.color_range() == av::color::Range::JPEG;
         let pts_seconds = pts.unwrap_or(0.0);
 
-        let need_yuv = options.virtual_camera.is_some()
-            || matches!(
-                options.output_format,
-                FrameFormat::Nv12 | FrameFormat::Yuv420p
-            );
+        if let Some(target) = &options.virtual_camera
+            && self
+                .vcam
+                .as_ref()
+                .is_none_or(|v| v.width() != width || v.height() != height)
+        {
+            let preferred_yuv = if format == av::format::Pixel::NV12 {
+                VcamFormat::Nv12
+            } else {
+                VcamFormat::I420
+            };
+            self.vcam = None;
+            self.vcam = Some(VirtualCamera::new(target, width, height, preferred_yuv)?);
+        }
+
+        let need_yuv = matches!(
+            options.output_format,
+            FrameFormat::Nv12 | FrameFormat::Yuv420p
+        ) || self.vcam.as_ref().is_some_and(VirtualCamera::wants_yuv);
         let yuv_packed = if need_yuv {
             Some(self.pack_yuv(frame, format, width, height)?)
         } else {
             None
         };
 
-        if let Some(name) = &options.virtual_camera
-            && let Some((yuv_fmt, bytes)) = &yuv_packed
-        {
-            let vcam_fmt = match yuv_fmt {
-                YuvFormat::Nv12 => VcamFormat::Nv12,
-                YuvFormat::Yuv420p => VcamFormat::I420,
-            };
-            let display = match name.trim() {
-                "" => DEFAULT_VIRTUAL_CAMERA_NAME,
-                other => other,
-            };
-            if self
-                .vcam
-                .as_ref()
-                .is_none_or(|v| v.width() != width || v.height() != height)
-            {
-                self.vcam = None;
-                self.vcam = Some(VirtualCamera::new(display, width, height, vcam_fmt)?);
-            }
-            self.vcam.as_mut().unwrap().write(vcam_fmt, bytes);
+        let need_bgra = options.output_format == FrameFormat::Bgra
+            || self.vcam.as_ref().is_some_and(VirtualCamera::wants_bgra);
+        let bgra_packed = if need_bgra {
+            Some(self.pack_bgra(frame, format, width, height)?)
+        } else {
+            None
+        };
+
+        if let Some(vcam) = self.vcam.as_mut() {
+            let yuv_slice = yuv_packed.as_ref().map(|(yuv_fmt, bytes)| {
+                let fmt = match yuv_fmt {
+                    YuvFormat::Nv12 => VcamFormat::Nv12,
+                    YuvFormat::Yuv420p => VcamFormat::I420,
+                };
+                (fmt, bytes.as_slice())
+            });
+            vcam.write(bgra_packed.as_deref(), yuv_slice);
         }
 
         let (frame_format, data) = match options.output_format {
-            FrameFormat::Bgra => (
-                FrameFormat::Bgra,
-                self.pack_bgra(frame, format, width, height)?,
-            ),
+            FrameFormat::Bgra => (FrameFormat::Bgra, bgra_packed.unwrap()),
             FrameFormat::Nv12 | FrameFormat::Yuv420p => {
                 let (yuv_fmt, bytes) = yuv_packed.unwrap();
                 let fmt = match yuv_fmt {

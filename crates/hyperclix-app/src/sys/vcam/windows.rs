@@ -13,8 +13,11 @@ mod producer;
 #[path = "source.rs"]
 mod source;
 
-use crate::sys::windows::{ComGuard, OwnedHandle};
-use anyhow::{Context, Result, ensure};
+use crate::{
+    media::{DEFAULT_VIRTUAL_CAMERA_NAME, VirtualCameraTarget},
+    sys::windows::{ComGuard, OwnedHandle},
+};
+use anyhow::{Context, Result, bail, ensure};
 use frame::{FrameMap, FrameSpec, SOURCE_ID};
 use std::{
     ffi::c_void,
@@ -116,12 +119,21 @@ pub(crate) struct VirtualCamera {
 
 impl VirtualCamera {
     pub(crate) fn new(
-        display_name: &str,
+        target: &VirtualCameraTarget,
         width: u32,
         height: u32,
         _preferred: VcamFormat,
     ) -> Result<Self> {
-        let name = display_name.trim().to_owned();
+        let display_name = match target {
+            VirtualCameraTarget::Native { name } => match name.trim() {
+                "" => DEFAULT_VIRTUAL_CAMERA_NAME,
+                other => other,
+            },
+            VirtualCameraTarget::V4l2 { .. } => {
+                bail!("V4L2 virtual camera output is only supported on Linux")
+            }
+        };
+        let name = display_name.to_owned();
         ensure!(
             !name.is_empty() && !name.contains('\0'),
             "invalid virtual camera name"
@@ -173,7 +185,18 @@ impl VirtualCamera {
         self.spec.height
     }
 
-    pub(crate) fn write(&mut self, format: VcamFormat, packed: &[u8]) {
+    pub(crate) fn wants_bgra(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn wants_yuv(&self) -> bool {
+        true
+    }
+
+    pub(crate) fn write(&mut self, _bgra: Option<&[u8]>, yuv: Option<(VcamFormat, &[u8])>) {
+        let Some((format, packed)) = yuv else {
+            return;
+        };
         if self.slot.is_none() {
             // The system creates the mapping only when it activates our source.
             match producer::open(self.spec, "Global") {

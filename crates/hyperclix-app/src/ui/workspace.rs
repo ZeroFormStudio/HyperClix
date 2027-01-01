@@ -1,6 +1,8 @@
 //! Device workspace pages: Apps launcher, MiShare File Transfer, Clipboard Sync, and Phone Camera.
+#[cfg(target_os = "linux")]
+use crate::config::VirtualCameraBackend;
 use crate::{
-    media::DEFAULT_VIRTUAL_CAMERA_NAME,
+    media::{DEFAULT_VIRTUAL_CAMERA_NAME, VirtualCameraTarget},
     sys::window::CLIPBOARD_BACKEND_NAME,
     ui::{
         store::{AppStore, ClipboardHistoryEntry, SessionView, UiCommand},
@@ -1018,17 +1020,58 @@ pub struct CameraPage {
     camera_id: u32,
     preset_idx: usize,
     enable_vcam: bool,
+    #[cfg(target_os = "linux")]
+    vcam_backend: VirtualCameraBackend,
     vcam_notice: Option<&'static str>,
     vcam_name: Entity<InputState>,
+    #[cfg(target_os = "linux")]
+    v4l2_device: Entity<InputState>,
+    #[cfg(target_os = "linux")]
+    v4l2_devices: Vec<crate::sys::vcam::V4l2Device>,
+    #[cfg(target_os = "linux")]
+    scanning_v4l2: bool,
 }
 
 impl CameraPage {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let cfg = store.read(cx).config.clone();
+        let initial_name = if cfg.virtual_camera_name.trim().is_empty() {
+            DEFAULT_VIRTUAL_CAMERA_NAME.to_owned()
+        } else {
+            cfg.virtual_camera_name.clone()
+        };
         let vcam_name = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(DEFAULT_VIRTUAL_CAMERA_NAME)
+                .default_value(initial_name)
                 .placeholder(DEFAULT_VIRTUAL_CAMERA_NAME)
         });
+        cx.subscribe_in(&vcam_name, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                this.save_vcam_prefs(cx);
+            }
+        })
+        .detach();
+
+        #[cfg(target_os = "linux")]
+        let v4l2_placeholder = store
+            .read(cx)
+            .lang()
+            .text("camera.v4l2DevicePlaceholder")
+            .to_owned();
+        #[cfg(target_os = "linux")]
+        let v4l2_device = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(cfg.virtual_camera_v4l2_device.clone())
+                .placeholder(v4l2_placeholder)
+        });
+        #[cfg(target_os = "linux")]
+        cx.subscribe_in(&v4l2_device, window, |this, _, event: &InputEvent, _, cx| {
+            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                this.save_vcam_prefs(cx);
+            }
+        })
+        .detach();
+
         let probe = cx
             .background_executor()
             .spawn(async { crate::sys::virtual_camera_notice() });
@@ -1041,14 +1084,114 @@ impl CameraPage {
         })
         .detach();
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
-        Self {
+
+        let mut page = Self {
             store,
             camera_id: 0,
             preset_idx: 0,
-            enable_vcam: false,
+            enable_vcam: cfg.virtual_camera_enabled,
+            #[cfg(target_os = "linux")]
+            vcam_backend: cfg.virtual_camera_backend,
             vcam_notice: None,
             vcam_name,
+            #[cfg(target_os = "linux")]
+            v4l2_device,
+            #[cfg(target_os = "linux")]
+            v4l2_devices: Vec::new(),
+            #[cfg(target_os = "linux")]
+            scanning_v4l2: false,
+        };
+        #[cfg(target_os = "linux")]
+        page.refresh_v4l2_devices(window, cx);
+        page
+    }
+
+    fn save_vcam_prefs(&self, cx: &mut Context<Self>) {
+        let mut next = self.store.read(cx).config.clone();
+        let name = self.vcam_name.read(cx).value().trim().to_owned();
+        next.virtual_camera_enabled = self.enable_vcam;
+        next.virtual_camera_name = if name == DEFAULT_VIRTUAL_CAMERA_NAME {
+            String::new()
+        } else {
+            name
+        };
+        #[cfg(target_os = "linux")]
+        {
+            next.virtual_camera_backend = self.vcam_backend;
+            next.virtual_camera_v4l2_device = self.v4l2_device.read(cx).value().trim().to_owned();
         }
+        if next != self.store.read(cx).config {
+            self.store
+                .read(cx)
+                .send(UiCommand::SaveConfig(Box::new(next)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn refresh_v4l2_devices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.scanning_v4l2 {
+            return;
+        }
+        self.scanning_v4l2 = true;
+        cx.notify();
+        let probe = cx
+            .background_executor()
+            .spawn(async { crate::sys::vcam::list_v4l2_devices() });
+        cx.spawn_in(window, async move |weak, cx| {
+            let devices = probe.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                this.scanning_v4l2 = false;
+                let current_empty = this.v4l2_device.read(cx).value().trim().is_empty();
+                if current_empty
+                    && let Some(first) = devices.iter().find(|d| !d.busy).or_else(|| devices.first())
+                {
+                    let path = first.path.display().to_string();
+                    this.v4l2_device
+                        .update(cx, |input, cx| input.set_value(path, window, cx));
+                    if this.vcam_backend == VirtualCameraBackend::V4l2 {
+                        this.save_vcam_prefs(cx);
+                    }
+                }
+                this.v4l2_devices = devices;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn build_virtual_camera_target(&self, cx: &gpui::App) -> Option<VirtualCameraTarget> {
+        if !self.enable_vcam {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if self.vcam_backend == VirtualCameraBackend::V4l2 {
+            let raw = self.v4l2_device.read(cx).value().trim().to_owned();
+            if raw.is_empty() {
+                return None;
+            }
+            return Some(VirtualCameraTarget::V4l2 {
+                device: std::path::PathBuf::from(raw),
+            });
+        }
+        let name = self.vcam_name.read(cx).value().trim().to_owned();
+        Some(VirtualCameraTarget::Native {
+            name: if name.is_empty() {
+                DEFAULT_VIRTUAL_CAMERA_NAME.to_owned()
+            } else {
+                name
+            },
+        })
+    }
+
+    fn vcam_ready_for_start(&self, cx: &gpui::App) -> bool {
+        if !self.enable_vcam {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if self.vcam_backend == VirtualCameraBackend::V4l2 {
+            return !self.v4l2_device.read(cx).value().trim().is_empty();
+        }
+        true
     }
 }
 
@@ -1062,6 +1205,13 @@ impl Render for CameraPage {
         };
         let sid = session.summary.session_id.clone();
         let ip_link = session.is_ip_link();
+        let vcam_ready = self.vcam_ready_for_start(cx);
+        #[cfg(target_os = "linux")]
+        let current_v4l2_path = self.v4l2_device.read(cx).value().trim().to_owned();
+        #[cfg(target_os = "linux")]
+        let use_v4l2 = self.vcam_backend == VirtualCameraBackend::V4l2;
+        #[cfg(not(target_os = "linux"))]
+        let use_v4l2 = false;
 
         v_flex()
             .size_full()
@@ -1144,10 +1294,10 @@ impl Render for CameraPage {
                                 }),
                             )),
                     )
-                    // Virtual camera toggle + device name
+                    // Virtual camera toggle + backend + device config
                     .child(
                         v_flex()
-                            .gap_2()
+                            .gap_3()
                             .child(
                                 h_flex()
                                     .justify_between()
@@ -1163,6 +1313,7 @@ impl Render for CameraPage {
                                             .checked(self.enable_vcam)
                                             .on_click(cx.listener(|this, checked, _, cx| {
                                                 this.enable_vcam = *checked;
+                                                this.save_vcam_prefs(cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -1176,7 +1327,8 @@ impl Render for CameraPage {
                                 )
                             })
                             .when(self.enable_vcam, |col| {
-                                col.child(
+                                #[cfg(target_os = "linux")]
+                                let col = col.child(
                                     h_flex()
                                         .gap_2()
                                         .items_center()
@@ -1185,16 +1337,182 @@ impl Render for CameraPage {
                                                 .text_xs()
                                                 .text_color(theme.muted_foreground)
                                                 .child(
-                                                    lang.text("camera.virtualCameraName")
+                                                    lang.text("camera.virtualCameraBackend")
                                                         .to_owned(),
                                                 ),
                                         )
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .child(Input::new(&self.vcam_name).small()),
+                                            Button::new("cam-backend-pw")
+                                                .label(lang.text("camera.backendPipeWire").to_owned())
+                                                .xsmall()
+                                                .when(!use_v4l2, |b| b.primary())
+                                                .when(use_v4l2, |b| b.outline())
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.vcam_backend =
+                                                        VirtualCameraBackend::PipeWire;
+                                                    this.save_vcam_prefs(cx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("cam-backend-v4l2")
+                                                .label(lang.text("camera.backendV4l2").to_owned())
+                                                .xsmall()
+                                                .when(use_v4l2, |b| b.primary())
+                                                .when(!use_v4l2, |b| b.outline())
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.vcam_backend = VirtualCameraBackend::V4l2;
+                                                    this.save_vcam_prefs(cx);
+                                                    this.refresh_v4l2_devices(window, cx);
+                                                    cx.notify();
+                                                })),
                                         ),
-                                )
+                                );
+
+                                if !use_v4l2 {
+                                    col.child(
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(
+                                                        lang.text("camera.virtualCameraName")
+                                                            .to_owned(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&self.vcam_name).small()),
+                                            ),
+                                    )
+                                } else {
+                                    #[cfg(target_os = "linux")]
+                                    {
+                                        let busy_label = lang.text("camera.v4l2DeviceBusy");
+                                        col.child(
+                                            v_flex()
+                                                .gap_2()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(
+                                                                    lang.text("camera.v4l2Device")
+                                                                        .to_owned(),
+                                                                ),
+                                                        )
+                                                        .child(div().flex_1().child(
+                                                            Input::new(&self.v4l2_device).small(),
+                                                        ))
+                                                        .child(
+                                                            Button::new("cam-v4l2-refresh")
+                                                                .icon(IconName::RefreshCw)
+                                                                .label(
+                                                                    lang.text("common.refresh")
+                                                                        .to_owned(),
+                                                                )
+                                                                .xsmall()
+                                                                .outline()
+                                                                .disabled(self.scanning_v4l2)
+                                                                .on_click(cx.listener(
+                                                                    |this, _, window, cx| {
+                                                                        this.refresh_v4l2_devices(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                        ),
+                                                )
+                                                .when(!self.v4l2_devices.is_empty(), |box_| {
+                                                    box_.child(
+                                                        h_flex().gap_2().flex_wrap().children(
+                                                            self.v4l2_devices.iter().enumerate().map(
+                                                                |(idx, dev)| {
+                                                                    let path = dev
+                                                                        .path
+                                                                        .display()
+                                                                        .to_string();
+                                                                    let active =
+                                                                        current_v4l2_path == path;
+                                                                    let label = if dev.busy {
+                                                                        format!(
+                                                                            "{path} · {} ({busy_label})",
+                                                                            dev.label
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "{path} · {}",
+                                                                            dev.label
+                                                                        )
+                                                                    };
+                                                                    Button::new(SharedString::from(
+                                                                        format!("cam-v4l2-dev-{idx}"),
+                                                                    ))
+                                                                    .label(label)
+                                                                    .xsmall()
+                                                                    .when(active, |b| b.primary())
+                                                                    .when(!active, |b| b.outline())
+                                                                    .on_click(cx.listener(
+                                                                        move |this, _, window, cx| {
+                                                                            this.v4l2_device.update(
+                                                                                cx,
+                                                                                |input, cx| {
+                                                                                    input.set_value(
+                                                                                        path.clone(),
+                                                                                        window,
+                                                                                        cx,
+                                                                                    );
+                                                                                },
+                                                                            );
+                                                                            this.save_vcam_prefs(cx);
+                                                                            cx.notify();
+                                                                        },
+                                                                    ))
+                                                                },
+                                                            ),
+                                                        ),
+                                                    )
+                                                })
+                                                .when(
+                                                    self.v4l2_devices.is_empty()
+                                                        && !self.scanning_v4l2,
+                                                    |box_| {
+                                                        box_.child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(theme.muted_foreground)
+                                                                .child(
+                                                                    lang.text(
+                                                                        "camera.v4l2NoDevices",
+                                                                    )
+                                                                    .to_owned(),
+                                                                ),
+                                                        )
+                                                    },
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(
+                                                            lang.text("camera.v4l2Hint").to_owned(),
+                                                        ),
+                                                ),
+                                        )
+                                    }
+                                    #[cfg(not(target_os = "linux"))]
+                                    {
+                                        col
+                                    }
+                                }
                             }),
                     )
                     // Start Preview CTA
@@ -1204,18 +1522,11 @@ impl Render for CameraPage {
                                 .icon(IconName::Camera)
                                 .label(lang.text("camera.openPreview").to_owned())
                                 .primary()
-                                .disabled(!ip_link)
+                                .disabled(!ip_link || !vcam_ready)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let (w, h, _) = CAMERA_PRESETS[this.preset_idx];
-                                    let vcam = this.enable_vcam.then(|| {
-                                        let name =
-                                            this.vcam_name.read(cx).value().trim().to_owned();
-                                        if name.is_empty() {
-                                            DEFAULT_VIRTUAL_CAMERA_NAME.to_owned()
-                                        } else {
-                                            name
-                                        }
-                                    });
+                                    this.save_vcam_prefs(cx);
+                                    let vcam = this.build_virtual_camera_target(cx);
                                     this.store.read(cx).send(UiCommand::OpenCamera {
                                         session_id: sid.clone(),
                                         options: CameraOptions {

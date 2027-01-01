@@ -127,7 +127,7 @@ crates/hyperclix-app/
     │   ├── audio/          # [Media] PipeWire 48k playback + 16k duplex (Linux) / WASAPI (Windows)
     │   ├── media_controls/ # [App] MPRIS (Linux) / System Media Transport Controls (Windows)
     │   ├── hwaccel/        # [Media] VA-API (Linux) / D3D11VA (Windows)
-    │   └── vcam/           # [Media] PipeWire Video/Source (Linux) / Win11 MFCreateVirtualCamera (Windows)
+    │   └── vcam/           # [Media] PipeWire Video/Source + optional V4L2 loopback (Linux) / Win11 MFCreateVirtualCamera (Windows)
     └── ui/                 # [UI Layer] Pure-Rust GPUI views & native GPU viewer windows
         ├── mod.rs          # Root shell, theme, navigation, reactive AppState binding
         ├── account.rs      # Account & QR login view
@@ -208,7 +208,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 | **Audio (48k Play + 16k Duplex)** | — | `pipewire` (zero ALSA) | WASAPI (dedicated COM/MTA thread) |
 | **Phone media controls** | — | `zbus` MPRIS player with stream volume | WinRT SMTC on a dedicated MTA thread, stream volume in GPUI |
 | **Video HW Decode** | `ffmpeg-next` | VA-API (`/dev/dri/renderD*`) | D3D11VA |
-| **Virtual Camera** | — | `pipewire` `Video/Source` | Win11 `MFCreateVirtualCamera` |
+| **Virtual Camera** | — | `pipewire` `Video/Source` + optional `v4l2loopback` (`YUYV`) | Win11 `MFCreateVirtualCamera` |
 
 ### Windows audio and camera
 

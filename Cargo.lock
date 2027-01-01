@@ -3267,6 +3267,7 @@ dependencies = [
  "hyperclix-proto",
  "image",
  "ksni",
+ "libc",
  "open",
  "pipewire",
  "rand 0.8.8",

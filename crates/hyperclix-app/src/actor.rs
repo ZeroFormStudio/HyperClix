@@ -2,7 +2,7 @@
 use crate::{
     Lifecycle,
     config::{self, Config, SavedDevice, WindowSize},
-    media::MediaSession,
+    media::{MediaSession, VirtualCameraTarget},
     notify,
     state::{
         AppState, Environment, Event, Peer, TransferRecord, device_display_name, probe_environment,
@@ -219,7 +219,7 @@ pub enum UiCommand {
     OpenCamera {
         session_id: String,
         options: CameraOptions,
-        virtual_camera: Option<String>,
+        virtual_camera: Option<VirtualCameraTarget>,
     },
     CloseMedia {
         session_id: String,

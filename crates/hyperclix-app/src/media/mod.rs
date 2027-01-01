@@ -15,7 +15,10 @@ use self::{
 };
 use anyhow::{Result, ensure};
 use hyperclix_core::{CameraCodec, CameraPreview, Screen, ScreenEvent};
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 use tokio::{
     sync::{broadcast, watch},
     task::JoinHandle,
@@ -50,12 +53,20 @@ pub struct VideoFrame {
     pub data: Arc<Vec<u8>>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VirtualCameraTarget {
+    /// OS-native virtual camera (PipeWire on Linux, Media Foundation on Windows).
+    Native { name: String },
+    /// Linux V4L2 loopback output device path (for example `/dev/video4`).
+    V4l2 { device: PathBuf },
+}
+
 #[derive(Clone, Debug)]
 pub struct PlaybackOptions {
     pub hw_decode: bool,
     pub audio: bool,
     pub output_format: FrameFormat,
-    pub virtual_camera: Option<String>,
+    pub virtual_camera: Option<VirtualCameraTarget>,
 }
 
 impl Default for PlaybackOptions {
