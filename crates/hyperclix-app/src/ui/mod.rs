@@ -195,6 +195,15 @@ fn open_or_focus_main(
     let reg_close = registry.clone();
     let reg_done = registry.clone();
     let task = cx.open_window(options, move |window, cx| {
+        if let Some(gpu) = window.gpu_specs() {
+            tracing::info!(
+                gpu = ?gpu.device_name,
+                driver = ?gpu.driver_name,
+                driver_info = ?gpu.driver_info,
+                software_rendering = gpu.is_software_emulated,
+                "main window renderer"
+            );
+        }
         let reg_on_close = reg_close.clone();
         window.on_window_should_close(cx, move |_, _| {
             reg_on_close.borrow_mut().main = None;

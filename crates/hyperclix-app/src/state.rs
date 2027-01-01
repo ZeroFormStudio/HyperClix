@@ -3,7 +3,7 @@ use crate::{
     Lifecycle, TraySession, TraySnapshot,
     clipboard::ClipboardBridge,
     config::{self, Config},
-    logs::{LogHub, LogReader},
+    logs::{LogHub, LogReader, log_environment},
     media::{AudioHandoff, CallAudio, MediaSession, PlaybackOptions},
     notify::{self, Notifications},
     sys::{self, instance::Instance, tray::TrayHandle},
@@ -48,12 +48,17 @@ pub async fn probe_environment(
         Some(id) => Some(probe_wifi_concurrency(id).await.map_err(Into::into)),
         None => None,
     };
-    Ok(Environment {
-        adapters: net::adapters().await?,
+    let adapters = net::adapters().await?;
+    let (bluetooth, reason) = hyperclix_core::sys::ble::probe_available().await;
+    if !bluetooth {
+        tracing::info!(?reason, "Bluetooth unavailable");
+    }
+    let env = Environment {
+        adapters,
         lan,
         wifi_adapter_id,
         wifi,
-        bluetooth: hyperclix_core::sys::ble::probe_available().await.0,
+        bluetooth,
         system_clipboard: sys::clipboard::available().await,
         hw_decode: tokio::task::spawn_blocking(sys::hwaccel::probe)
             .await
@@ -63,7 +68,9 @@ pub async fn probe_environment(
         context_menu: sys::context_menu_status().await,
         tray,
         notifications,
-    })
+    };
+    log_environment(&env, lan_adapter_id.as_deref());
+    Ok(env)
 }
 
 pub enum Peer {
@@ -306,7 +313,17 @@ impl AppState {
             .ok();
         let (sink, events) = broadcast::channel(512);
         sys::sync_context_menu(&TraySnapshot::default(), config.language.resolved()).await;
-        tracing::info!("application started");
+        tracing::info!(
+            signed_in = account.is_some(),
+            device_type = account.as_ref().map(|a| a.device_type),
+            region = account.as_ref().map(|a| a.region.as_str()),
+            lan_selected = config.lan_adapter_id.is_some(),
+            wifi_selected = config.wifi_adapter_id.is_some(),
+            hw_decode_requested = config.hw_decode,
+            auto_connect = config.auto_connect,
+            tokio_workers = tokio::runtime::Handle::current().metrics().num_workers(),
+            "application started"
+        );
         Ok(Some(Self {
             config,
             logs,

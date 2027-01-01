@@ -84,6 +84,7 @@ gpui-component = "1.2.0"
 gpui-kit-assets = "1.2.0"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 smallvec = "1"
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
 
 # Linux-only system crates
 clap = { version = "4", features = ["derive"] }

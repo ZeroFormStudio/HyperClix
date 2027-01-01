@@ -82,12 +82,21 @@ impl WifiCapabilities {
         Self(flags)
     }
 
+    /// Wi-Fi Direct flags for this platform when the selected radio is used.
+    pub fn from_probe(info: &crate::sys::wifi::WifiConcurrencyInfo) -> Self {
+        if Self::LOCAL == Self::GC_ONLY {
+            Self::p2p_gc_for_hardware(info)
+        } else {
+            Self::LOCAL
+        }
+    }
+
     pub(super) async fn resolve_local(wifi_adapter: Option<&str>) -> Self {
         #[cfg(target_os = "linux")]
         if let Some(station) = wifi_adapter
             && let Ok(info) = crate::sys::wifi::probe_wifi_concurrency(station).await
         {
-            let caps = Self::p2p_gc_for_hardware(&info);
+            let caps = Self::from_probe(&info);
             tracing::info!(
                 station,
                 caps = format_args!("0x{:08x}", caps.0),

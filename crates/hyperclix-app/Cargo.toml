@@ -45,6 +45,7 @@ rand.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 smallvec.workspace = true
+sysinfo.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

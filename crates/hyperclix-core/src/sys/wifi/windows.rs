@@ -267,18 +267,26 @@ fn assess_concurrency(
 pub(super) fn probe_wifi_concurrency(adapter_id: &str) -> io::Result<WifiConcurrencyInfo> {
     let client = WlanHandle::open()?;
     let station = client.station(adapter_id)?;
-    let desc = station.description;
-    let label = if desc.is_empty() {
-        adapter_id.to_owned()
-    } else {
-        desc
-    };
     let radio_unavailable = station.not_ready || client.is_radio_off(&station.guid);
+    let service = check_wfd_service();
+    tracing::info!(
+        model = ?station.description,
+        only_station = station.only_station,
+        radio_unavailable,
+        wfd_service_available = service.is_ok(),
+        wfd_service_error = service.err(),
+        "Windows Wi-Fi Direct adapter probe"
+    );
+    let label = if station.description.is_empty() {
+        adapter_id
+    } else {
+        &station.description
+    };
     Ok(assess_concurrency(
-        &label,
+        label,
         station.only_station,
         radio_unavailable,
-        check_wfd_service(),
+        service,
     ))
 }
 

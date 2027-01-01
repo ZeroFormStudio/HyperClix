@@ -1218,8 +1218,11 @@ fn spawn_env_probe(app: &AppState, signals: &async_channel::Sender<AppSignal>) {
     let notifications = app.notifications_available();
     let sig = signals.clone();
     tokio::spawn(async move {
-        if let Ok(env) = probe_environment(lan_id, wifi_id, tray, notifications).await {
-            let _ = sig.try_send(AppSignal::Environment(Box::new(env)));
+        match probe_environment(lan_id, wifi_id, tray, notifications).await {
+            Ok(env) => {
+                let _ = sig.try_send(AppSignal::Environment(Box::new(env)));
+            }
+            Err(err) => tracing::warn!("environment probe failed: {err:#}"),
         }
     });
 }

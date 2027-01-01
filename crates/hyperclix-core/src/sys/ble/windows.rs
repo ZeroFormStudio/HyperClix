@@ -107,7 +107,13 @@ pub(super) async fn probe_available() -> (bool, String) {
     std::thread::spawn(move || {
         let _c = ComGuard::enter();
         let r = match ready_ble_adapter() {
-            Ok(_) => (true, String::new()),
+            Ok(adapter) => {
+                tracing::info!(
+                    extended_advertising = ?adapter.IsExtendedAdvertisingSupported().ok(),
+                    "Windows BLE adapter probe"
+                );
+                (true, String::new())
+            }
             Err(e) => (false, format!("{e:#}")),
         };
         let _ = tx.send(r);

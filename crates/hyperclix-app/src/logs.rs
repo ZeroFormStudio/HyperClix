@@ -1,7 +1,7 @@
 //! Non-blocking daily files and a bounded in-memory view of the same tracing events.
-use crate::actor::ToastKind;
+use crate::{actor::ToastKind, state::Environment, sys};
 use anyhow::Result;
-use hyperclix_core::paths;
+use hyperclix_core::{WifiCapabilities, paths};
 use std::{
     collections::VecDeque,
     io::Write,
@@ -10,6 +10,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
     },
 };
+use sysinfo::{CpuRefreshKind, MemoryRefreshKind, Product, RefreshKind, System};
 use tracing::level_filters::LevelFilter;
 use tracing_appender::{
     non_blocking::WorkerGuard,
@@ -59,6 +60,98 @@ fn targets(level: LevelFilter) -> Targets {
     Targets::new().with_target("hyperclix_", level)
 }
 
+/// Run on the log installation thread. Only read host metadata, CPU topology and RAM.
+fn log_startup(level: LevelFilter) {
+    if !tracing::enabled!(tracing::Level::INFO) {
+        return;
+    }
+    let codec = ffmpeg_next::codec::version();
+    tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        revision = option_env!("GITHUB_SHA"),
+        debug = cfg!(debug_assertions),
+        log_level = %level,
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        libavcodec = format_args!("{}.{}.{}", codec >> 16, codec >> 8 & 255, codec & 255),
+        "HyperClix starting"
+    );
+    tracing::info!(
+        os_version = System::long_os_version().as_deref().unwrap_or("unknown"),
+        kernel = System::kernel_version().as_deref().unwrap_or("unknown"),
+        manufacturer = Product::vendor_name().as_deref().unwrap_or("unknown"),
+        model = Product::name().as_deref().unwrap_or("unknown"),
+        "host device"
+    );
+    let refresh = RefreshKind::nothing()
+        .with_cpu(CpuRefreshKind::nothing())
+        .with_memory(MemoryRefreshKind::nothing().with_ram());
+    match System::new_with_specifics(refresh) {
+        Ok(host) => tracing::info!(
+            cpu = host
+                .cpus()
+                .first()
+                .map_or("unknown", |cpu| cpu.brand().trim()),
+            logical_cpus = host.cpus().len(),
+            available_parallelism = std::thread::available_parallelism().ok().map(usize::from),
+            memory_mib = host.total_memory() / (1024 * 1024),
+            "host hardware"
+        ),
+        Err(err) => tracing::warn!("host hardware probe failed: {err}"),
+    }
+}
+
+fn adapter_status<T>(probe: &Option<Result<T>>) -> &'static str {
+    match probe {
+        None => "unselected",
+        Some(Ok(_)) => "ok",
+        Some(Err(_)) => "failed",
+    }
+}
+
+/// Reuse the settings probe without logging adapter IDs, addresses or user-defined names.
+pub(crate) fn log_environment(env: &Environment, lan_id: Option<&str>) {
+    let lan = env.adapters.iter().find(|a| Some(a.id.as_str()) == lan_id);
+    let wifi_id = env.wifi_adapter_id.as_deref();
+    tracing::info!(
+        adapters = env.adapters.len(),
+        wireless_adapters = env.adapters.iter().filter(|a| a.wireless).count(),
+        lan = adapter_status(&env.lan),
+        lan_wireless = lan.map(|a| a.wireless),
+        wifi = adapter_status(&env.wifi),
+        same_adapter = lan_id.zip(wifi_id).map(|(a, b)| a == b),
+        bluetooth = env.bluetooth,
+        "network probe"
+    );
+    if let (Some(id), Some(Err(err))) = (lan_id, &env.lan) {
+        tracing::warn!(reason = ?err.to_string().replace(id, "<selected>"), "LAN adapter probe failed");
+    }
+    if let (Some(id), Some(Err(err))) = (wifi_id, &env.wifi) {
+        tracing::warn!(reason = ?err.to_string().replace(id, "<selected>"), "Wi-Fi adapter probe failed");
+    }
+    if let Some(Ok(wifi)) = &env.wifi {
+        tracing::info!(
+            wifi_flags = format_args!("0x{:08x}", WifiCapabilities::from_probe(wifi).0),
+            max_managed_concurrent = wifi.max_managed_concurrent,
+            max_channels = wifi.max_channels,
+            supports_concurrent_p2p = wifi.supports_concurrent_p2p,
+            five_ghz_no_ir = wifi.five_ghz_no_ir,
+            "Wi-Fi Direct concurrency probe"
+        );
+    }
+    tracing::info!(
+        hw_decode_backend = sys::hwaccel::BACKEND_NAME,
+        hw_decode_available = env.hw_decode.is_some(),
+        clipboard_backend = sys::window::CLIPBOARD_BACKEND_NAME,
+        clipboard = env.system_clipboard,
+        tray = env.tray,
+        notifications = env.notifications,
+        autostart = env.autostart.as_ref().ok().copied(),
+        context_menu = env.context_menu.as_ref().map(|menu| menu.is_enabled()),
+        "desktop probe"
+    );
+}
+
 pub(crate) fn log_toast(kind: ToastKind, text: &str) {
     match kind {
         ToastKind::Info | ToastKind::Success => tracing::info!(?kind, ?text, "In-app notification"),
@@ -95,6 +188,7 @@ impl LogHub {
                         })),
                 )
                 .try_init()?;
+            log_startup(level);
             Ok(Self {
                 reader,
                 filter,
@@ -142,8 +236,7 @@ impl Write for Recent {
 mod tests {
     use super::*;
 
-    #[test]
-    fn notifications_enter_recent_logs_once_at_their_severity() {
+    fn capture_logs(f: impl FnOnce()) -> Vec<String> {
         let lines = Lines::default();
         let capture = lines.clone();
         let subscriber = tracing_subscriber::registry()
@@ -156,7 +249,60 @@ mod tests {
                         revision: Arc::default(),
                     }),
             );
-        tracing::subscriber::with_default(subscriber, || {
+        tracing::subscriber::with_default(subscriber, f);
+        lines.lock().unwrap().iter().cloned().collect()
+    }
+
+    #[test]
+    fn startup_reports_probe_states_without_device_identifiers() {
+        let lines = capture_logs(|| {
+            log_startup(LevelFilter::INFO);
+            let mut env = Environment {
+                adapters: vec![],
+                lan: None,
+                wifi_adapter_id: Some("private-id".into()),
+                wifi: Some(Ok(hyperclix_core::WifiConcurrencyInfo {
+                    max_managed_concurrent: 1,
+                    max_channels: 2,
+                    supports_concurrent_p2p: true,
+                    five_ghz_no_ir: true,
+                    detail: "private-label".into(),
+                })),
+                bluetooth: true,
+                system_clipboard: true,
+                hw_decode: None,
+                autostart: Ok(false),
+                context_menu: None,
+                tray: true,
+                notifications: false,
+            };
+            log_environment(&env, None);
+            env.wifi = Some(Err(anyhow::anyhow!("private-id unavailable")));
+            log_environment(&env, Some("private-id"));
+        });
+        assert!(lines[0].contains(env!("CARGO_PKG_VERSION")));
+        let output = lines.join("\n");
+        for field in [
+            "os_version=",
+            "model=",
+            "lan=\"unselected\"",
+            "wifi=\"failed\"",
+            "wifi_flags=0x",
+            "max_managed_concurrent=1",
+            "max_channels=2",
+            "supports_concurrent_p2p=true",
+            "five_ghz_no_ir=true",
+            "hw_decode_available=false",
+        ] {
+            assert!(output.contains(field), "missing {field}");
+        }
+        assert_eq!(output.matches("max_channels=").count(), 1);
+        assert!(!output.contains("private-"));
+    }
+
+    #[test]
+    fn notifications_enter_recent_logs_once_at_their_severity() {
+        let lines = capture_logs(|| {
             for kind in [
                 ToastKind::Info,
                 ToastKind::Success,
@@ -166,7 +312,6 @@ mod tests {
                 log_toast(kind, "test notification");
             }
         });
-        let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 4);
         for (line, level) in lines.iter().zip(["INFO", "INFO", "WARN", "ERROR"]) {
             assert!(
