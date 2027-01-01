@@ -66,6 +66,11 @@ pub(super) struct FrameMap {
     len: usize,
 }
 
+// SAFETY: `MapViewOfFile` returns a process-wide virtual address valid on any thread.
+// Access to the mapped bytes requires `&mut self` and acquires the kernel mutex on the
+// calling thread for the duration of the closure, so moving `FrameMap` across threads is sound.
+unsafe impl Send for FrameMap {}
+
 impl FrameMap {
     pub fn map(mapping: OwnedHandle, mutex: OwnedHandle, len: usize) -> Result<Self> {
         let view = unsafe { MapViewOfFile(mapping.raw(), FILE_MAP_WRITE, 0, 0, len) };
