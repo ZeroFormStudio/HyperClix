@@ -1184,12 +1184,14 @@ impl DeviceCanvas {
                             })
                             .when(session.can_upgrade_p2p() && has_wifi, |row| {
                                 let disabled = session.upgrade_p2p_disabled(has_wifi);
+                                let upgrading = session.is_upgrading();
                                 row.child(
                                     Button::new("dock-upgrade-p2p")
                                         .icon(IconName::Wifi)
                                         .label(lang.text("dashboard.upgradeP2p").to_owned())
                                         .outline()
                                         .small()
+                                        .loading(upgrading)
                                         .disabled(disabled)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.store
@@ -1507,7 +1509,7 @@ impl DeviceCanvas {
         let title: String;
         let subtitle: String;
         let device_type: u32;
-        let mut upgrade_sid: Option<(String, bool)> = None;
+        let mut upgrade_sid: Option<(String, bool, bool)> = None;
         let mut disconnect_sid: Option<String> = None;
 
         match target {
@@ -1596,6 +1598,7 @@ impl DeviceCanvas {
                     upgrade_sid = Some((
                         sum.session_id.clone(),
                         session.upgrade_p2p_disabled(has_wifi),
+                        session.is_upgrading(),
                     ));
                 }
                 disconnect_sid = Some(sum.session_id.clone());
@@ -1738,13 +1741,14 @@ impl DeviceCanvas {
                             h_flex()
                                 .justify_end()
                                 .gap_2()
-                                .when_some(upgrade_sid, |row, (sid, disabled)| {
+                                .when_some(upgrade_sid, |row, (sid, disabled, upgrading)| {
                                     row.child(
                                         Button::new("status-modal-upgrade")
                                             .icon(IconName::Wifi)
                                             .label(lang.text("dashboard.upgradeP2p").to_owned())
                                             .outline()
                                             .small()
+                                            .loading(upgrading)
                                             .disabled(disabled)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.store

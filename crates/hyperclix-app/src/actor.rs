@@ -313,6 +313,7 @@ enum InternalEvent {
         lan: Vec<LanEndpoint>,
         ble: Vec<BleDevice>,
     },
+    UpgradeFinished(Result<()>),
 }
 
 /// Single Tokio background actor owning `AppState` and pushing signals into GPUI.
@@ -405,6 +406,13 @@ pub async fn run_actor(
                                 }
                             }
                         }
+                    }
+                    InternalEvent::UpgradeFinished(res) => {
+                        if let Err(err) = res {
+                            let _ = signals
+                                .try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                        }
+                        emit(&app);
                     }
                 }
             }
@@ -563,12 +571,20 @@ pub async fn run_actor(
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, message));
                         }
                     }
-                    UiCommand::UpgradeP2p(session_id) => {
-                        if let Err(err) = app.upgrade(&session_id).await {
-                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                    UiCommand::UpgradeP2p(session_id) => match app.prepare_upgrade(&session_id) {
+                        Ok(session) => {
+                            let tx = int_tx.clone();
+                            tokio::spawn(async move {
+                                let res = session.upgrade_to_p2p().await;
+                                let _ = tx.send(InternalEvent::UpgradeFinished(res));
+                            });
                         }
-                        emit(&app);
-                    }
+                        Err(err) => {
+                            let _ = signals
+                                .try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                            emit(&app);
+                        }
+                    },
                     UiCommand::Disconnect(session_id) => {
                         if let Err(err) = app.disconnect(&session_id).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));

@@ -559,7 +559,7 @@ impl AppState {
             .await
     }
 
-    pub async fn upgrade(&self, id: &str) -> Result<()> {
+    pub fn prepare_upgrade(&self, id: &str) -> Result<Session> {
         let conn = self.connection(id)?;
         ensure!(
             conn.wifi_adapter_id.is_some(),
@@ -569,7 +569,11 @@ impl AppState {
             conn.wifi_adapter_id == self.config.wifi_adapter_id,
             "Wi-Fi Direct adapter changed, reconnect before upgrading"
         );
-        conn.session()?.upgrade_to_p2p().await
+        conn.session().cloned()
+    }
+
+    pub async fn upgrade(&self, id: &str) -> Result<()> {
+        self.prepare_upgrade(id)?.upgrade_to_p2p().await
     }
 
     pub async fn disconnect(&mut self, id: &str) -> Result<()> {
