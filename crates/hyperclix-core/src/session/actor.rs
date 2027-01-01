@@ -555,7 +555,7 @@ impl SessionActor {
                     self.send_auth(full, Some(1), notify)?;
                 }
             }
-            LogicalBody::Auth(ex) => self.handle_auth(full, ex).await?,
+            LogicalBody::Auth(ex) => self.handle_auth_or_fail(full, ex).await?,
             LogicalBody::ServiceRequest {
                 request,
                 upgrade_query,
@@ -614,6 +614,31 @@ impl SessionActor {
                 }
             }
             _ => {}
+        }
+        Ok(())
+    }
+
+    async fn handle_auth_or_fail(&mut self, full: u32, exchange: AuthExchange) -> Result<()> {
+        let Err(err) = self.handle_auth(full, exchange).await else {
+            return Ok(());
+        };
+        if self.ready_tx.is_some() && self.networking_full == Some(full) {
+            return Err(err);
+        }
+        let reason = format!("{err:#}");
+        if self
+            .channels
+            .get(full)
+            .is_ok_and(|c| c.upgrade_ctx.is_some())
+        {
+            self.fail_upgrade_channel(full, reason);
+        } else {
+            tracing::warn!(
+                session = %self.shared.id,
+                full,
+                "logical channel auth failed: {reason}"
+            );
+            self.channels.fail(full, &reason);
         }
         Ok(())
     }
@@ -1322,7 +1347,7 @@ impl SessionActor {
             && let Some(raw) = cache
             && let LogicalBody::Auth(ex) = LogicalBody::decode_inner(&raw)?
         {
-            self.handle_auth(full, ex).await?;
+            self.handle_auth_or_fail(full, ex).await?;
         }
         Ok(())
     }
@@ -2225,5 +2250,54 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })
         .await?
+    }
+
+    #[tokio::test]
+    async fn auth_rejection_fails_outbound_channel_immediately() -> Result<()> {
+        use prost::Message as _;
+
+        let (mut actor, _session, _peer) = staged_actor(7, true).await?;
+        actor.ready_tx = None;
+        let (tx, rx) = oneshot::channel();
+        let full = actor.open_outbound(
+            service::RECENT_APPS.into(),
+            service::TRUST_PAIR,
+            Vec::new(),
+            None,
+            None,
+            Some(LogicalWaiter::Channel(tx)),
+        )?;
+        let (auth, _) = PeerAuth::start_client();
+        actor.channels.get_mut(full)?.phase = LogicalPhase::Authing(Box::new(auth));
+
+        let reject = hyperclix_proto::wire::auth::AuthEnvelope {
+            family: Some(2),
+            subkind: Some(1),
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let env = LogicalEnvelope {
+            local: 128,
+            remote: actor.channels.get(full)?.local,
+            full,
+            encrypted: false,
+            body: LogicalBody::Auth(AuthExchange {
+                kind: Some(1),
+                payload: Some(reject),
+            })
+            .encode_inner(),
+        };
+        actor.handle_logical(env, FrameSource::Primary).await?;
+
+        let Err(err) = rx.await? else {
+            bail!("auth rejection must fail channel waiter immediately");
+        };
+        assert!(
+            err.to_string()
+                .contains("peer rejected account authentication"),
+            "unexpected error: {err:#}"
+        );
+        assert!(actor.channels.get(full).is_err());
+        Ok(())
     }
 }
