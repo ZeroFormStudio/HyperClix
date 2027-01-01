@@ -23,9 +23,9 @@ use hyperclix_proto::{
             CMD_SET_MIRROR_KEY, CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE,
             CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION, CMD_SET_POSITION_ACK, CMD_SET_VOLUME,
             CMD_SET_VOLUME_ACK, ControlFrame, EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN,
-            MOBILE_AUDIO_MODE, PlaybackAction, STATE_IDLE, STATE_PAUSED, STATE_PLAYING,
-            encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame, encode_kv_u8,
-            scalar_ack,
+            MOBILE_AUDIO_MODE, PlaybackAction, SPEAKER_AUDIO_MODE, STATE_IDLE, STATE_PAUSED,
+            STATE_PLAYING, encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame,
+            encode_kv_u8, scalar_ack,
         },
         audio_handoff::{
             AudioDiscoveryIdentity, AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget,
@@ -42,7 +42,11 @@ use rand::RngCore;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex as StdMutex, Weak},
+    sync::{
+        Arc, Mutex as StdMutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
@@ -264,6 +268,9 @@ impl Drop for RegistrationGuard {
     }
 }
 
+/// Control connection liveness window (phone heartbeats every 5s; 3 missed heartbeats = stale).
+const PRIMARY_CONTROL_STALE: Duration = Duration::from_secs(15);
+
 /// Active per-session audio handoff receiver controller.
 #[derive(Clone)]
 pub struct AudioHandoffController {
@@ -277,6 +284,8 @@ struct ControllerInner {
     state: watch::Sender<Option<AudioHandoffSnapshot>>,
     media_tx: Option<mpsc::Sender<AudioHandoffRequest>>,
     controls: StdMutex<Option<mpsc::Sender<PlaybackAction>>>,
+    primary_control: StdMutex<Option<(u64, Instant)>>,
+    next_conn_id: AtomicU64,
     mdns_stop: watch::Sender<bool>,
     prefetched_key: StdMutex<Option<MirrorKey>>,
     _registrations: StdMutex<Vec<RegistrationGuard>>,
@@ -380,6 +389,8 @@ impl AudioHandoffController {
             state,
             media_tx,
             controls: StdMutex::new(None),
+            primary_control: StdMutex::new(None),
+            next_conn_id: AtomicU64::new(0),
             mdns_stop,
             prefetched_key: StdMutex::new(None),
             _registrations: StdMutex::new(registrations),
@@ -521,6 +532,51 @@ impl AudioHandoffController {
 }
 
 impl ControllerInner {
+    fn claim_primary_control(&self, conn_id: u64) -> bool {
+        let now = Instant::now();
+        let mut slot = self
+            .primary_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            Some((owner, _)) if owner == conn_id => {
+                *slot = Some((conn_id, now));
+                true
+            }
+            Some((_, last_rx)) if now.duration_since(last_rx) < PRIMARY_CONTROL_STALE => false,
+            _ => {
+                *slot = Some((conn_id, now));
+                true
+            }
+        }
+    }
+
+    fn touch_primary_control(&self, conn_id: u64) {
+        let mut slot = self
+            .primary_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, last_rx)) = slot.as_mut()
+            && *owner == conn_id
+        {
+            *last_rx = Instant::now();
+        }
+    }
+
+    fn release_primary_control(&self, conn_id: u64) {
+        let mut slot = self
+            .primary_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if matches!(*slot, Some((owner, _)) if owner == conn_id) {
+            *slot = None;
+            drop(slot);
+            if self.phase() == AudioHandoffPhase::Connected {
+                update_snapshot(self, |snap| snap.phase = AudioHandoffPhase::Standby);
+            }
+        }
+    }
+
     fn phase(&self) -> AudioHandoffPhase {
         self.state
             .borrow()
@@ -647,7 +703,9 @@ async fn run_control_dispatch(
         };
         let _ = socket.set_nodelay(true);
         let (reader, writer) = socket.into_split();
+        let conn_id = inner.next_conn_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut ctrl = ControlSession::new(
+            conn_id,
             writer,
             local_ip,
             local_addr.port(),
@@ -656,19 +714,21 @@ async fn run_control_dispatch(
             bind_target.clone(),
         );
         connections.push(async move {
-            tracing::info!(%peer_addr, local_port = local_addr.port(), "audio handoff control connected");
+            tracing::info!(%peer_addr, local_port = local_addr.port(), conn_id, "audio handoff control connected");
             if inner.phase() == AudioHandoffPhase::Standby {
                 update_snapshot(&inner, |snap| snap.phase = AudioHandoffPhase::Connected);
             }
             if let Err(err) = serve_control_connection(&mut ctrl, reader, &inner).await {
-                tracing::info!(%peer_addr, "audio handoff control session ended: {err:#}");
+                tracing::info!(%peer_addr, conn_id, "audio handoff control session ended: {err:#}");
             }
             ctrl.finish_stream(&inner);
+            inner.release_primary_control(conn_id);
         });
     }
 }
 
 struct ControlSession {
+    conn_id: u64,
     writer: OwnedWriteHalf,
     local_ip: Ipv4Addr,
     bind_target: NetBindTarget,
@@ -686,6 +746,7 @@ struct ControlSession {
 
 impl ControlSession {
     fn new(
+        conn_id: u64,
         writer: OwnedWriteHalf,
         local_ip: Ipv4Addr,
         local_port: u16,
@@ -697,6 +758,7 @@ impl ControlSession {
         let mut rnd = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rnd);
         Self {
+            conn_id,
             writer,
             local_ip,
             bind_target,
@@ -821,8 +883,13 @@ async fn serve_control_connection(
         let maybe_frame = loop {
             tokio::select! {
                 action = async { ctrl.controls.as_mut().unwrap().recv().await }, if ctrl.controls.is_some() => {
-                    let Some(action) = action else { return Ok(()) };
-                    ctrl.send_control(inner, action).await?;
+                    if let Some(action) = action {
+                        ctrl.send_control(inner, action).await?;
+                    } else {
+                        ctrl.controls = None;
+                        ctrl.pcm = None;
+                        ctrl.notify(&encode_kv_u8("state", STATE_IDLE)).await?;
+                    }
                 }
                 pcm = async { ctrl.pcm.as_mut().unwrap().recv().await }, if ctrl.pcm.is_some() => {
                     if let Some(buffer_us) = pcm && ctrl.is_active() {
@@ -844,6 +911,7 @@ async fn serve_control_connection(
         let Some(frame) = maybe_frame else {
             break;
         };
+        inner.touch_primary_control(ctrl.conn_id);
 
         // Always decrypt SafetyData v1 frames so the chained CBC IV never desynchronizes.
         let payload = if is_safety_frame(&frame.payload) {
@@ -855,6 +923,19 @@ async fn serve_control_connection(
         } else {
             frame.payload
         };
+
+        if matches!(
+            frame.command,
+            CMD_GET_VERSION | CMD_AUTH_ACK | CMD_SAFETY_INFO | CMD_GET_DEVICE_INFO
+        ) && !inner.claim_primary_control(ctrl.conn_id)
+        {
+            tracing::info!(
+                conn_id = ctrl.conn_id,
+                cmd = format_args!("{:#06x}", frame.command),
+                "closing duplicate audio handoff control connection while primary is active"
+            );
+            break;
+        }
 
         handle_command(ctrl, inner, frame.command, frame.sequence, &payload).await?;
     }
@@ -931,7 +1012,12 @@ async fn handle_command(
             ctrl.send_auto(CMD_SET_DEVICE_INFO_ACK, seq, &[]).await?;
         }
         CMD_GET_MIRROR_MODE => {
-            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &scalar_ack(MOBILE_AUDIO_MODE))
+            let mode = if ctrl.is_active() {
+                MOBILE_AUDIO_MODE
+            } else {
+                SPEAKER_AUDIO_MODE
+            };
+            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &scalar_ack(mode))
                 .await?;
         }
         CMD_GET_VOLUME => {
@@ -1243,7 +1329,7 @@ mod tests {
                 &phone_tx.encrypt(&[]),
             ))
             .await?;
-        expect(CMD_GET_MIRROR_MODE_ACK, 11, &[0, 0, 0, 0, 1]).await?;
+        expect(CMD_GET_MIRROR_MODE_ACK, 11, &[0, 0, 0, 0, 2]).await?;
 
         // 6: SetMirrorKey + Open -> media layer receives AudioHandoffRequest::Start
         let mk = br#"{"wlan0ip":"127.0.0.1","authKey":"1111222233334444","streamKey":"aaaabbbbccccdddd","streamIV":"0000111122223333"}"#;
@@ -1324,6 +1410,25 @@ mod tests {
         assert_eq!(controller.current().unwrap().metadata.title, "First");
         assert_eq!(controller.current().unwrap().volume, 65);
 
+        // A second device-control handshake from a stale cached entry must close cleanly
+        // without disrupting the active primary connection or playback stream.
+        let mut dup = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        assert_eq!(
+            read_control_frame(&mut dup).await?.unwrap().command,
+            CMD_DEVICE_ID
+        );
+        dup.write_all(&encode_frame(CMD_GET_VERSION, 1, b"3.2.6051414\0"))
+            .await?;
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut dup))
+                .await??
+                .is_none()
+        );
+        assert_eq!(
+            controller.current().unwrap().phase,
+            AudioHandoffPhase::Playing
+        );
+
         // A player connection can publish the next track without taking over the stream.
         let mut player = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
         assert_eq!(
@@ -1376,6 +1481,8 @@ mod tests {
         );
         send(CMD_GET_STATE, 19, &[]).await?;
         expect(CMD_GET_STATE_ACK, 19, &[0, 0, 0, 0, 3]).await?;
+        send(CMD_GET_MIRROR_MODE, 22, &[]).await?;
+        expect(CMD_GET_MIRROR_MODE_ACK, 22, &[0, 0, 0, 0, 1]).await?;
 
         // Media EOF without a control CLOSE must hide the controls, even when paused.
         let mut state = controller.inner.state.subscribe();
@@ -1403,6 +1510,47 @@ mod tests {
             controller.current().unwrap().phase,
             AudioHandoffPhase::Standby
         );
+
+        // Local stop_playback keeps the control channel alive and notifies idle state.
+        send(CMD_OPEN, 23, b"wfd://127.0.0.1:7236?mirrorMode=1\0").await?;
+        expect(CMD_OPEN_ACK, 23, &[0; 5]).await?;
+        expect(CMD_NOTIFY, 20, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        controller.stop_playback();
+        expect(CMD_NOTIFY, 21, b"\x05state\x03\x00").await?;
+        assert_eq!(
+            controller.current().unwrap().phase,
+            AudioHandoffPhase::Standby
+        );
+
+        // After the primary control socket disconnects, a fresh handshake succeeds immediately.
+        drop(phone);
+        drop(incoming);
+        for _ in 0..50 {
+            if controller
+                .inner
+                .primary_control
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut reconnect = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        assert_eq!(
+            read_control_frame(&mut reconnect).await?.unwrap().command,
+            CMD_DEVICE_ID
+        );
+        reconnect
+            .write_all(&encode_frame(CMD_GET_VERSION, 1, b"3.2.6051414\0"))
+            .await?;
+        let ack = tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut reconnect))
+            .await??
+            .context("reconnected control channel closed unexpectedly")?;
+        assert_eq!(ack.command, CMD_GET_VERSION_ACK);
+        drop(reconnect);
+
         controller.stop().await;
         session.close().await
     }
