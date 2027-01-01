@@ -1,7 +1,10 @@
 //! Pure-Rust AES-128-ECB + PKCS#7 and MPEG-TS/RTP framing for 16 kHz mono call audio.
 use crate::media::{
     CALL_AUDIO_FRAME_BYTES, CALL_AUDIO_RATE,
-    wfd::stream::{TS_PACKET_LEN, TS_SYNC, feed_ts_packets, parse_ts_packet},
+    wfd::{
+        pcm::{PcmFormat, PcmStream, STREAM_TYPE_RAW_PCM, encode_pcm_unit},
+        stream::{TS_PACKET_LEN, TS_SYNC, feed_ts_packets, parse_ts_packet},
+    },
 };
 use aes::{
     Aes128,
@@ -9,18 +12,15 @@ use aes::{
 };
 use anyhow::{Result, ensure};
 
-const CALL_CHANNELS: u8 = 1;
-const CALL_BITS_PER_SAMPLE: u8 = 16;
-
-const PCM_SYNC: u8 = 0xFF;
-const PCM_FLAG_FORMAT: u8 = 0x01;
-const PCM_FLAG_FRAME: u8 = 0x02;
-const PCM_FLAG_EXTRA: u8 = 0x04;
+const CALL_FORMAT: PcmFormat = PcmFormat {
+    channels: 1,
+    bits: 16,
+    rate: CALL_AUDIO_RATE,
+};
 
 const PID_PAT: u16 = 0x0000;
 const PID_PMT: u16 = 0x0100;
 const PID_AUDIO: u16 = 0x1100;
-const STREAM_TYPE_RAW_PCM: u8 = 0x83;
 const PES_STREAM_ID_PRIVATE1: u8 = 0xBD;
 const RTP_PT_MP2T: u8 = 33;
 
@@ -61,78 +61,6 @@ pub(crate) fn aes_ecb_decrypt(ciphertext: &[u8], key: &[u8; 16]) -> Result<Vec<u
     Ok(out)
 }
 
-fn encode_pcm_unit(
-    payload: &[u8],
-    pts_us: u64,
-    include_format: bool,
-    sample_rate: u32,
-    channels: u8,
-    bits_per_sample: u8,
-) -> Vec<u8> {
-    let flags = PCM_FLAG_FRAME | if include_format { PCM_FLAG_FORMAT } else { 0 };
-    let header_len = 2 + if include_format { 14 } else { 0 } + 16;
-    let mut out = Vec::with_capacity(header_len + payload.len());
-    out.push(PCM_SYNC);
-    out.push(flags);
-    if include_format {
-        let samples_per_frame = (CALL_AUDIO_FRAME_BYTES
-            / ((channels as usize) * (bits_per_sample as usize / 8)).max(1))
-            as u32;
-        out.extend_from_slice(&14u32.to_be_bytes());
-        out.push(channels);
-        out.push(bits_per_sample);
-        out.extend_from_slice(&sample_rate.to_be_bytes());
-        out.extend_from_slice(&samples_per_frame.to_be_bytes());
-    }
-    out.extend_from_slice(&16u32.to_be_bytes());
-    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
-    out.extend_from_slice(&pts_us.to_be_bytes());
-    out.extend_from_slice(payload);
-    out
-}
-
-fn decode_pcm_unit(buf: &[u8]) -> Result<Option<(Vec<u8>, usize)>> {
-    if buf.len() < 18 || buf[0] != PCM_SYNC {
-        return Ok(None);
-    }
-    let flags = buf[1];
-    let mut off = 2usize;
-    if flags & PCM_FLAG_FORMAT != 0 {
-        if buf.len() < off + 14 {
-            return Ok(None);
-        }
-        let fmt_len = u32::from_be_bytes(buf[off..off + 4].try_into()?) as usize;
-        ensure!(fmt_len >= 14, "invalid PCM format header length {fmt_len}");
-        off += fmt_len;
-    }
-    ensure!(flags & PCM_FLAG_FRAME != 0, "PCM unit missing frame header");
-    if buf.len() < off + 16 {
-        return Ok(None);
-    }
-    let frame_len = u32::from_be_bytes(buf[off..off + 4].try_into()?) as usize;
-    ensure!(
-        frame_len >= 16,
-        "invalid PCM frame header length {frame_len}"
-    );
-    let data_len = u32::from_be_bytes(buf[off + 4..off + 8].try_into()?) as usize;
-    off += frame_len;
-    if flags & PCM_FLAG_EXTRA != 0 {
-        if buf.len() < off + 4 {
-            return Ok(None);
-        }
-        let extra_len = u32::from_be_bytes(buf[off..off + 4].try_into()?) as usize;
-        ensure!(
-            extra_len >= 4,
-            "invalid PCM extra header length {extra_len}"
-        );
-        off += extra_len;
-    }
-    if buf.len() < off + data_len {
-        return Ok(None);
-    }
-    Ok(Some((buf[off..off + data_len].to_vec(), off + data_len)))
-}
-
 /// Minimal single-track MPEG-TS + RTP/MP2T muxer for `audio/raw` (`stream_type = 0x83`).
 pub(crate) struct AudioTsMuxer {
     pat_cc: u8,
@@ -161,10 +89,8 @@ impl AudioTsMuxer {
         let unit = encode_pcm_unit(
             encrypted_pcm,
             pts_us,
-            include_format,
-            CALL_AUDIO_RATE,
-            CALL_CHANNELS,
-            CALL_BITS_PER_SAMPLE,
+            include_format.then_some(CALL_FORMAT),
+            (CALL_AUDIO_FRAME_BYTES / size_of::<i16>()) as u32,
         );
         let mut ts_packets = Vec::with_capacity(8);
         if include_format {
@@ -204,7 +130,7 @@ pub(crate) struct AudioTsDemuxer {
     audio_pid: u16,
     pending_ts: Vec<u8>,
     pes_buf: Vec<u8>,
-    es_buf: Vec<u8>,
+    pcm: PcmStream,
 }
 
 impl Default for AudioTsDemuxer {
@@ -213,7 +139,7 @@ impl Default for AudioTsDemuxer {
             audio_pid: PID_AUDIO,
             pending_ts: Vec::new(),
             pes_buf: Vec::new(),
-            es_buf: Vec::new(),
+            pcm: PcmStream::default(),
         }
     }
 }
@@ -223,7 +149,7 @@ impl AudioTsDemuxer {
         let mut out = Vec::new();
         let audio_pid = &mut self.audio_pid;
         let pes_buf = &mut self.pes_buf;
-        let es_buf = &mut self.es_buf;
+        let pcm = &mut self.pcm;
 
         feed_ts_packets(&mut self.pending_ts, payload, |packet| {
             let Ok(Some(ts)) = parse_ts_packet(packet) else {
@@ -239,7 +165,7 @@ impl AudioTsDemuxer {
                 return;
             }
             if ts.pusi {
-                flush_pes(pes_buf, es_buf, &mut out);
+                flush_pes(pes_buf, pcm, &mut out);
             }
             if pes_buf.len() + ts.payload.len() <= 64 * 1024 {
                 pes_buf.extend_from_slice(ts.payload);
@@ -249,14 +175,14 @@ impl AudioTsDemuxer {
             if let Some(expected) = complete_pes_len(pes_buf)
                 && pes_buf.len() >= expected
             {
-                flush_pes(pes_buf, es_buf, &mut out);
+                flush_pes(pes_buf, pcm, &mut out);
             }
         });
         out
     }
 }
 
-fn flush_pes(pes_buf: &mut Vec<u8>, es_buf: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
+fn flush_pes(pes_buf: &mut Vec<u8>, pcm: &mut PcmStream, out: &mut Vec<Vec<u8>>) {
     if pes_buf.len() >= 9
         && pes_buf[..3] == [0, 0, 1]
         && (pes_buf[3] == PES_STREAM_ID_PRIVATE1 || (0xC0..=0xDF).contains(&pes_buf[3]))
@@ -269,37 +195,12 @@ fn flush_pes(pes_buf: &mut Vec<u8>, es_buf: &mut Vec<u8>, out: &mut Vec<Vec<u8>>
             pes_buf.len()
         };
         if hdr_end < end {
-            es_buf.extend_from_slice(&pes_buf[hdr_end..end]);
-            drain_es(es_buf, out);
+            pcm.feed(&pes_buf[hdr_end..end], |_, payload| {
+                out.push(payload.to_vec())
+            });
         }
     }
     pes_buf.clear();
-}
-
-fn drain_es(es_buf: &mut Vec<u8>, out: &mut Vec<Vec<u8>>) {
-    while !es_buf.is_empty() {
-        if es_buf[0] != PCM_SYNC {
-            if let Some(pos) = es_buf.iter().position(|&b| b == PCM_SYNC) {
-                es_buf.drain(..pos);
-            } else {
-                es_buf.clear();
-            }
-            continue;
-        }
-        match decode_pcm_unit(es_buf) {
-            Ok(Some((frame, consumed))) => {
-                es_buf.drain(..consumed);
-                out.push(frame);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                es_buf.drain(..1);
-            }
-        }
-    }
-    if es_buf.len() > 64 * 1024 {
-        es_buf.clear();
-    }
 }
 
 fn complete_pes_len(pes: &[u8]) -> Option<usize> {

@@ -1,5 +1,5 @@
 //! Linux PipeWire audio I/O: stereo media playback and mono duplex voice call streams.
-use super::{MicFrames, SharedRing};
+use super::{MEDIA_FRAME_BYTES, MicFrames, SharedRing};
 use anyhow::{Context, Result, anyhow};
 use pipewire as pw;
 use pw::{
@@ -25,7 +25,6 @@ use std::{
 use tokio::sync::oneshot;
 
 const MEDIA_CHANNELS: u32 = 2;
-const MEDIA_FRAME_BYTES: usize = 4; // stereo S16LE
 const CALL_CHANNELS: u32 = 1;
 
 static PW_NODE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -226,7 +225,11 @@ where
 
 fn build_pcm_format_pod(rate: u32, channels: u32) -> Result<Vec<u8>> {
     let mut info = AudioInfoRaw::new();
-    info.set_format(AudioFormat::S16LE);
+    info.set_format(if channels == MEDIA_CHANNELS {
+        AudioFormat::F32LE
+    } else {
+        AudioFormat::S16LE
+    });
     info.set_rate(rate);
     info.set_channels(channels);
     let mut pos = [0u32; pw::spa::sys::SPA_AUDIO_MAX_CHANNELS as usize];
@@ -252,7 +255,6 @@ fn build_pcm_format_pod(rate: u32, channels: u32) -> Result<Vec<u8>> {
 impl DeviceStream {
     pub(super) fn media(sample_rate: u32, ring: SharedRing) -> Result<Self> {
         let frames_20ms = (sample_rate / 50).max(1) as usize;
-        let chunk_samples = frames_20ms * MEDIA_CHANNELS as usize;
         Self::spawn_sync(
             StreamSpec {
                 thread_name: "hyperclix-media-out",
@@ -270,17 +272,17 @@ impl DeviceStream {
                     return;
                 };
                 let requested = buffer.requested() as usize;
-                let max_samples = if requested > 0 {
-                    requested.saturating_mul(MEDIA_CHANNELS as usize)
+                let max_frames = if requested > 0 {
+                    requested
                 } else {
-                    chunk_samples
+                    frames_20ms
                 };
                 let Some(data) = buffer.datas_mut().first_mut() else {
                     return;
                 };
                 let written = if let Some(dst) = data.data() {
                     let mut ring = ring.lock().unwrap_or_else(|e| e.into_inner());
-                    ring.drain_into_bytes(dst, max_samples)
+                    ring.drain_into_bytes(dst, max_frames)
                 } else {
                     0
                 };

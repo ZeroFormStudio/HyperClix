@@ -206,7 +206,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 
 ### Windows audio and camera
 
-Each WASAPI endpoint runs in its own COM MTA thread. Screen mirroring plays 48 kHz stereo on the default multimedia endpoint. Calls use the default communications endpoints for 16 kHz mono playback and capture. Both platforms share the PCM ring, mute control and microphone framing.
+Each WASAPI endpoint runs in its own COM MTA thread. Mirroring offers 48 kHz LPCM and AAC. The player decodes private MPEG-TS audio (type `0x83`) directly and resamples compressed audio via FFmpeg. Both paths use interleaved 48 kHz stereo f32 for gain, buffering and playback through PipeWire or WASAPI. Calls use the default communications endpoints for 16 kHz mono playback and capture. Both platforms share the PCM ring, mute control and microphone framing.
 
 On Windows 11, HyperClix creates a [session camera](https://learn.microsoft.com/en-us/windows/win32/api/mfvirtualcamera/nf-mfvirtualcamera-mfcreatevirtualcamera) for the current user and removes it when the stream ends. The [Windows Camera Frame Server](https://learn.microsoft.com/en-us/windows-hardware/drivers/stream/frame-server-custom-media-source) loads a small COM media source DLL built from the same app package. The decoder publishes the latest NV12 frame in a per-camera memory mapping shared with the system service. Windows 10 and systems without the registered DLL retain phone camera preview with the virtual camera switch disabled.
 

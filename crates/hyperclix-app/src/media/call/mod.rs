@@ -1,5 +1,5 @@
 //! Bidirectional 16 kHz mono WFD RTSP/RTP + AES-128-ECB call audio wired to `sys::audio`.
-mod codec;
+pub(super) mod codec;
 
 use self::codec::{AudioTsDemuxer, AudioTsMuxer, aes_ecb_decrypt, aes_ecb_encrypt};
 use crate::{

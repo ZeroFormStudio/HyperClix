@@ -3238,6 +3238,7 @@ dependencies = [
  "async-channel",
  "auto-launch",
  "base64 0.22.1",
+ "bytemuck",
  "ffmpeg-next",
  "futures-util",
  "gpui",

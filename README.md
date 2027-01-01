@@ -25,7 +25,7 @@ HyperClix v2 is rewritten from scratch in **Rust** as a single-process native de
 | :--- | :--- | :---: | :---: |
 | **Device discovery & auth** | Scan a QR code to sign in with the same Xiaomi account (CN / Global / EEA / RU / IN / US). Discover devices over LAN (mDNS) or pairing-free BLE, and auto-reconnect at startup. | ✅ | ✅ |
 | **Concurrent Wi-Fi Direct** | Upgrade from BLE or LAN to a direct link without dropping your existing Wi-Fi connection (sandboxed `hyperclix-p2pd` GC on Linux; native WinRT Autonomous GO on Windows). | ✅ | ✅ |
-| **Screen mirroring & app windows** | Control your phone with mouse, keyboard, and CJK IME, drag files into the mirrored screen, open standalone app windows alongside the main screen, and remember per-app window sizes. | ✅ | ✅ Video *(audio WIP)* |
+| **Screen mirroring & app windows** | Control your phone with mouse, keyboard, and CJK IME, drag files into the mirrored screen, open standalone app windows alongside the main screen, and remember per-app window sizes. | ✅ | ✅ |
 | **MiShare file transfer** | Drag files into HyperClix to send them to your phone, or send files from the phone's share menu. Open received files or their folder directly from desktop notifications. | ✅ | ✅ |
 | **Cross-device clipboard** | Sync text, HTML, images, and files in both directions. Toggle sync per device, send text manually, or copy and resend items from session history. | ✅ *(Wayland auto; X11 manual)* | ✅ |
 | **App Relay** | Continue using a phone app in a standalone window, open a phone web page in your desktop browser, or pick up a document in a local office app. | ✅ | ✅ |
@@ -179,6 +179,8 @@ cargo build --locked --release -p hyperclix-app
 2. Choose your Xiaomi account region. On your phone, open **Settings → Xiaomi Account → Scan** and scan the QR code displayed on your computer, then finish the environment check.
 3. Make sure your computer and phone are on the same local network (or within Bluetooth range). In **Overview**, click **Scan**, select your phone, and connect.
 4. Click **Start Mirroring** to control the phone screen, or open standalone apps from **Screen & Apps**.
+
+Mirroring offers lossless 48 kHz LPCM and AAC. Your phone selects the codec. Set `HYPERCLIX_MIRROR_LPCM=0` before launching HyperClix to request AAC only.
 
 If scanning does not find your phone, check the selected adapter under **Overview → Network options** or **Settings**. Disconnect all devices before switching network adapters.
 

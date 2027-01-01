@@ -25,6 +25,7 @@ anyhow = "1"
 auto-launch = "0.6"
 base64 = "0.22"
 bytes = "1"
+bytemuck = "1"
 cc = "1"
 crc32fast = "1"
 der = { version = "0.8", features = ["pem", "std", "oid", "flagset"] }

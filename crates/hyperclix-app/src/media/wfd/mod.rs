@@ -1,4 +1,5 @@
 //! In-process WFD RTSP/RTP receiver and bounded in-memory byte queue feeding FFmpeg directly.
+pub(crate) mod pcm;
 pub(crate) mod rtsp;
 pub(crate) mod stream;
 

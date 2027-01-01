@@ -14,6 +14,7 @@ use windows::{
             IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator, WAVE_FORMAT_PCM,
             WAVEFORMATEX, eCapture, eCommunications, eMultimedia, eRender,
         },
+        Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT,
         System::{
             Com::{CLSCTX_ALL, CoCreateInstance},
             Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
@@ -83,18 +84,19 @@ fn run(
     ready: &mut Option<oneshot::Sender<Result<DeviceStream>>>,
 ) -> Result<()> {
     let _com = ComGuard::enter_mta()?;
-    let (flow, role, channels) = match endpoint {
-        Endpoint::Mirror(_) => (eRender, eMultimedia, 2),
-        Endpoint::Speaker(_) => (eRender, eCommunications, 1),
-        Endpoint::Microphone(_) => (eCapture, eCommunications, 1),
+    let (flow, role, channels, tag, bits) = match endpoint {
+        Endpoint::Mirror(_) => (eRender, eMultimedia, 2, WAVE_FORMAT_IEEE_FLOAT, 32),
+        Endpoint::Speaker(_) => (eRender, eCommunications, 1, WAVE_FORMAT_PCM, 16),
+        Endpoint::Microphone(_) => (eCapture, eCommunications, 1, WAVE_FORMAT_PCM, 16),
     };
+    let frame_bytes = channels * (bits / 8);
     let format = WAVEFORMATEX {
-        wFormatTag: WAVE_FORMAT_PCM as u16,
+        wFormatTag: tag as u16,
         nChannels: channels,
         nSamplesPerSec: rate,
-        nAvgBytesPerSec: rate * u32::from(channels) * 2,
-        nBlockAlign: channels * 2,
-        wBitsPerSample: 16,
+        nAvgBytesPerSec: rate * u32::from(frame_bytes),
+        nBlockAlign: frame_bytes,
+        wBitsPerSample: bits,
         cbSize: 0,
     };
     let stop = Arc::new(OwnedHandle::new(unsafe {
@@ -128,13 +130,13 @@ fn run(
             process(&client, &stop, &event, ready, || {
                 let free = capacity.saturating_sub(unsafe { client.GetCurrentPadding()? });
                 if free > 0 {
-                    let samples = free as usize * usize::from(channels);
+                    let bytes = free as usize * usize::from(frame_bytes);
                     let buf = unsafe { render.GetBuffer(free)? };
                     // GetBuffer grants exclusive write access to exactly 'free' interleaved frames.
-                    let dst = unsafe { std::slice::from_raw_parts_mut(buf, samples * 2) };
+                    let dst = unsafe { std::slice::from_raw_parts_mut(buf, bytes) };
                     ring.lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .drain_into_bytes(dst, samples);
+                        .drain_into_bytes(dst, free as usize);
                     unsafe { render.ReleaseBuffer(free, 0)? };
                 }
                 Ok(())
@@ -204,7 +206,7 @@ mod tests {
     async fn wasapi_playback_and_muted_duplex() -> anyhow::Result<()> {
         let media =
             tokio::task::spawn_blocking(|| MediaAudioOut::start(MEDIA_AUDIO_RATE)).await??;
-        media.push_pcm(&[0; 4800]);
+        media.push_pcm(&[0.0; 4800]);
         let speaker = CallAudioOut::start(CALL_AUDIO_RATE, CALL_AUDIO_FRAME_BYTES).await?;
         let (_mic, mut rx) = CallAudioIn::start(
             CALL_AUDIO_RATE,

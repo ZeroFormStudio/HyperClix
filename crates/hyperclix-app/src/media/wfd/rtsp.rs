@@ -114,15 +114,24 @@ fn camera_wfd_video_formats(width: u32, height: u32) -> &'static str {
     }
 }
 
-fn media_capabilities(port: u16, camera: Option<&CameraFeed>) -> BTreeMap<&'static str, String> {
+fn media_capabilities(
+    port: u16,
+    camera: Option<(u32, u32)>,
+    mirror_lpcm: bool,
+) -> BTreeMap<&'static str, String> {
     let video_formats = match camera {
-        Some(feed) => camera_wfd_video_formats(feed.width, feed.height),
+        Some((width, height)) => camera_wfd_video_formats(width, height),
         // CEA bits 5..=8: 720p30/60 and 1080p30/60, native 1080p60 (0x40), H.264 level up to 4.2 (0x1f).
         None => "40 00 03 1f 000001e0 00000000 00000000 00 0000 0000 00 none none",
     };
+    let (audio, audio_v2) = if camera.is_none() && mirror_lpcm {
+        ("LPCM 00000002 00, AAC 00000001 00", "2 2 0 0")
+    } else {
+        ("AAC 00000001 00", "0 2 0 0")
+    };
     let mut caps = BTreeMap::from([
-        ("wfd_audio_codecs", "AAC 00000001 00".to_owned()),
-        ("wfd_audio_codecs_v2", "0 2 0 0".into()),
+        ("wfd_audio_codecs", audio.to_owned()),
+        ("wfd_audio_codecs_v2", audio_v2.into()),
         ("wfd_video_formats", video_formats.into()),
         (
             "wfd_client_rtp_ports",
@@ -183,7 +192,11 @@ impl WfdRtspSink {
         camera: Option<&CameraFeed>,
     ) -> Self {
         Self {
-            caps: media_capabilities(rtp_port, camera),
+            caps: media_capabilities(
+                rtp_port,
+                camera.map(|feed| (feed.width, feed.height)),
+                std::env::var_os("HYPERCLIX_MIRROR_LPCM").is_none_or(|value| value != "0"),
+            ),
             public_methods: "org.wfa.wfd1.0, OPTIONS, GET_PARAMETER, SET_PARAMETER",
             play_range: None,
             rtp_port,
@@ -367,8 +380,14 @@ impl WfdRtspSink {
                     .lines()
                     .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim(), v.trim())))
                     .collect();
-                if let Some(fmt) = values.get("wfd_video_formats") {
-                    tracing::info!(wfd_video_formats = *fmt, "WFD peer selected video format");
+                for field in [
+                    "wfd_video_formats",
+                    "wfd_audio_codecs",
+                    "wfd_audio_codecs_v2",
+                ] {
+                    if let Some(fmt) = values.get(field) {
+                        tracing::info!(field, format = *fmt, "WFD peer selected media format");
+                    }
                 }
                 if let Some(value) = values.get("wfd_presentation_URL")
                     && let Some(url) = value.split_whitespace().next()
@@ -441,11 +460,32 @@ mod tests {
         assert!(camera_wfd_video_formats(1280, 720).starts_with("28 00 03 1f 00000060 "));
         assert!(camera_wfd_video_formats(1920, 1080).starts_with("40 00 03 1f 00000180 "));
         assert!(camera_wfd_video_formats(640, 480).starts_with("00 00 03 1f 00000001 "));
-        let mirror = media_capabilities(5000, None);
+        let mirror = media_capabilities(5000, None, true);
         assert!(
             mirror
                 .get("wfd_video_formats")
                 .is_some_and(|v| v.starts_with("40 00 03 1f 000001e0 "))
+        );
+    }
+
+    #[test]
+    fn only_mirroring_offers_48k_lpcm_with_aac_fallback() {
+        let caps = media_capabilities(5000, None, true);
+        assert_eq!(
+            caps["wfd_audio_codecs"],
+            "LPCM 00000002 00, AAC 00000001 00"
+        );
+        assert_eq!(caps["wfd_audio_codecs_v2"], "2 2 0 0");
+        for caps in [
+            media_capabilities(5000, None, false),
+            media_capabilities(5000, Some((1280, 720)), true),
+        ] {
+            assert_eq!(caps["wfd_audio_codecs"], "AAC 00000001 00");
+            assert_eq!(caps["wfd_audio_codecs_v2"], "0 2 0 0");
+        }
+        assert_eq!(
+            call_audio_capabilities(5000)["wfd_audio_codecs_v2"],
+            "16 0 0 0 16"
         );
     }
 

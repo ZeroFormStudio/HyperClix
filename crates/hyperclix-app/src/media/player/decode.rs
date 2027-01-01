@@ -305,24 +305,14 @@ pub(super) fn decode(
     let parameters = video.parameters();
     let mut video_pipe = VideoPipeline::open(parameters, video_base, options.hw_decode)?;
 
-    let audio_info = if options.audio {
-        input
-            .streams()
-            .best(av::media::Type::Audio)
-            .map(|s| (s.index(), f64::from(s.time_base()), s.parameters()))
+    let mut audio_track = if options.audio {
+        AudioTrack::open(&input, control).unwrap_or_else(|err| {
+            control.audio_failed(format!("audio init failed: {err:#}"));
+            None
+        })
     } else {
         None
     };
-    let mut audio_track =
-        audio_info.as_ref().and_then(|(_, base, params)| {
-            match AudioTrack::open(params.clone(), *base, Arc::clone(control)) {
-                Ok(track) => Some(track),
-                Err(err) => {
-                    control.audio_failed(format!("audio init failed: {err:#}"));
-                    None
-                }
-            }
-        });
 
     let mut seen_discontinuity = control.wfd_discontinuity_epoch();
     let mut recovery_started_at: Option<Instant> = None;
@@ -368,11 +358,8 @@ pub(super) fn decode(
         } else if eof {
             video_pipe.decode_packet(None, options, control, false)?;
         }
-        if (eof
-            || audio_info
-                .as_ref()
-                .is_some_and(|(idx, _, _)| *idx == packet.stream()))
-            && let Some(track) = audio_track.as_mut()
+        if let Some(track) = audio_track.as_mut()
+            && (eof || track.index == packet.stream())
             && let Err(err) = track.decode_packet((!eof).then_some(&packet))
         {
             control.audio_failed(format!("audio decode failed: {err:#}"));
