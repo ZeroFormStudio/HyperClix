@@ -38,6 +38,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 
+const APP_ICON_PATH: &str = "app/icon.svg";
 const APP_ICON_SVG: &[u8] = include_bytes!("../../assets/icons/icon.svg");
 
 /// Composite asset source combining embedded HyperClix icons with all Lucide UI icons.
@@ -45,7 +46,7 @@ struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
-        if path == "app/icon.svg" {
+        if path == APP_ICON_PATH {
             return Ok(Some(Cow::Borrowed(APP_ICON_SVG)));
         }
         AllAssets.load(path)
@@ -53,8 +54,8 @@ impl AssetSource for AppAssets {
 
     fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
         let mut items = AllAssets.list(path)?;
-        if "app/icon.svg".starts_with(path) {
-            items.push("app/icon.svg".into());
+        if APP_ICON_PATH.starts_with(path) {
+            items.push(APP_ICON_PATH.into());
         }
         Ok(items)
     }

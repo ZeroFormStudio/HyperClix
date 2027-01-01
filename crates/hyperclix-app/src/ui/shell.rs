@@ -2,6 +2,7 @@
 use crate::{
     config::ThemePreference,
     ui::{
+        APP_ICON_PATH,
         canvas::DeviceCanvas,
         onboarding::{EulaModal, QrLoginModal, SetupWizard, WizardClosed},
         settings::SettingsPage,
@@ -14,7 +15,7 @@ use crate::{
 use gpui::{
     AnyElement, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ObjectFit,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px, svg,
+    StyledImage as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, Theme, ThemeMode, TitleBar,
@@ -558,7 +559,7 @@ impl Render for MainShell {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .child(svg().path("app/icon.svg").size_4())
+                                .child(img(APP_ICON_PATH).size_5().flex_none())
                                 .child(div().text_sm().font_semibold().child("HyperClix")),
                         )
                         .child(

@@ -1,11 +1,14 @@
 //! System pages: live Logs viewer and About / Update Checker / Licenses / EULA.
 use crate::{
     sys::window::THIRD_PARTY_PLATFORM_NOTICES,
-    ui::store::{AppStore, UiCommand, UpdateStatus},
+    ui::{
+        APP_ICON_PATH,
+        store::{AppStore, UiCommand, UpdateStatus},
+    },
 };
 use gpui::{
     AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, svg,
+    SharedString, Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -413,7 +416,7 @@ impl Render for AboutPage {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(svg().path("app/icon.svg").size_full()),
+                            .child(img(APP_ICON_PATH).size_full()),
                     )
                     .child(
                         v_flex()
