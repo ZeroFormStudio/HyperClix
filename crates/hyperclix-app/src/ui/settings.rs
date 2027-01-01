@@ -524,11 +524,11 @@ impl Render for SettingsPage {
                         cx,
                     ))
                     .child(self.toggle_row(
-                        "set-notify-recv",
-                        lang.text("settings.notifyOnReceive").to_owned(),
+                        "set-notify-transfer",
+                        lang.text("settings.notifyOnTransfer").to_owned(),
                         None,
-                        cfg.notify_on_receive,
-                        |this, v, cx| this.mutate_config(cx, |c| c.notify_on_receive = v),
+                        cfg.notify_on_transfer,
+                        |this, v, cx| this.mutate_config(cx, |c| c.notify_on_transfer = v),
                         cx,
                     )),
             )

@@ -7,7 +7,7 @@ mod shell;
 mod store;
 mod system;
 mod transfers;
-mod util;
+pub(crate) mod util;
 mod viewer;
 mod workspace;
 

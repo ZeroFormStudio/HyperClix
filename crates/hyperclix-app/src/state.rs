@@ -358,6 +358,11 @@ impl AppState {
         if prev_dir != self.config.received_dir || prev_flat != self.config.received_flat {
             self.rearm_idle_receivers();
         }
+        if !self.config.notify_on_transfer
+            && let Some(n) = &mut self.notifications
+        {
+            let _ = n.clear_all_transfers().await;
+        }
         Ok(())
     }
 
@@ -604,6 +609,7 @@ impl AppState {
             }
             if let Some(n) = &mut self.notifications {
                 let _ = n.call(self.config.language, id, None).await;
+                let _ = n.clear_session_transfers(id).await;
             }
             self.stop_unused_monitor();
         }
@@ -906,9 +912,14 @@ impl AppState {
                 }
             }
             Event::Notification(Ok((id, action))) => {
-                if let Some(n) = &mut self.notifications {
+                let cancel = if let Some(n) = &mut self.notifications {
                     n.handle(id, action, |s| self.sessions.get(s)?.calling.clone())
-                        .await?;
+                        .await?
+                } else {
+                    None
+                };
+                if let Some((session_id, task_id)) = cancel {
+                    self.cancel_transfer(&session_id, &task_id);
                 }
             }
             Event::Notification(Err(e)) => {
@@ -967,7 +978,7 @@ impl AppState {
                 event,
             } => {
                 let mut should_rearm = false;
-                let mut completed = None;
+                let mut notify_event: Option<(String, TransferEvent)> = None;
                 {
                     let Some(c) = self.sessions.get_mut(&session_id) else {
                         return Ok(());
@@ -1010,6 +1021,7 @@ impl AppState {
                                 c.is_connected() && c.summary().state != SessionState::Disconnected;
                         }
                         if !suppress_idle_cancel {
+                            notify_event = Some((task_id.clone(), event.clone()));
                             let record = Arc::new(TransferRecord {
                                 session_id: session_id.clone(),
                                 task_id,
@@ -1018,26 +1030,23 @@ impl AppState {
                                 direction,
                                 event,
                             });
-                            self.transfer_history.insert(0, record.clone());
+                            self.transfer_history.insert(0, record);
                             self.transfer_history.truncate(50);
-                            completed = Some(record);
                         }
                     } else if c.transfers.contains_key(&task_id) {
-                        c.transfer_directions.insert(task_id, direction);
+                        c.transfer_directions.insert(task_id.clone(), direction);
+                        notify_event = Some((task_id, event));
                     }
                 }
                 if should_rearm {
                     self.arm_receive(&session_id);
                 }
-                if self.config.notify_on_receive
-                    && let Some(TransferRecord {
-                        direction: TransferDirection::Receive,
-                        event: TransferEvent::Complete(summary),
-                        ..
-                    }) = completed.as_deref()
+                if self.config.notify_on_transfer
+                    && let Some((tid, ev)) = notify_event
                     && let Some(n) = &mut self.notifications
                 {
-                    n.received(self.config.language, summary).await?;
+                    n.transfer(self.config.language, &session_id, &tid, direction, &ev)
+                        .await?;
                 }
             }
             CoreEvent::RelayScreenRequested {

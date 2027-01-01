@@ -63,7 +63,8 @@ pub struct Config {
     pub wifi_adapter_id: Option<String>,
     pub received_dir: String,
     pub received_flat: bool,
-    pub notify_on_receive: bool,
+    #[serde(alias = "notify_on_receive")]
+    pub notify_on_transfer: bool,
     pub eula_accepted: bool,
     pub wizard_completed: bool,
     pub auto_connect: bool,
@@ -90,7 +91,7 @@ impl Default for Config {
             wifi_adapter_id: None,
             received_dir: String::new(),
             received_flat: false,
-            notify_on_receive: true,
+            notify_on_transfer: true,
             eula_accepted: false,
             wizard_completed: false,
             auto_connect: false,
@@ -233,8 +234,14 @@ mod tests {
         let path = dir.join("config.json");
         let mut config = Config::load(&path).await?;
         assert!(
-            config.auto_clipboard && config.auto_relay && config.auto_calling && config.auto_mirror
+            config.auto_clipboard
+                && config.auto_relay
+                && config.auto_calling
+                && config.auto_mirror
+                && config.notify_on_transfer
         );
+        let legacy: Config = serde_json::from_str(r#"{"notify_on_receive":false}"#)?;
+        assert!(!legacy.notify_on_transfer);
         for (lan, wifi) in [
             (None, None),
             (Some("first"), None),

@@ -1,4 +1,5 @@
 use super::instance::Instance;
+use crate::notify::ProgressNotice;
 use anyhow::{Context, Result};
 use futures_util::StreamExt;
 use std::collections::HashMap;
@@ -21,23 +22,82 @@ impl Backend {
 
     pub async fn show(
         &self,
+        replace_id: Option<u32>,
         title: &str,
         body: &str,
         actions: &[&str],
+        timeout: i32,
+    ) -> Result<u32> {
+        let hints = HashMap::<&str, Value<'_>>::new();
+        self.notify(
+            replace_id.unwrap_or(0),
+            title,
+            body,
+            actions,
+            hints,
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn show_progress(
+        &self,
+        replace_id: Option<u32>,
+        notice: &ProgressNotice<'_>,
+        actions: &[&str],
+    ) -> Result<u32> {
+        let detail = match (notice.value_label.is_empty(), notice.status.is_empty()) {
+            (false, false) => format!("{} · {}", notice.value_label, notice.status),
+            (false, true) => notice.value_label.to_owned(),
+            (true, false) => notice.status.to_owned(),
+            (true, true) => String::new(),
+        };
+        let body = if notice.subtitle.is_empty() {
+            detail
+        } else if detail.is_empty() {
+            notice.subtitle.to_owned()
+        } else {
+            format!("{}\n{detail}", notice.subtitle)
+        };
+        let mut hints = HashMap::<&str, Value<'_>>::new();
+        if let Some(ratio) = notice.progress {
+            let pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as i32;
+            hints.insert("value", Value::from(pct));
+        }
+        if replace_id.is_some() {
+            hints.insert("suppress-sound", Value::from(true));
+        }
+        self.notify(
+            replace_id.unwrap_or(0),
+            notice.title,
+            &body,
+            actions,
+            hints,
+            -1,
+        )
+        .await
+    }
+
+    async fn notify(
+        &self,
+        replace_id: u32,
+        title: &str,
+        body: &str,
+        actions: &[&str],
+        hints: HashMap<&str, Value<'_>>,
         timeout: i32,
     ) -> Result<u32> {
         let markup = body
             .replace('&', "&amp;")
             .replace('<', "&lt;")
             .replace('>', "&gt;");
-        let hints = HashMap::<&str, Value<'_>>::new();
         Ok(self
             .proxy
             .call(
                 "Notify",
                 &(
                     "HyperClix",
-                    0u32,
+                    replace_id,
                     "io.hyperclix.App",
                     title,
                     markup,
@@ -170,7 +230,7 @@ mod tests {
 
         let mut backend = Backend::new(&instance).await?;
         let id = backend
-            .show("File", "file & <test>", &["reveal", "Folder"], -1)
+            .show(None, "File", "file & <test>", &["reveal", "Folder"], -1)
             .await?;
         assert_eq!(id, 42);
         desktop
