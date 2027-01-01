@@ -676,8 +676,8 @@ pub fn decode_timer_response(
     Some((i64::try_from(offset).ok()?, i64::try_from(rtt).ok()?))
 }
 
-/// Consistent receiver identity shared across `_lyra-mdns._udp`, `_mi-connect._udp`,
-/// and UDP 5355 `_miplay_lan._tcp` announcements so the phone correlates all three records.
+/// Consistent receiver identity shared across `_mi-connect._udp` and UDP 5355 `_miplay_lan._tcp`
+/// announcements so the phone correlates both records into one receiver entry.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AudioDiscoveryIdentity {
     /// 8-char uppercase hex identifier (matches `mac[2..6]`).
@@ -759,21 +759,6 @@ impl AudioDiscoveryIdentity {
         )
     }
 
-    /// Binary `_lyra-mdns._udp` `AppData` payload for audio receiver discovery.
-    pub fn lyra_app_data(&self, port: u16) -> Vec<u8> {
-        let name_bytes = self.display_name.as_bytes();
-        let mut out = Vec::with_capacity(32 + name_bytes.len());
-        out.extend_from_slice(&[0x00, 0x40, 0x03]);
-        out.extend_from_slice(&self.mac[2..6]);
-        out.extend_from_slice(&[0x00, 0x05, 0x19, 0x24, 0x10, 0x01, 0x03]);
-        out.extend_from_slice(&[0x0A, 0x03, 0x01]);
-        out.extend_from_slice(&port.to_be_bytes());
-        out.extend_from_slice(&[0x01, 0x01, 0x80, 0x02, name_bytes.len() as u8]);
-        out.extend_from_slice(name_bytes);
-        out.extend_from_slice(&[0x25, 0x01, 0x03]);
-        out
-    }
-
     /// TXT key-value pairs for `_mi-connect._udp.local.` (capability descriptor advertises TCP 8899).
     pub fn miconnect_txt(&self) -> Vec<Vec<u8>> {
         [
@@ -801,19 +786,6 @@ impl AudioDiscoveryIdentity {
             self.id_hash,
         )
     }
-}
-
-/// Mask middle two IPv4 octets in the receiver DebugInfo TXT format.
-pub fn encode_debug_ip(ip: Ipv4Addr) -> String {
-    let [a, b, c, d] = ip.octets();
-    let mask = |octet: u8| -> String {
-        octet
-            .to_string()
-            .bytes()
-            .map(|ch| (b'#' + (ch - b'0')) as char)
-            .collect()
-    };
-    format!("{a}.{}.{}.{d}", mask(b), mask(c))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {

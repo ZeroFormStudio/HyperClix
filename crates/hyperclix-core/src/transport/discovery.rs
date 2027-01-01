@@ -117,17 +117,16 @@ pub async fn discover_lan(
     mdns::browse(&adapter, duration, account_filter).await
 }
 
-/// Actively publish audio handoff discovery records (`_lyra-mdns._udp`, `_mi-connect._udp`,
-/// and UDP 5355 `_miplay_lan._tcp`) on the explicitly selected LAN adapter until cancelled.
+/// Actively publish audio handoff discovery records (`_mi-connect._udp` and UDP 5355
+/// `_miplay_lan._tcp`) on the explicitly selected LAN adapter until cancelled.
 pub async fn advertise_audio_lan(
     adapter_id: &str,
     identity: &hyperclix_proto::messages::audio_handoff::AudioDiscoveryIdentity,
-    lyra_port: u16,
     control_port: u16,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let adapter = LanAdapter::resolve(adapter_id).await?;
-    mdns::publish_audio(&adapter, identity, lyra_port, control_port, stop).await
+    mdns::publish_audio(&adapter, identity, control_port, stop).await
 }
 
 pub async fn scan_ble(duration: Duration, account_filter: [u8; 2]) -> Result<Vec<BleDevice>> {
@@ -266,17 +265,6 @@ mod tests {
             id.miconnect_txt()
                 .iter()
                 .any(|r| r == format!("idHash={}", id.id_hash).as_bytes())
-        );
-        let audio_adv = id.lyra_app_data(39880);
-        assert_eq!(
-            parse_app_data(STANDARD.encode(&audio_adv).as_bytes(), None),
-            Some(ParsedAppData {
-                name: "HyperClix PC".into(),
-                port: 39880,
-                device_type: 3,
-                advertising_id: Some("a1b2c3d4".into()),
-                same_account: None,
-            })
         );
     }
 }

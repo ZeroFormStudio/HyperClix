@@ -52,26 +52,20 @@ pub(super) async fn browse(
 pub(super) async fn publish_audio(
     adapter: &LanAdapter,
     identity: &hyperclix_proto::messages::audio_handoff::AudioDiscoveryIdentity,
-    lyra_port: u16,
     control_port: u16,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     use hickory_proto::rr::{
         Record,
         rdata::{A, PTR, SRV, TXT},
     };
-    use hyperclix_proto::messages::audio_handoff::{
-        LAN_DISCOVERY_PORT, MICONNECT_PORT, encode_debug_ip,
-    };
+    use hyperclix_proto::messages::audio_handoff::{LAN_DISCOVERY_PORT, MICONNECT_PORT};
 
     let mdns_sock = net::bind_multicast(adapter, GROUP, PORT)?;
     let lan_sock = net::bind_multicast(adapter, GROUP, LAN_DISCOVERY_PORT)
         .inspect_err(|err| tracing::warn!("UDP 5355 audio LAN discovery bind skipped: {err}"))
         .ok();
 
-    let lyra_svc = Name::from_ascii(SERVICE)?;
-    let lyra_inst = Name::from_ascii(format!("{}.{SERVICE}", identity.device_id))?;
     let micon_svc = Name::from_ascii(MICONNECT_SERVICE)?;
     let micon_inst =
         Name::from_labels([identity.instance_name.as_bytes()])?.append_domain(&micon_svc)?;
@@ -80,47 +74,8 @@ pub(super) async fn publish_audio(
         Name::from_labels([identity.instance_name.as_bytes()])?.append_domain(&lan_svc)?;
     let host = Name::from_ascii(format!("{}.local.", identity.device_id))?;
 
-    let app_data_b64 = STANDARD.encode(identity.lyra_app_data(lyra_port));
-    let masked_ip = encode_debug_ip(adapter.address);
     let micon_txt_raw = identity.miconnect_txt();
     let lan_txt_raw = identity.lan_discovery_txt();
-
-    let build_lyra = |txid: u16, ttl: u32, tag: &str| -> Result<Vec<u8>> {
-        let mut parts: Vec<Vec<u8>> = app_data_b64
-            .as_bytes()
-            .chunks(240)
-            .map(|chunk| {
-                let mut part = APP_DATA_PREFIX.to_vec();
-                part.extend_from_slice(chunk);
-                part
-            })
-            .collect();
-        parts.push(b"MediumType=8192".to_vec());
-        parts.push(b"CH=0".to_vec());
-        parts.push(format!("DebugInfo={{msg:{tag}, ifname:STA, v4:{masked_ip}}}").into_bytes());
-        parts.push(format!("TS={}", hyperclix_proto::epoch_ms()).into_bytes());
-        let txt = TXT::try_new(parts.into_iter())?;
-
-        let mut msg = Message::response(txid, OpCode::Query);
-        msg.metadata.authoritative = true;
-        msg.add_answer(Record::from_rdata(
-            lyra_svc.clone(),
-            ttl,
-            RData::PTR(PTR(lyra_inst.clone())),
-        ));
-        msg.add_additional(Record::from_rdata(
-            lyra_inst.clone(),
-            ttl,
-            RData::SRV(SRV::new(0, 0, PORT, host.clone())),
-        ));
-        msg.add_additional(Record::from_rdata(lyra_inst.clone(), ttl, RData::TXT(txt)));
-        msg.add_additional(Record::from_rdata(
-            host.clone(),
-            ttl,
-            RData::A(A(adapter.address)),
-        ));
-        Ok(msg.to_vec()?)
-    };
 
     let build_micon = |txid: u16, ttl: u32| -> Result<Vec<u8>> {
         let txt = TXT::try_new(micon_txt_raw.iter().cloned())?;
@@ -166,18 +121,11 @@ pub(super) async fn publish_audio(
     let mdns_dst = std::net::SocketAddr::from((GROUP, PORT));
     let lan_dst = std::net::SocketAddr::from((GROUP, LAN_DISCOVERY_PORT));
 
-    // Initial 3-round burst across all discovery channels so phones with cold caches see us immediately.
+    // Initial 3-round burst across both audio discovery channels so phones with cold caches see us immediately.
     for round in 0..3 {
         if *stop.borrow() {
             return Ok(());
         }
-        send_log(
-            &mdns_sock,
-            &build_lyra(0, 120, "announcement")?,
-            mdns_dst,
-            "lyra-announce",
-        )
-        .await;
         send_log(
             &mdns_sock,
             &build_micon(0, 120)?,
@@ -212,7 +160,6 @@ pub(super) async fn publish_audio(
                 }
             }
             _ = refresh.tick() => {
-                send_log(&mdns_sock, &build_lyra(0, 120, "refresh")?, mdns_dst, "lyra-refresh").await;
                 send_log(&mdns_sock, &build_micon(0, 120)?, mdns_dst, "micon-refresh").await;
                 if let Some(sock) = &lan_sock {
                     send_log(sock, &build_lan(0, 60), lan_dst, "lan5355-refresh").await;
@@ -226,26 +173,12 @@ pub(super) async fn publish_audio(
                 if query.metadata.message_type != MessageType::Query {
                     continue;
                 }
-                let wants_lyra = query
-                    .queries
-                    .iter()
-                    .any(|q| [&lyra_svc, &lyra_inst, &host].contains(&q.name()));
                 let wants_micon = query
                     .queries
                     .iter()
                     .any(|q| [&micon_svc, &micon_inst, &host].contains(&q.name()));
-                let txid = query.id;
-                if wants_lyra {
-                    // Always multicast so HyperOS's multicast browse socket receives the reply.
-                    let mcast_pkt = build_lyra(txid, 120, "reply")?;
-                    send_log(&mdns_sock, &mcast_pkt, mdns_dst, "lyra-mcast-reply").await;
-                    if sender.port() != PORT {
-                        send_log(&mdns_sock, &mcast_pkt, sender, "lyra-ucast-reply").await;
-                    }
-                    tracing::debug!(%sender, "answered _lyra-mdns audio discovery query");
-                }
                 if wants_micon {
-                    let mcast_pkt = build_micon(txid, 120)?;
+                    let mcast_pkt = build_micon(query.id, 120)?;
                     send_log(&mdns_sock, &mcast_pkt, mdns_dst, "micon-mcast-reply").await;
                     if sender.port() != PORT {
                         send_log(&mdns_sock, &mcast_pkt, sender, "micon-ucast-reply").await;
@@ -274,13 +207,6 @@ pub(super) async fn publish_audio(
         }
     }
 
-    send_log(
-        &mdns_sock,
-        &build_lyra(0, 0, "goodbye")?,
-        mdns_dst,
-        "lyra-goodbye",
-    )
-    .await;
     send_log(&mdns_sock, &build_micon(0, 0)?, mdns_dst, "micon-goodbye").await;
     if let Some(sock) = &lan_sock {
         send_log(sock, &build_lan(0, 0), lan_dst, "lan5355-goodbye").await;

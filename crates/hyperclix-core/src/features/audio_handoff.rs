@@ -390,14 +390,11 @@ impl AudioHandoffController {
             state: Some(initial),
         });
 
-        let identity = receiver_discovery_identity(
-            &session.account().full_id(),
-            &session.account().short_id(),
-            &local_name,
-        );
+        let identity = AudioDiscoveryIdentity::new(&session.account().short_id(), &local_name);
         let mut tasks = Vec::new();
-        // Actively publish `_lyra-mdns._udp`, `_mi-connect._udp`, and UDP 5355 `_miplay_lan._tcp`
-        // under a dedicated speaker identity so the phone never overwrites the PC's Lyra peer type.
+        // Publish `_mi-connect._udp` and UDP 5355 `_miplay_lan._tcp` under the PC's stable
+        // `short_id` without broadcasting `_lyra-mdns._udp` (whose speaker device_type would
+        // overwrite the PC's Lyra peer type, while a separate ID creates duplicate receiver entries).
         if let Some(adapter_id) = bind_target.name.clone() {
             let primary_identity = identity.clone();
             let stop_rx = mdns_stop_rx.clone();
@@ -405,7 +402,6 @@ impl AudioHandoffController {
                 if let Err(err) = discovery::advertise_audio_lan(
                     &adapter_id,
                     &primary_identity,
-                    bound_port,
                     bound_port,
                     stop_rx,
                 )
@@ -433,14 +429,9 @@ impl AudioHandoffController {
         if let Some((lan_id, lan_ip, lan_target, lan_rx, lan_port)) = companion {
             let lan_adapter = lan_id.clone();
             tasks.push(tokio::spawn(async move {
-                if let Err(err) = discovery::advertise_audio_lan(
-                    &lan_adapter,
-                    &identity,
-                    lan_port,
-                    lan_port,
-                    mdns_stop_rx,
-                )
-                .await
+                if let Err(err) =
+                    discovery::advertise_audio_lan(&lan_adapter, &identity, lan_port, mdns_stop_rx)
+                        .await
                 {
                     tracing::warn!("audio handoff companion LAN discovery ended: {err:#}");
                 }
@@ -527,20 +518,6 @@ impl AudioHandoffController {
         let (app, name) = service::parts(service::SMARTPLAY);
         let _ = self.inner.session.set_service(app, name, None).await;
     }
-}
-
-fn receiver_discovery_identity(
-    account_full_id: &str,
-    account_short_id: &str,
-    local_name: &str,
-) -> AudioDiscoveryIdentity {
-    let mut seed = format!("audio-handoff:{account_full_id}");
-    let identity = AudioDiscoveryIdentity::new(&seed, local_name);
-    if identity.device_id.eq_ignore_ascii_case(account_short_id) {
-        seed.push_str(":alt");
-        return AudioDiscoveryIdentity::new(&seed, local_name);
-    }
-    identity
 }
 
 impl ControllerInner {
@@ -1428,21 +1405,5 @@ mod tests {
         );
         controller.stop().await;
         session.close().await
-    }
-
-    #[test]
-    fn receiver_discovery_identity_differs_from_pc_short_id() {
-        let full_id = "3304620C9F1234567890ABCDEF1234567890ABCDEF1234567890ABCDEF123456";
-        let short_id = &full_id[..8];
-        let id = receiver_discovery_identity(full_id, short_id, "ZeroFormPC");
-        assert_ne!(id.device_id, short_id);
-        assert_eq!(
-            id,
-            receiver_discovery_identity(full_id, short_id, "ZeroFormPC")
-        );
-
-        // Even if the first hash somehow matched the PC short_id, the fallback stays distinct.
-        let alt = receiver_discovery_identity(full_id, &id.device_id, "ZeroFormPC");
-        assert_ne!(alt.device_id, id.device_id);
     }
 }
