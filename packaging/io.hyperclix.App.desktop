@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=HyperClix
+Comment=Native desktop companion for phone screen mirroring and file sync
+Comment[zh_CN]=原生桌面手机投屏与文件同步伴侣
+Exec=/usr/bin/hyperclix
+Icon=io.hyperclix.App
+Terminal=false
+Categories=Network;
+StartupWMClass=io.hyperclix.App
+StartupNotify=true
