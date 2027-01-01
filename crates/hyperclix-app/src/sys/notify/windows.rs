@@ -465,10 +465,13 @@ fn send_toast(
     let _ = toast.SetGroup(&HSTRING::from(TOAST_GROUP));
 
     let emitted = Arc::new(AtomicBool::new(false));
-    let emit_once = |flag: &Arc<AtomicBool>,
-                     tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
-                     cmd: &std_mpsc::Sender<Cmd>,
-                     action: Option<String>| {
+    fn emit_once(
+        id: u32,
+        flag: &Arc<AtomicBool>,
+        tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
+        cmd: &std_mpsc::Sender<Cmd>,
+        action: Option<String>,
+    ) {
         if !flag.swap(true, Ordering::AcqRel) {
             let _ = tx.send((id, action));
             let _ = cmd.send(Cmd::Done {
@@ -476,7 +479,7 @@ fn send_toast(
                 emitted: Arc::clone(flag),
             });
         }
-    };
+    }
 
     let (act_tx, act_cmd, act_done) = (event_tx.clone(), cmd_tx.clone(), Arc::clone(&emitted));
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
@@ -488,7 +491,7 @@ fn send_toast(
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "default".to_owned());
-            emit_once(&act_done, &act_tx, &act_cmd, Some(action));
+            emit_once(id, &act_done, &act_tx, &act_cmd, Some(action));
             Ok(())
         },
     ))?;
@@ -498,7 +501,7 @@ fn send_toast(
         ToastNotification,
         ToastDismissedEventArgs,
     >::new(move |_, _| {
-        emit_once(&dis_done, &dis_tx, &dis_cmd, None);
+        emit_once(id, &dis_done, &dis_tx, &dis_cmd, None);
         Ok(())
     }))?;
 
@@ -510,7 +513,7 @@ fn send_toast(
             {
                 tracing::warn!(id, ?code, "Windows toast notification failed");
             }
-            emit_once(&fail_done, &fail_tx, &fail_cmd, None);
+            emit_once(id, &fail_done, &fail_tx, &fail_cmd, None);
             Ok(())
         }),
     )?;
