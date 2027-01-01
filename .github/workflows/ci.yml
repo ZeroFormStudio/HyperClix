@@ -12,8 +12,16 @@ concurrency:
 
 jobs:
   rust-linux:
-    name: Rust Linux (fmt, clippy, test, guardrails)
-    runs-on: ubuntu-24.04
+    name: Rust Linux ${{ matrix.arch }} (fmt, clippy, test, guardrails)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Linux build dependencies
@@ -29,7 +37,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: linux-x86_64
+          key: linux-${{ matrix.arch }}
       - name: Enforce zero #[allow(...)] attributes
         run: |
           if grep -rnE '#!?\[allow\(' crates/; then
@@ -102,12 +110,22 @@ jobs:
           fi
 
   rust-windows:
-    name: Rust Windows (clippy, test, guardrails)
-    runs-on: windows-latest
+    name: Rust Windows ${{ matrix.arch }} (clippy, test, guardrails)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+            ffmpeg_asset: ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip
+          - arch: aarch64
+            runner: windows-11-arm
+            ffmpeg_asset: ffmpeg-n9.1-latest-winarm64-lgpl-shared-9.1.zip
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     env:
       WINDOWS_FFMPEG_VERSION: "n9.1"
-      WINDOWS_FFMPEG_ASSET: "ffmpeg-n9.1-latest-win64-lgpl-shared-9.1.zip"
+      WINDOWS_FFMPEG_ASSET: ${{ matrix.ffmpeg_asset }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -115,7 +133,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: windows-x86_64
+          key: windows-${{ matrix.arch }}
       - name: Ensure LLVM (libclang) and protoc
         shell: pwsh
         run: |
@@ -136,7 +154,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}\ffmpeg
-          key: win-x86_64-ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-lgpl-shared-v1
+          key: win-${{ matrix.arch }}-ffmpeg-${{ env.WINDOWS_FFMPEG_VERSION }}-lgpl-shared-v1
       - name: Download Windows FFmpeg (LGPL shared)
         if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
         shell: pwsh
