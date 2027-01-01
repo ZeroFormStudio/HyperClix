@@ -206,6 +206,7 @@
   "camera.statusIdle": "空闲",
   "camera.statusInUse": "使用中",
   "camera.virtualCameraToggle": "输出到虚拟摄像头",
+  "camera.virtualCameraStop": "停止虚拟摄像头",
   "camera.requiresWindows11": "虚拟摄像头需要 Windows 11。你仍可预览手机画面。",
   "camera.sourceNotInstalled": "尚未安装 HyperClix 虚拟摄像头组件。你仍可预览手机画面。",
   "camera.virtualCameraName": "设备名称",
@@ -216,7 +217,6 @@
   "camera.v4l2DevicePlaceholder": "/dev/video4",
   "camera.v4l2DeviceBusy": "占用中",
   "camera.v4l2NoDevices": "未检测到 v4l2loopback 设备。可先加载内核模块：sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"HyperClix Camera\"",
-  "camera.v4l2Hint": "以 YUYV 格式写入 v4l2loopback，兼容 OBS (V4L2)、Discord、Zoom、腾讯会议等应用。",
 
   "settings.theme": "外观主题",
   "settings.language": "界面语言",
@@ -356,6 +356,10 @@
   "viewer.more": "更多操作",
   "viewer.hud": "性能 HUD",
   "viewer.fullscreen": "全屏 (F11)",
+  "viewer.switchCamera": "切换摄像头",
+  "viewer.switchCameraManaged": "当前由外部应用选择前后摄像头",
+  "viewer.mirror": "水平镜像",
+  "viewer.rotate": "顺时针旋转 90°",
 
   "tray.lan": "局域网",
   "tray.bluetooth": "蓝牙",

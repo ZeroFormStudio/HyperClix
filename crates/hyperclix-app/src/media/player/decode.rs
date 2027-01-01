@@ -2,7 +2,10 @@
 //! direct in-memory frame publishing, and optional `sys::vcam` virtual camera feed.
 use super::{PlayerControl, audio::AudioTrack};
 use crate::{
-    media::{FrameFormat, PlaybackOptions, VideoFrame, VirtualCameraSink, YuvFormat},
+    media::{
+        FrameFormat, PlaybackOptions, VideoFrame, VirtualCameraSink, VirtualCameraTarget,
+        YuvFormat,
+    },
     sys::{
         hwaccel,
         vcam::{VcamFormat, VirtualCamera},
@@ -387,6 +390,7 @@ struct VideoOutput {
         av::software::scaling::Context,
     )>,
     vcam: Option<VirtualCamera>,
+    vcam_target: Option<VirtualCameraTarget>,
 }
 
 impl VideoOutput {
@@ -404,12 +408,23 @@ impl VideoOutput {
             format == av::format::Pixel::YUVJ420P || frame.color_range() == av::color::Range::JPEG;
         let pts_seconds = pts.unwrap_or(0.0);
 
-        let shared_vcam_info = match &options.virtual_camera {
+        let (mirror_h, quarters) = control.video_transform();
+        let swap_axes = (quarters & 1) != 0;
+        let (out_w, out_h) = if swap_axes {
+            (height, width)
+        } else {
+            (width, height)
+        };
+
+        let virtual_camera = control.virtual_camera();
+        let shared_vcam_info = match &virtual_camera {
             Some(VirtualCameraSink::Owned(target)) => {
-                if self
-                    .vcam
-                    .as_ref()
-                    .is_none_or(|v| v.width() != width || v.height() != height)
+                let target_changed = self.vcam_target.as_ref() != Some(target);
+                if target_changed
+                    || self
+                        .vcam
+                        .as_ref()
+                        .is_none_or(|v| v.width() != out_w || v.height() != out_h)
                 {
                     let preferred_yuv = if format == av::format::Pixel::NV12 {
                         VcamFormat::Nv12
@@ -417,12 +432,15 @@ impl VideoOutput {
                         VcamFormat::I420
                     };
                     self.vcam = None;
-                    self.vcam = Some(VirtualCamera::new(target, width, height, preferred_yuv)?);
+                    self.vcam_target = None;
+                    self.vcam = Some(VirtualCamera::new(target, out_w, out_h, preferred_yuv)?);
+                    self.vcam_target = Some(target.clone());
                 }
                 None
             }
             Some(VirtualCameraSink::Shared(shared)) => {
                 self.vcam = None;
+                self.vcam_target = None;
                 let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                 Some((
                     guard.width(),
@@ -433,19 +451,22 @@ impl VideoOutput {
             }
             None => {
                 self.vcam = None;
+                self.vcam_target = None;
                 None
             }
         };
 
-        let same_size_shared = shared_vcam_info
-            .filter(|&(vw, vh, _, _)| vw == width && vh == height);
+        let same_size_shared =
+            shared_vcam_info.filter(|&(vw, vh, _, _)| vw == out_w && vh == out_h);
         let need_yuv = matches!(
             options.output_format,
             FrameFormat::Nv12 | FrameFormat::Yuv420p
         ) || self.vcam.as_ref().is_some_and(VirtualCamera::wants_yuv)
             || same_size_shared.is_some_and(|(_, _, _, wy)| wy);
         let yuv_packed = if need_yuv {
-            Some(self.pack_yuv(frame, format, width, height, width, height)?)
+            let (fmt, mut bytes) = self.pack_yuv(frame, format, width, height, width, height)?;
+            transform_yuv(fmt, &mut bytes, width, height, mirror_h, quarters);
+            Some((fmt, bytes))
         } else {
             None
         };
@@ -454,60 +475,58 @@ impl VideoOutput {
             || self.vcam.as_ref().is_some_and(VirtualCamera::wants_bgra)
             || same_size_shared.is_some_and(|(_, _, wb, _)| wb);
         let bgra_packed = if need_bgra {
-            Some(self.pack_bgra(frame, format, width, height, width, height)?)
+            let mut bytes = self.pack_bgra(frame, format, width, height, width, height)?;
+            transform_bgra(&mut bytes, width, height, mirror_h, quarters);
+            Some(bytes)
         } else {
             None
         };
 
-        if let Some(vcam) = self.vcam.as_mut() {
-            let yuv_slice = yuv_packed.as_ref().map(|(yuv_fmt, bytes)| {
+        fn as_vcam_yuv(p: &Option<(YuvFormat, Vec<u8>)>) -> Option<(VcamFormat, &[u8])> {
+            p.as_ref().map(|(yuv_fmt, bytes)| {
                 let fmt = match yuv_fmt {
                     YuvFormat::Nv12 => VcamFormat::Nv12,
                     YuvFormat::Yuv420p => VcamFormat::I420,
                 };
                 (fmt, bytes.as_slice())
-            });
-            vcam.write(bgra_packed.as_deref(), yuv_slice);
+            })
+        }
+
+        if let Some(vcam) = self.vcam.as_mut() {
+            vcam.write(bgra_packed.as_deref(), as_vcam_yuv(&yuv_packed));
         } else if let (
             Some(VirtualCameraSink::Shared(shared)),
             Some((vw, vh, wants_bgra, wants_yuv)),
-        ) = (&options.virtual_camera, shared_vcam_info)
+        ) = (&virtual_camera, shared_vcam_info)
             && (wants_bgra || wants_yuv)
         {
-            if vw == width && vh == height {
-                let yuv_slice = yuv_packed.as_ref().map(|(yuv_fmt, bytes)| {
-                    let fmt = match yuv_fmt {
-                        YuvFormat::Nv12 => VcamFormat::Nv12,
-                        YuvFormat::Yuv420p => VcamFormat::I420,
-                    };
-                    (fmt, bytes.as_slice())
-                });
+            if vw == out_w && vh == out_h {
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .write(bgra_packed.as_deref(), yuv_slice);
+                    .write(bgra_packed.as_deref(), as_vcam_yuv(&yuv_packed));
             } else {
+                // Scale to pre-rotation dimensions so applying `quarters` lands on exact `(vw, vh)`.
+                let (pre_w, pre_h) = if swap_axes { (vh, vw) } else { (vw, vh) };
                 let scaled_bgra = if wants_bgra {
-                    Some(self.pack_bgra(frame, format, width, height, vw, vh)?)
+                    let mut bytes = self.pack_bgra(frame, format, width, height, pre_w, pre_h)?;
+                    transform_bgra(&mut bytes, pre_w, pre_h, mirror_h, quarters);
+                    Some(bytes)
                 } else {
                     None
                 };
                 let scaled_yuv = if wants_yuv {
-                    Some(self.pack_yuv(frame, format, width, height, vw, vh)?)
+                    let (fmt, mut bytes) =
+                        self.pack_yuv(frame, format, width, height, pre_w, pre_h)?;
+                    transform_yuv(fmt, &mut bytes, pre_w, pre_h, mirror_h, quarters);
+                    Some((fmt, bytes))
                 } else {
                     None
                 };
-                let yuv_slice = scaled_yuv.as_ref().map(|(yuv_fmt, bytes)| {
-                    let fmt = match yuv_fmt {
-                        YuvFormat::Nv12 => VcamFormat::Nv12,
-                        YuvFormat::Yuv420p => VcamFormat::I420,
-                    };
-                    (fmt, bytes.as_slice())
-                });
                 shared
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .write(scaled_bgra.as_deref(), yuv_slice);
+                    .write(scaled_bgra.as_deref(), as_vcam_yuv(&scaled_yuv));
             }
         }
 
@@ -524,8 +543,8 @@ impl VideoOutput {
         };
 
         control.publish_frame(VideoFrame {
-            width,
-            height,
+            width: out_w,
+            height: out_h,
             format: frame_format,
             full_range,
             pts_seconds,
@@ -655,6 +674,83 @@ impl VideoOutput {
         ensure!(rc > 0, "sws_scale BGRA conversion failed: {rc}");
         out.truncate(total_bytes);
         Ok(out)
+    }
+}
+
+fn transform_plane<const N: usize>(
+    buf: &mut [u8],
+    width: usize,
+    height: usize,
+    mirror_h: bool,
+    quarters: u8,
+) {
+    let q = quarters & 3;
+    if (!mirror_h && q == 0) || width == 0 || height == 0 || buf.len() < width * height * N {
+        return;
+    }
+    if q == 0 {
+        for row in buf[..width * height * N].chunks_exact_mut(width * N) {
+            row.as_chunks_mut::<N>().0.reverse();
+        }
+        return;
+    }
+    let src = buf[..width * height * N].to_vec();
+    let dst_w = if (q & 1) != 0 { height } else { width };
+    for y in 0..height {
+        for x in 0..width {
+            let sx = if mirror_h { width - 1 - x } else { x };
+            let (dx, dy) = match q {
+                1 => (height - 1 - y, sx),
+                2 => (width - 1 - sx, height - 1 - y),
+                _ => (y, width - 1 - sx),
+            };
+            let si = (y * width + x) * N;
+            let di = (dy * dst_w + dx) * N;
+            buf[di..di + N].copy_from_slice(&src[si..si + N]);
+        }
+    }
+}
+
+fn transform_bgra(buf: &mut [u8], width: u32, height: u32, mirror_h: bool, quarters: u8) {
+    transform_plane::<4>(buf, width as usize, height as usize, mirror_h, quarters);
+}
+
+fn transform_yuv(
+    format: YuvFormat,
+    buf: &mut [u8],
+    width: u32,
+    height: u32,
+    mirror_h: bool,
+    quarters: u8,
+) {
+    let q = quarters & 3;
+    if !mirror_h && q == 0 {
+        return;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    let y_len = w * h;
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if buf.len() < y_len + cw * ch * 2 {
+        return;
+    }
+    transform_plane::<1>(&mut buf[..y_len], w, h, mirror_h, q);
+    match format {
+        YuvFormat::Nv12 => {
+            transform_plane::<2>(&mut buf[y_len..y_len + cw * ch * 2], cw, ch, mirror_h, q);
+        }
+        YuvFormat::Yuv420p => {
+            let c_len = cw * ch;
+            transform_plane::<1>(&mut buf[y_len..y_len + c_len], cw, ch, mirror_h, q);
+            transform_plane::<1>(
+                &mut buf[y_len + c_len..y_len + c_len * 2],
+                cw,
+                ch,
+                mirror_h,
+                q,
+            );
+        }
     }
 }
 

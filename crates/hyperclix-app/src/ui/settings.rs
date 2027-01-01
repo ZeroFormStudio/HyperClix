@@ -193,26 +193,11 @@ impl Render for SettingsPage {
             .as_ref()
             .and_then(|e| e.autostart.as_ref().ok().copied())
             .unwrap_or(false);
-        let context_menu_status = store
+        let context_menu_enabled = store
             .environment
             .as_ref()
-            .and_then(|e| e.context_menu.clone());
-        let context_menu_enabled = context_menu_status.as_ref().is_some_and(|s| s.is_enabled());
-        let context_menu_hint = match &context_menu_status {
-            Some(s) if !s.dll_available && !s.is_enabled() => {
-                lang.text("settings.contextMenuMissingDll").to_owned()
-            }
-            Some(s) if s.is_windows_11 && s.classic_registered && s.modern_registered => {
-                lang.text("settings.contextMenuActiveBoth").to_owned()
-            }
-            Some(s) if s.is_windows_11 && s.classic_registered && !s.modern_registered => {
-                lang.text("settings.contextMenuClassicOnly").to_owned()
-            }
-            Some(s) if s.classic_registered => {
-                lang.text("settings.contextMenuActiveClassic").to_owned()
-            }
-            _ => lang.text("settings.contextMenuHint").to_owned(),
-        };
+            .and_then(|e| e.context_menu.as_ref())
+            .is_some_and(|s| s.is_enabled());
         let resolved_dir = cfg
             .received_path()
             .map(|p| p.display().to_string())
@@ -561,7 +546,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-auto-connect",
                         lang.text("settings.autoConnectOnBoot").to_owned(),
-                        Some(lang.text("settings.autoConnectOnBootHint").to_owned()),
+                        None,
                         cfg.auto_connect,
                         |this, v, cx| this.mutate_config(cx, |c| c.auto_connect = v),
                         cx,
@@ -585,7 +570,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-auto-call",
                         lang.text("calling.autoEnableTitle").to_owned(),
-                        Some(lang.text("calling.autoEnableDesc").to_owned()),
+                        None,
                         cfg.auto_calling,
                         |this, v, cx| this.mutate_config(cx, |c| c.auto_calling = v),
                         cx,
@@ -593,7 +578,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-auto-audio-handoff",
                         lang.text("audioHandoff.autoEnableTitle").to_owned(),
-                        Some(lang.text("audioHandoff.autoEnableDesc").to_owned()),
+                        None,
                         cfg.auto_audio_handoff,
                         |this, v, cx| this.mutate_config(cx, |c| c.auto_audio_handoff = v),
                         cx,
@@ -601,7 +586,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-auto-vcam",
                         lang.text("camera.autoEnableTitle").to_owned(),
-                        Some(lang.text("camera.autoEnableDesc").to_owned()),
+                        None,
                         cfg.auto_virtual_camera,
                         |this, v, cx| this.mutate_config(cx, |c| c.auto_virtual_camera = v),
                         cx,
@@ -634,7 +619,7 @@ impl Render for SettingsPage {
                         col.child(self.toggle_row(
                             "set-float-viewer",
                             lang.text("settings.floatingViewerWindow").to_owned(),
-                            Some(lang.text("settings.floatingViewerWindowHint").to_owned()),
+                            None,
                             cfg.floating_viewer_window,
                             |this, v, cx| this.mutate_config(cx, |c| c.floating_viewer_window = v),
                             cx,
@@ -643,7 +628,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-hw-decode",
                         lang.format("settings.hwDecode", &[("backend", HW_DECODE_BACKEND_NAME)]),
-                        Some(lang.text("settings.hwDecodeHint").to_owned()),
+                        None,
                         cfg.hw_decode,
                         |this, v, cx| this.mutate_config(cx, |c| c.hw_decode = v),
                         cx,
@@ -665,18 +650,10 @@ impl Render for SettingsPage {
                             .justify_between()
                             .items_center()
                             .child(
-                                v_flex()
-                                    .gap(px(2.))
-                                    .child(
-                                        div().text_sm().font_medium().child(
-                                            lang.text("settings.appWindowMemory").to_owned(),
-                                        ),
-                                    )
-                                    .child(
-                                        div().text_xs().text_color(theme.muted_foreground).child(
-                                            lang.text("settings.appWindowMemoryHint").to_owned(),
-                                        ),
-                                    ),
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child(lang.text("settings.appWindowMemory").to_owned()),
                             )
                             .when(!cfg.app_window_sizes.is_empty(), |row| {
                                 row.child(
@@ -690,61 +667,58 @@ impl Render for SettingsPage {
                                 )
                             }),
                     )
-                    .child(if cfg.app_window_sizes.is_empty() {
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(lang.text("settings.appWindowMemoryEmpty").to_owned())
-                            .into_any_element()
-                    } else {
-                        v_flex()
-                            .gap_1p5()
-                            .children(cfg.app_window_sizes.iter().enumerate().map(
-                                |(i, (pkg, sz))| {
-                                    let pkg_del = pkg.clone();
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .bg(theme.muted.opacity(0.25))
-                                        .child(div().text_xs().font_medium().child(pkg.clone()))
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(format!(
-                                                            "{}×{}",
-                                                            sz.width, sz.height
-                                                        )),
-                                                )
-                                                .child(
-                                                    Button::new(SharedString::from(format!(
-                                                        "app-sz-del-{i}"
-                                                    )))
-                                                    .icon(IconName::Trash)
-                                                    .tooltip(
-                                                        lang.text("settings.removeAppSize")
-                                                            .to_owned(),
+                    .when(!cfg.app_window_sizes.is_empty(), |col| {
+                        col.child(
+                            v_flex()
+                                .gap_1p5()
+                                .children(cfg.app_window_sizes.iter().enumerate().map(
+                                    |(i, (pkg, sz))| {
+                                        let pkg_del = pkg.clone();
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .bg(theme.muted.opacity(0.25))
+                                            .child(div().text_xs().font_medium().child(pkg.clone()))
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(
+                                                        div()
+                                                            .text_xs()
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(format!(
+                                                                "{}×{}",
+                                                                sz.width, sz.height
+                                                            )),
                                                     )
-                                                    .ghost()
-                                                    .xsmall()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        let p = pkg_del.clone();
-                                                        this.mutate_config(cx, |c| {
-                                                            c.app_window_sizes.remove(&p);
-                                                        });
-                                                    })),
-                                                ),
-                                        )
-                                },
-                            ))
-                            .into_any_element()
+                                                    .child(
+                                                        Button::new(SharedString::from(format!(
+                                                            "app-sz-del-{i}"
+                                                        )))
+                                                        .icon(IconName::Trash)
+                                                        .tooltip(
+                                                            lang.text("settings.removeAppSize")
+                                                                .to_owned(),
+                                                        )
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                let p = pkg_del.clone();
+                                                                this.mutate_config(cx, |c| {
+                                                                    c.app_window_sizes.remove(&p);
+                                                                });
+                                                            },
+                                                        )),
+                                                    ),
+                                            )
+                                    },
+                                )),
+                        )
                     }),
             )
             // Card 6: System Autostart & Wizard
@@ -762,7 +736,7 @@ impl Render for SettingsPage {
                         col.child(self.toggle_row(
                             "set-context-menu",
                             lang.text("settings.contextMenu").to_owned(),
-                            Some(context_menu_hint),
+                            None,
                             context_menu_enabled,
                             |this, v, cx| this.store.read(cx).send(UiCommand::SetContextMenu(v)),
                             cx,

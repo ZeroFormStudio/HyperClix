@@ -264,15 +264,37 @@ impl MediaSession {
         })
     }
 
+    pub fn has_vcam(&self) -> bool {
+        self.inner.player.control().has_vcam()
+    }
+
     pub fn is_shared_vcam(&self) -> bool {
-        matches!(
-            self.inner
-                .options
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .virtual_camera,
-            Some(VirtualCameraSink::Shared(_))
-        )
+        self.inner.player.control().is_shared_vcam()
+    }
+
+    pub fn is_v4l2_vcam(&self) -> bool {
+        self.inner.player.control().is_v4l2_vcam()
+    }
+
+    pub(crate) fn set_virtual_camera(&self, next: Option<VirtualCameraSink>) {
+        self.inner.player.control().set_virtual_camera(next.clone());
+        self.inner
+            .options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .virtual_camera = next;
+    }
+
+    pub fn attach_viewer(&self) {
+        self.inner.player.control().attach_viewer();
+    }
+
+    pub fn detach_viewer(&self) -> usize {
+        self.inner.player.control().detach_viewer()
+    }
+
+    pub fn viewer_count(&self) -> usize {
+        self.inner.player.control().viewer_count()
     }
 
     /// Switch the active phone camera lens over the existing `cameraCommand` channel and
@@ -406,6 +428,22 @@ impl MediaSession {
 
     pub fn toggle_mute(&self) {
         self.inner.player.toggle_mute();
+    }
+
+    pub fn is_mirrored(&self) -> bool {
+        self.inner.player.is_mirrored()
+    }
+
+    pub fn toggle_mirror(&self) -> bool {
+        self.inner.player.toggle_mirror()
+    }
+
+    pub fn rotation_quarters(&self) -> u8 {
+        self.inner.player.rotation_quarters()
+    }
+
+    pub fn rotate_cw(&self) -> u8 {
+        self.inner.player.rotate_cw()
     }
 
     pub fn subscribe_audio(&self) -> watch::Receiver<u64> {

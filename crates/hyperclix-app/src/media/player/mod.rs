@@ -3,7 +3,7 @@ pub(crate) mod audio;
 mod decode;
 
 use crate::media::{
-    MediaStats, PlaybackOptions, VideoFrame,
+    MediaStats, PlaybackOptions, VideoFrame, VirtualCameraSink, VirtualCameraTarget,
     wfd::{ByteQueueCloser, ByteQueueReader, WfdControl},
 };
 use anyhow::{Context, Result};
@@ -12,7 +12,7 @@ use std::{
     io::{self, Read},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
     },
 };
 use tokio::{sync::watch, task::JoinHandle};
@@ -33,6 +33,10 @@ pub(super) struct PlayerControl {
     audio_updates: watch::Sender<u64>,
     pub(super) focus_muted: AtomicBool,
     pub(super) recovering_video: AtomicBool,
+    mirror_horizontal: AtomicBool,
+    rotation_quarters: AtomicU8,
+    viewer_count: AtomicUsize,
+    virtual_camera: Mutex<Option<VirtualCameraSink>>,
     wfd: Mutex<Arc<WfdControl>>,
     queue: Mutex<ByteQueueCloser>,
     frame_seq: watch::Sender<u64>,
@@ -41,7 +45,11 @@ pub(super) struct PlayerControl {
 }
 
 impl PlayerControl {
-    fn new(wfd: Arc<WfdControl>, queue: ByteQueueCloser) -> Arc<Self> {
+    fn new(
+        wfd: Arc<WfdControl>,
+        queue: ByteQueueCloser,
+        virtual_camera: Option<VirtualCameraSink>,
+    ) -> Arc<Self> {
         let (frame_seq, _) = watch::channel(0u64);
         let (closed, _) = watch::channel(false);
         let (audio_updates, _) = watch::channel(0u64);
@@ -52,6 +60,10 @@ impl PlayerControl {
             audio_updates,
             focus_muted: AtomicBool::new(false),
             recovering_video: AtomicBool::new(false),
+            mirror_horizontal: AtomicBool::new(false),
+            rotation_quarters: AtomicU8::new(0),
+            viewer_count: AtomicUsize::new(0),
+            virtual_camera: Mutex::new(virtual_camera),
             wfd: Mutex::new(wfd),
             queue: Mutex::new(queue),
             frame_seq,
@@ -98,6 +110,88 @@ impl PlayerControl {
         self.gain_bp.store(clamped, Ordering::Release);
         self.muted.store(clamped == 0, Ordering::Release);
         self.audio_updates.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    pub(super) fn video_transform(&self) -> (bool, u8) {
+        (
+            self.mirror_horizontal.load(Ordering::Acquire),
+            self.rotation_quarters.load(Ordering::Acquire) & 3,
+        )
+    }
+
+    pub(super) fn is_mirrored(&self) -> bool {
+        self.mirror_horizontal.load(Ordering::Acquire)
+    }
+
+    pub(super) fn toggle_mirror(&self) -> bool {
+        !self.mirror_horizontal.fetch_xor(true, Ordering::AcqRel)
+    }
+
+    pub(super) fn rotation_quarters(&self) -> u8 {
+        self.rotation_quarters.load(Ordering::Acquire) & 3
+    }
+
+    pub(super) fn rotate_cw(&self) -> u8 {
+        let prev = self.rotation_quarters.fetch_add(1, Ordering::AcqRel);
+        prev.wrapping_add(1) & 3
+    }
+
+    pub(crate) fn virtual_camera(&self) -> Option<VirtualCameraSink> {
+        self.virtual_camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn set_virtual_camera(&self, next: Option<VirtualCameraSink>) {
+        *self
+            .virtual_camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next;
+    }
+
+    pub(crate) fn has_vcam(&self) -> bool {
+        self.virtual_camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+
+    pub(crate) fn is_shared_vcam(&self) -> bool {
+        matches!(
+            *self
+                .virtual_camera
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(VirtualCameraSink::Shared(_))
+        )
+    }
+
+    pub(crate) fn is_v4l2_vcam(&self) -> bool {
+        matches!(
+            *self
+                .virtual_camera
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(VirtualCameraSink::Owned(VirtualCameraTarget::V4l2 { .. }))
+        )
+    }
+
+    pub(crate) fn attach_viewer(&self) {
+        self.viewer_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn detach_viewer(&self) -> usize {
+        self.viewer_count
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            })
+            .map(|prev| prev.saturating_sub(1))
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn viewer_count(&self) -> usize {
+        self.viewer_count.load(Ordering::Acquire)
     }
 
     pub(super) fn toggle_mute(&self) {
@@ -198,7 +292,11 @@ impl MediaPlayer {
         options: PlaybackOptions,
         wfd: Arc<WfdControl>,
     ) -> Self {
-        let control = PlayerControl::new(Arc::clone(&wfd), reader.closer());
+        let control = PlayerControl::new(
+            Arc::clone(&wfd),
+            reader.closer(),
+            options.virtual_camera.clone(),
+        );
         let run = spawn_decoder_run(Arc::clone(&control), reader, hint, options, wfd);
         Self {
             control,
@@ -230,6 +328,8 @@ impl MediaPlayer {
         options: PlaybackOptions,
         wfd: Arc<WfdControl>,
     ) {
+        self.control
+            .set_virtual_camera(options.virtual_camera.clone());
         self.control
             .replace_transport(Arc::clone(&wfd), reader.closer());
         let run = spawn_decoder_run(Arc::clone(&self.control), reader, hint, options, wfd);
@@ -309,6 +409,22 @@ impl MediaPlayer {
 
     pub(crate) fn toggle_mute(&self) {
         self.control.toggle_mute();
+    }
+
+    pub(crate) fn is_mirrored(&self) -> bool {
+        self.control.is_mirrored()
+    }
+
+    pub(crate) fn toggle_mirror(&self) -> bool {
+        self.control.toggle_mirror()
+    }
+
+    pub(crate) fn rotation_quarters(&self) -> u8 {
+        self.control.rotation_quarters()
+    }
+
+    pub(crate) fn rotate_cw(&self) -> u8 {
+        self.control.rotate_cw()
     }
 
     pub(crate) fn subscribe_audio(&self) -> watch::Receiver<u64> {
@@ -603,11 +719,11 @@ mod tests {
         let (_w1, r1) = crate::media::wfd::byte_queue(16);
         let (_w2, r2) = crate::media::wfd::byte_queue(16);
         let p1 = MediaPlayer {
-            control: PlayerControl::new(WfdControl::new(), r1.closer()),
+            control: PlayerControl::new(WfdControl::new(), r1.closer(), None),
             decoder: Mutex::new(None),
         };
         let p2 = MediaPlayer {
-            control: PlayerControl::new(WfdControl::new(), r2.closer()),
+            control: PlayerControl::new(WfdControl::new(), r2.closer(), None),
             decoder: Mutex::new(None),
         };
         let mut rx1 = p1.subscribe_audio();

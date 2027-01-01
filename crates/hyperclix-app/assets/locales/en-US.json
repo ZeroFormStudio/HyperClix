@@ -206,6 +206,7 @@
   "camera.statusIdle": "Idle",
   "camera.statusInUse": "In Use",
   "camera.virtualCameraToggle": "Output to virtual camera",
+  "camera.virtualCameraStop": "Stop virtual camera",
   "camera.virtualCameraName": "Camera name",
   "camera.virtualCameraBackend": "Backend",
   "camera.backendPipeWire": "PipeWire",
@@ -214,7 +215,6 @@
   "camera.v4l2DevicePlaceholder": "/dev/video4",
   "camera.v4l2DeviceBusy": "Busy",
   "camera.v4l2NoDevices": "No v4l2loopback devices found. Load the kernel module first: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"HyperClix Camera\"",
-  "camera.v4l2Hint": "Outputs YUYV frames to v4l2loopback for OBS (V4L2), Discord, Zoom, and other V4L2 apps.",
   "camera.requiresWindows11": "Virtual camera output requires Windows 11. Phone preview is still available.",
   "camera.sourceNotInstalled": "The HyperClix virtual camera component is not installed. Phone preview is still available.",
 
@@ -356,6 +356,10 @@
   "viewer.more": "More actions",
   "viewer.hud": "Performance HUD",
   "viewer.fullscreen": "Fullscreen (F11)",
+  "viewer.switchCamera": "Switch camera",
+  "viewer.switchCameraManaged": "Lens is selected by the active camera app",
+  "viewer.mirror": "Mirror horizontally",
+  "viewer.rotate": "Rotate 90° clockwise",
 
   "tray.lan": "LAN",
   "tray.bluetooth": "Bluetooth",

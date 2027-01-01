@@ -20,8 +20,8 @@ use gpui::{
     Window, WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, IconName as ComponentIconName, Sizable as _, StyledExt as _,
-    TITLE_BAR_HEIGHT,
+    ActiveTheme as _, Disableable as _, Icon, IconName as ComponentIconName, Sizable as _,
+    StyledExt as _, TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Escape, Input, InputEvent, InputState},
@@ -216,6 +216,7 @@ pub struct ViewerWindow {
     pending_resize: Option<gpui::Task<()>>,
     volume_input: Entity<InputState>,
     editing_volume: bool,
+    switching_camera: bool,
 }
 
 impl ViewerWindow {
@@ -229,6 +230,7 @@ impl ViewerWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let tokio = store.read(cx).tokio.clone();
+        media.attach_viewer();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
 
@@ -409,7 +411,37 @@ impl ViewerWindow {
             pending_resize: None,
             volume_input,
             editing_volume: false,
+            switching_camera: false,
         }
+    }
+
+    fn switch_camera(&mut self, cx: &mut Context<Self>) {
+        if self.switching_camera || self.media.is_shared_vcam() {
+            return;
+        }
+        let Some(cam) = self.media.camera() else {
+            return;
+        };
+        let next_id = if cam.camera_id() == 0 { 1 } else { 0 };
+        self.switching_camera = true;
+        cx.notify();
+        let media = self.media.clone();
+        let tokio = self.tokio.clone();
+        cx.spawn(async move |weak, cx| {
+            let res = tokio
+                .spawn(async move { media.switch_camera(next_id, None).await })
+                .await;
+            match res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => tracing::warn!(camera_id = next_id, "camera switch failed: {err:#}"),
+                Err(err) => tracing::warn!("camera switch task failed: {err}"),
+            }
+            let _ = weak.update(cx, |this, cx| {
+                this.switching_camera = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn begin_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,7 +480,8 @@ impl ViewerWindow {
             return;
         }
         self.closed = true;
-        if self.media.is_shared_vcam() {
+        let remaining_viewers = self.media.detach_viewer();
+        if self.media.has_vcam() || remaining_viewers > 0 {
             return;
         }
         self.media.stop();
@@ -779,6 +812,7 @@ impl ViewerWindow {
         let weak_audio = cx.entity().downgrade();
         let weak_popover_close = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
+        let weak_cam_menu = weak_menu.clone();
         let title_label = if let Some(cam) = self.media.camera() {
             let lens = lang.text(if cam.camera_id() == 0 {
                 "camera.rear"
@@ -1095,31 +1129,94 @@ impl ViewerWindow {
                                 )
                             })
                             .when(!is_screen, |bar| {
+                                let shared_vcam = self.media.is_shared_vcam();
+                                let mirrored = self.media.is_mirrored();
+                                let rot_deg = u32::from(self.media.rotation_quarters()) * 90;
+                                let switch_tip = if shared_vcam {
+                                    lang.text("viewer.switchCameraManaged").to_owned()
+                                } else {
+                                    lang.text("viewer.switchCamera").to_owned()
+                                };
+                                let rotate_tip = if rot_deg == 0 {
+                                    lang.text("viewer.rotate").to_owned()
+                                } else {
+                                    format!("{} ({rot_deg}°)", lang.text("viewer.rotate"))
+                                };
                                 bar.child(
-                                    Button::new("vw-hud")
-                                        .icon(IconName::Activity)
-                                        .tooltip(lang.text("viewer.hud").to_owned())
-                                        .ghost()
-                                        .xsmall()
-                                        .toggled(show_hud)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_hud = !this.show_hud;
-                                            cx.notify();
-                                        })),
+                                    h_flex()
+                                        .gap_0p5()
+                                        .items_center()
+                                        .child(
+                                            Button::new("vw-cam-switch")
+                                                .icon(IconName::SwitchCamera)
+                                                .tooltip(switch_tip)
+                                                .ghost()
+                                                .xsmall()
+                                                .disabled(shared_vcam)
+                                                .loading(self.switching_camera)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.switch_camera(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("vw-cam-mirror")
+                                                .icon(IconName::FlipHorizontal2)
+                                                .tooltip(lang.text("viewer.mirror").to_owned())
+                                                .ghost()
+                                                .xsmall()
+                                                .toggled(mirrored)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.media.toggle_mirror();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("vw-cam-rotate")
+                                                .icon(IconName::RotateCw)
+                                                .tooltip(rotate_tip)
+                                                .ghost()
+                                                .xsmall()
+                                                .toggled(rot_deg != 0)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.media.rotate_cw();
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
+                                .child(div().w(px(1.)).h(px(14.)).mx_0p5().bg(border_color))
                                 .child(
-                                    Button::new("vw-fs")
-                                        .icon(if is_fullscreen {
-                                            IconName::Minimize
-                                        } else {
-                                            IconName::Maximize
-                                        })
-                                        .tooltip(lang.text("viewer.fullscreen").to_owned())
+                                    Button::new("vw-cam-more")
+                                        .icon(IconName::Ellipsis)
+                                        .tooltip(lang.text("viewer.more").to_owned())
                                         .ghost()
                                         .xsmall()
-                                        .on_click(|_, window, _| {
-                                            window.toggle_fullscreen();
-                                        }),
+                                        .dropdown_menu_with_anchor(
+                                            Anchor::TopRight,
+                                            move |menu, _, _| {
+                                                let weak_hud = weak_cam_menu.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(
+                                                        lang.text("viewer.hud").to_owned(),
+                                                    )
+                                                    .checked(show_hud)
+                                                    .on_click(move |_, _, cx| {
+                                                        let _ = weak_hud.update(cx, |this, cx| {
+                                                            this.show_hud = !this.show_hud;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(
+                                                        lang.text("viewer.fullscreen").to_owned(),
+                                                    )
+                                                    .checked(is_fullscreen)
+                                                    .on_click(|_, window, _| {
+                                                        window.toggle_fullscreen();
+                                                    }),
+                                                )
+                                            },
+                                        ),
                                 )
                             }),
                     ),

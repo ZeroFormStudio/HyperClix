@@ -249,6 +249,12 @@ impl Connection {
             .values()
             .find(|m| !m.is_closed() && m.camera().is_some())
     }
+
+    pub fn v4l2_vcam_active(&self) -> bool {
+        self.media
+            .values()
+            .any(|m| !m.is_closed() && m.is_v4l2_vcam())
+    }
 }
 
 pub enum Event {
@@ -868,20 +874,81 @@ impl AppState {
         self.register_media(id, MediaSession::open_screen(screen, opts).await?)
     }
 
-    pub async fn open_camera(
-        &mut self,
-        id: &str,
-        options: CameraOptions,
-        virtual_camera: Option<VirtualCameraTarget>,
-    ) -> Result<MediaSession> {
+    pub async fn open_camera(&mut self, id: &str, options: CameraOptions) -> Result<MediaSession> {
         if let Some(existing) = self.connection(id)?.find_camera_media().cloned() {
             return Ok(existing);
         }
         self.prune_closed_media(id).await;
         let preview = CameraPreview::open(self.connection(id)?.session()?, options).await?;
-        let mut opts = self.config.playback_options();
-        opts.virtual_camera = virtual_camera.map(VirtualCameraSink::Owned);
+        let opts = self.config.playback_options();
         self.register_media(id, MediaSession::open_camera(preview, opts).await?)
+    }
+
+    pub async fn set_v4l2_virtual_camera(
+        &mut self,
+        id: &str,
+        target: Option<(CameraOptions, PathBuf)>,
+    ) -> Result<()> {
+        self.prune_closed_media(id).await;
+        let Some((options, device)) = target else {
+            let active = self
+                .connection(id)?
+                .media
+                .values()
+                .find(|m| !m.is_closed() && m.is_v4l2_vcam())
+                .cloned();
+            if let Some(media) = active {
+                media.set_virtual_camera(None);
+                if media.viewer_count() == 0 {
+                    let mid = media.id().to_owned();
+                    if let Ok(conn) = self.connection_mut(id) {
+                        conn.media.remove(&mid);
+                    }
+                    let _ = media.close().await;
+                }
+            }
+            return Ok(());
+        };
+
+        #[cfg(target_os = "linux")]
+        sys::vcam::validate_v4l2_device(&device)?;
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (options, device);
+            bail!("V4L2 virtual camera output is only supported on Linux");
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let sink = VirtualCameraSink::Owned(VirtualCameraTarget::V4l2 { device });
+            if let Some(existing) = self.connection(id)?.find_camera_media().cloned() {
+                ensure!(
+                    !existing.is_shared_vcam(),
+                    "camera stream is currently owned by the system virtual camera"
+                );
+                existing.set_virtual_camera(Some(sink));
+                return Ok(());
+            }
+            let preview = CameraPreview::open(self.connection(id)?.session()?, options).await?;
+            let mut opts = self.config.playback_options();
+            opts.virtual_camera = Some(sink);
+            let media = MediaSession::open_camera(preview, opts).await?;
+            let media_id = media.id().to_owned();
+            let mut closed_rx = media.subscribe_closed();
+            let vcam_tx = self.vcam_tx.clone();
+            let sid_watch = id.to_owned();
+            let mid_watch = media_id.clone();
+            tokio::spawn(async move {
+                if closed_rx.wait_for(|&closed| closed).await.is_ok() {
+                    let _ = vcam_tx.send(VcamEvent::StreamClosed {
+                        session_id: sid_watch,
+                        media_id: mid_watch,
+                    });
+                }
+            });
+            self.register_media(id, media)?;
+            Ok(())
+        }
     }
 
     async fn start_dual_vcam_stream(&mut self, id: &str, camera_id: u32) -> Result<()> {
@@ -1073,19 +1140,18 @@ impl AppState {
                 let Some(conn) = self.sessions.get_mut(&session_id) else {
                     return;
                 };
-                let matches = conn
+                if conn
                     .dual_vcam
                     .as_ref()
                     .and_then(|d| d.active_media_id.as_deref())
-                    == Some(media_id.as_str());
-                if matches {
-                    if let Some(dual) = conn.dual_vcam.as_mut() {
-                        dual.active_camera_id = None;
-                        dual.active_media_id = None;
-                        dual.clear_all();
-                    }
-                    conn.media.remove(&media_id);
+                    == Some(media_id.as_str())
+                    && let Some(dual) = conn.dual_vcam.as_mut()
+                {
+                    dual.active_camera_id = None;
+                    dual.active_media_id = None;
+                    dual.clear_all();
                 }
+                conn.media.remove(&media_id);
             }
         }
     }
@@ -1123,6 +1189,10 @@ impl AppState {
             .as_ref()
             .and_then(|d| d.active_media_id.as_deref())
             == Some(media_id)
+            || conn
+                .media
+                .get(media_id)
+                .is_some_and(MediaSession::has_vcam)
         {
             return Ok(());
         }

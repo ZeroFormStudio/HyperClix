@@ -89,6 +89,28 @@ pub(crate) struct V4l2Device {
     pub busy: bool,
 }
 
+/// Verify that `path` is a writable V4L2 video output device before attaching a camera stream.
+pub(crate) fn validate_device(path: &Path) -> Result<()> {
+    ensure!(
+        !path.as_os_str().is_empty(),
+        "V4L2 virtual camera device path cannot be empty"
+    );
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .with_context(|| format!("open V4L2 device {}", path.display()))?;
+    let cap = query_cap(&file)
+        .with_context(|| format!("query V4L2 capabilities on {}", path.display()))?;
+    let caps = effective_caps(&cap);
+    ensure!(
+        (caps & V4L2_CAP_VIDEO_OUTPUT) != 0,
+        "{} does not accept V4L2 video output (is it a free v4l2loopback device?)",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Scan `/dev/video*` via `VIDIOC_QUERYCAP` and return detected `v4l2loopback` nodes.
 pub(crate) fn list_devices() -> Vec<V4l2Device> {
     let Ok(entries) = fs::read_dir("/dev") else {

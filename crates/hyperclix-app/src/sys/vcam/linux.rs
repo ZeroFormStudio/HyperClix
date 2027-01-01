@@ -2,7 +2,9 @@
 #[path = "v4l2.rs"]
 mod v4l2;
 
-pub(crate) use v4l2::{V4l2Device, list_devices as list_v4l2_devices};
+pub(crate) use v4l2::{
+    V4l2Device, list_devices as list_v4l2_devices, validate_device as validate_v4l2_device,
+};
 
 use crate::media::{DEFAULT_VIRTUAL_CAMERA_NAME, VirtualCameraTarget};
 use anyhow::{Context, Result, anyhow};

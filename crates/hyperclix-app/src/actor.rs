@@ -2,7 +2,7 @@
 use crate::{
     Lifecycle,
     config::{self, Config, SavedDevice, WindowSize},
-    media::{DualVirtualCameraSnapshot, MediaSession, VirtualCameraTarget},
+    media::{DualVirtualCameraSnapshot, MediaSession},
     notify,
     state::{
         AppState, Environment, Event, Peer, TransferRecord, device_display_name, probe_environment,
@@ -64,6 +64,7 @@ pub struct SessionView {
     pub calling_enabled: bool,
     pub audio_handoff_enabled: bool,
     pub dual_vcam: Option<DualVirtualCameraSnapshot>,
+    pub v4l2_vcam_active: bool,
     pub relay_app: Option<RelayApp>,
     pub relay_content: Option<RelayContent>,
     pub call: Option<CallSnapshot>,
@@ -220,7 +221,10 @@ pub enum UiCommand {
     OpenCamera {
         session_id: String,
         options: CameraOptions,
-        virtual_camera: Option<VirtualCameraTarget>,
+    },
+    SetV4l2VirtualCamera {
+        session_id: String,
+        target: Option<(CameraOptions, PathBuf)>,
     },
     CloseMedia {
         session_id: String,
@@ -324,6 +328,7 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
                 calling_enabled: c.calling_enabled(),
                 audio_handoff_enabled: c.audio_handoff_enabled(),
                 dual_vcam: c.dual_vcam_snapshot(),
+                v4l2_vcam_active: c.v4l2_vcam_active(),
                 relay_app: c.relay_app(),
                 relay_content: c.relay_content(),
                 call: c.call_snapshot(),
@@ -711,10 +716,9 @@ pub async fn run_actor(
                     UiCommand::OpenCamera {
                         session_id,
                         options,
-                        virtual_camera,
                     } => {
                         let title = app.config().language.text("viewer.phoneCamera").to_owned();
-                        match app.open_camera(&session_id, options, virtual_camera).await {
+                        match app.open_camera(&session_id, options).await {
                             Ok(media) => {
                                 let _ = signals.try_send(AppSignal::OpenViewer {
                                     session_id,
@@ -727,6 +731,12 @@ pub async fn run_actor(
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                             }
                         }
+                    }
+                    UiCommand::SetV4l2VirtualCamera { session_id, target } => {
+                        if let Err(err) = app.set_v4l2_virtual_camera(&session_id, target).await {
+                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                        }
+                        emit(&app).await;
                     }
                     UiCommand::CloseMedia { session_id, media_id } => {
                         let _ = app.close_media(&session_id, &media_id).await;
