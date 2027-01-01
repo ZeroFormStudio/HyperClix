@@ -3246,7 +3246,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-app"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3291,7 +3291,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-core"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3342,7 +3342,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-p2pd"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3367,7 +3367,7 @@ dependencies = [
 
 [[package]]
 name = "hyperclix-proto"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "aes",
  "aes-gcm",
