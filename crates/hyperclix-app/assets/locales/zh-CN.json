@@ -226,6 +226,7 @@
   "settings.floatingViewerWindow": "投屏窗口默认声明为浮动",
   "settings.floatingViewerWindowHint": "开启后在平铺窗口管理器中默认以浮动窗口打开",
   "settings.rightClickBack": "投屏右键映射为安卓返回键",
+  "settings.reverseScroll": "反转投屏窗口的滚动方向",
   "settings.hwDecode": "视频投屏硬件加速 ({backend})",
   "settings.hwDecodeHint": "关闭后改用 CPU 软件解码，下次打开投屏或相机时生效",
   "settings.audioPlayback": "投屏音频播放",

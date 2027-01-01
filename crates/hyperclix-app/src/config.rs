@@ -74,6 +74,7 @@ pub struct Config {
     pub auto_audio_handoff: bool,
     pub auto_mirror: bool,
     pub right_click_back: bool,
+    pub reverse_scroll: bool,
     pub floating_viewer_window: bool,
     pub hw_decode: bool,
     pub audio_playback: bool,
@@ -102,6 +103,7 @@ impl Default for Config {
             auto_audio_handoff: true,
             auto_mirror: true,
             right_click_back: true,
+            reverse_scroll: false,
             floating_viewer_window: false,
             hw_decode: true,
             audio_playback: true,
@@ -244,6 +246,7 @@ mod tests {
         );
         let legacy: Config = serde_json::from_str(r#"{"notify_on_receive":false}"#)?;
         assert!(!legacy.notify_on_transfer);
+        assert!(!legacy.reverse_scroll);
         for (lan, wifi) in [
             (None, None),
             (Some("first"), None),
@@ -268,6 +271,7 @@ mod tests {
             assert_eq!(Config::load(&path).await?, config);
         }
         config.auto_relay = false;
+        config.reverse_scroll = true;
         config.app_window_sizes.insert(
             "com.example.app".into(),
             WindowSize {

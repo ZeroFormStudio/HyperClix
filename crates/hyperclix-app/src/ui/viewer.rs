@@ -105,7 +105,7 @@ fn parse_volume_percent(raw: &str) -> Option<u32> {
     Some(trimmed.parse::<u32>().ok()?.min(GAIN_MAX_PCT))
 }
 
-fn wheel_input(delta: ScrollDelta) -> Option<(MouseAction, i32)> {
+fn wheel_input(delta: ScrollDelta, reverse: bool) -> Option<(MouseAction, i32)> {
     let (dx, dy) = match delta {
         ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
         ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
@@ -116,6 +116,7 @@ fn wheel_input(delta: ScrollDelta) -> Option<(MouseAction, i32)> {
     } else {
         (dx, MouseAction::WheelRight, MouseAction::WheelLeft)
     };
+    let distance = if reverse { -distance } else { distance };
     let action = if distance > 0.0 { positive } else { negative };
     (distance.abs() > 0.5).then(|| (action, distance.abs().round() as i32))
 }
@@ -1351,8 +1352,9 @@ impl Render for ViewerWindow {
                             this.send_mouse(MouseAction::Move, ev.position, state, 0);
                         }
                     }))
-                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, _| {
-                        if let Some((action, distance)) = wheel_input(ev.delta) {
+                    .on_scroll(cx.listener(|this, ev: &ScrollEvent, _, cx| {
+                        let reverse = this.store.read(cx).config.reverse_scroll;
+                        if let Some((action, distance)) = wheel_input(ev.delta, reverse) {
                             this.send_mouse(action, ev.position, 0, distance);
                         }
                     }))
@@ -1468,20 +1470,26 @@ mod tests {
 
     #[test]
     fn wheel_direction_is_only_encoded_in_the_action() {
-        for (sign, vertical, horizontal) in [
-            (1.0, MouseAction::WheelForward, MouseAction::WheelRight),
-            (-1.0, MouseAction::WheelBackward, MouseAction::WheelLeft),
+        use MouseAction::{WheelBackward, WheelForward, WheelLeft, WheelRight};
+
+        for (sign, reverse, vertical, horizontal) in [
+            (1.0, false, WheelForward, WheelRight),
+            (-1.0, false, WheelBackward, WheelLeft),
+            (1.0, true, WheelBackward, WheelLeft),
+            (-1.0, true, WheelForward, WheelRight),
         ] {
             assert_eq!(
-                wheel_input(ScrollDelta::Lines(point(0.0, 3.0 * sign))),
+                wheel_input(ScrollDelta::Lines(point(0.0, 3.0 * sign)), reverse),
                 Some((vertical, 360))
             );
             assert_eq!(
-                wheel_input(ScrollDelta::Pixels(point(px(7.8 * sign), px(2.0)))),
+                wheel_input(ScrollDelta::Pixels(point(px(7.8 * sign), px(2.0))), reverse),
                 Some((horizontal, 8))
             );
         }
-        assert_eq!(wheel_input(ScrollDelta::Lines(point(0.0, 0.0))), None);
+        let zero = ScrollDelta::Lines(point(0.0, 0.0));
+        assert_eq!(wheel_input(zero, false), None);
+        assert_eq!(wheel_input(zero, true), None);
     }
 
     fn sample_cfg(width: u32, height: u32, landscape: bool) -> ScreenConfig {

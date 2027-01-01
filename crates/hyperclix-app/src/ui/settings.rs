@@ -614,6 +614,14 @@ impl Render for SettingsPage {
                         |this, v, cx| this.mutate_config(cx, |c| c.right_click_back = v),
                         cx,
                     ))
+                    .child(self.toggle_row(
+                        "set-reverse-scroll",
+                        lang.text("settings.reverseScroll").to_owned(),
+                        None,
+                        cfg.reverse_scroll,
+                        |this, v, cx| this.mutate_config(cx, |c| c.reverse_scroll = v),
+                        cx,
+                    ))
                     .when(SUPPORTS_FLOATING_HINT, |col| {
                         col.child(self.toggle_row(
                             "set-float-viewer",

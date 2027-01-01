@@ -226,6 +226,7 @@
   "settings.floatingViewerWindow": "Float viewer windows by default",
   "settings.floatingViewerWindowHint": "Request floating placement on tiling window managers",
   "settings.rightClickBack": "Map right-click to Android Back in viewer",
+  "settings.reverseScroll": "Reverse scroll direction in the viewer",
   "settings.hwDecode": "Hardware Video Decoding ({backend})",
   "settings.hwDecodeHint": "Disable to use CPU software decoding (applies on next viewer open)",
   "settings.audioPlayback": "Mirror Audio Playback",
