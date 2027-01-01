@@ -24,11 +24,11 @@ use hyperclix_proto::{
             encode_kv_u32,
         },
         audio_handoff::{
-            AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget, RECEIVER_VERSION,
-            SafetyCipher, build_lyra_audio_app_data, build_safety_selection_json,
-            decode_safety_envelope, derive_control_auth_key, derive_receiver_device_id,
-            encode_safety_auth_ack_json, encode_safety_auth_json, encode_safety_envelope,
-            hmac_sha256_hex, is_safety_frame, parse_safety_auth_ack, parse_safety_auth_msg,
+            AudioDiscoveryIdentity, AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget,
+            RECEIVER_VERSION, SafetyCipher, build_safety_selection_json, decode_safety_envelope,
+            derive_control_auth_key, derive_receiver_device_id, encode_safety_auth_ack_json,
+            encode_safety_auth_json, encode_safety_envelope, hmac_sha256_hex, is_safety_frame,
+            parse_safety_auth_ack, parse_safety_auth_msg,
         },
     },
     service,
@@ -323,18 +323,21 @@ impl AudioHandoffController {
         });
 
         let mut tasks = Vec::new();
-        // Actively publish `_lyra-mdns._udp` on the explicitly selected LAN adapter.
+        // Actively publish `_lyra-mdns._udp`, `_mi-connect._udp`, and UDP 5355 `_miplay_lan._tcp`.
         if let Some(adapter_id) = bind_target.name.clone() {
-            let short_id = session.account().short_id();
-            let account_filter = session.account().ble_account_filter();
-            let adv_port = session.local_port().unwrap_or(bound_port);
-            let app_data =
-                build_lyra_audio_app_data(&short_id, account_filter, &local_name, adv_port);
+            let identity = AudioDiscoveryIdentity::new(&session.account().short_id(), &local_name);
+            let lyra_port = session.local_port().unwrap_or(bound_port);
             tasks.push(tokio::spawn(async move {
-                if let Err(err) =
-                    discovery::advertise_lan(&adapter_id, &short_id, &app_data, mdns_stop_rx).await
+                if let Err(err) = discovery::advertise_audio_lan(
+                    &adapter_id,
+                    &identity,
+                    lyra_port,
+                    bound_port,
+                    mdns_stop_rx,
+                )
+                .await
                 {
-                    tracing::warn!("audio handoff mDNS advertisement ended: {err:#}");
+                    tracing::warn!("audio handoff LAN discovery advertisement ended: {err:#}");
                 }
             }));
         }

@@ -5,6 +5,10 @@ use aes::{
     cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit},
 };
 use anyhow::{Context, Result, ensure};
+use base64::{
+    Engine as _,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
 use cbc::{Decryptor, Encryptor};
 use crc::{CRC_32_MPEG_2, Crc};
 use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
@@ -16,6 +20,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 pub const SERVICE: &str = crate::service::SMARTPLAY;
 pub const CONTROL_PORT: u16 = 8899;
+pub const MICONNECT_PORT: u16 = 56666;
+pub const LAN_DISCOVERY_PORT: u16 = 5355;
 pub const RECEIVER_VERSION: &str = "2.1.6082018";
 pub const RTSP_LIB_VERSION: &str = "audio-display-release4.0 2.1.6082018";
 pub const RTSP_USER_AGENT: &str = "stagefright/1.1 (Linux;Android 4.1)";
@@ -408,33 +414,137 @@ impl AudioMediaMetadata {
     }
 }
 
-/// Build the `_lyra-mdns._udp` binary `AppData` advertisement payload for audio handoff discovery.
-pub fn build_lyra_audio_app_data(
-    short_id: &str,
-    account_filter: [u8; 2],
-    name: &str,
-    port: u16,
-) -> Vec<u8> {
-    let adv_id = u32::from_str_radix(short_id, 16).unwrap_or(0);
-    let name_bytes = truncate_utf8_bytes(name, 48);
-    let mut out = Vec::with_capacity(32 + name_bytes.len());
-    // Flags: bit 0 = 2-byte account filter present, bit 6 = LAN discovery capability.
-    out.extend_from_slice(&0x0041u16.to_be_bytes());
-    // Receiver audio capability device type = 3.
-    out.push(0x03);
-    out.extend_from_slice(&adv_id.to_be_bytes());
-    out.extend_from_slice(&account_filter);
-    // Service capability descriptor TLV (kind 0, len 5) + audio endpoint port (kind 10).
-    out.extend_from_slice(&[0x00, 0x05, 0x19, 0x24, 0x10, 0x01, 0x03]);
-    out.extend_from_slice(&[0x0A, 0x03, 0x01]);
-    out.extend_from_slice(&port.to_be_bytes());
-    // Flags TLV (kind 1), display name TLV (kind 2), capability version TLV (kind 0x25).
-    out.extend_from_slice(&[0x01, 0x01, 0x80]);
-    out.push(0x02);
-    out.push(name_bytes.len() as u8);
-    out.extend_from_slice(name_bytes);
-    out.extend_from_slice(&[0x25, 0x01, 0x03]);
-    out
+/// Consistent receiver identity shared across `_lyra-mdns._udp`, `_mi-connect._udp`,
+/// and UDP 5355 `_miplay_lan._tcp` announcements so the phone correlates all three records.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AudioDiscoveryIdentity {
+    /// 8-char uppercase hex identifier (matches `mac[2..6]`).
+    pub device_id: String,
+    /// DNS-safe display label (no `.`, <= 27 UTF-8 bytes).
+    pub display_name: String,
+    /// Single-label DNS instance name `<display_name>(<10-char hash suffix>)`.
+    pub instance_name: String,
+    /// 4-char standard base64 of the 3-char base64url(SHA256(device_id)) prefix.
+    pub id_hash: String,
+    /// Stable locally-administered 6-byte MAC (`02:48:<device_id bytes>`).
+    pub mac: [u8; 6],
+    /// Standard base64 of `mac` (8 chars).
+    pub mac_b64: String,
+    /// Positive 31-bit integer ID derived from `mac[2..6]`.
+    pub stable_id: u32,
+}
+
+impl AudioDiscoveryIdentity {
+    pub fn new(short_id: &str, name: &str) -> Self {
+        let mut id_bytes = [0u8; 4];
+        if let Ok(parsed) = u32::from_str_radix(short_id.trim(), 16) {
+            id_bytes = parsed.to_be_bytes();
+        } else {
+            let digest = Sha256::digest(short_id.as_bytes());
+            id_bytes.copy_from_slice(&digest[..4]);
+        }
+        let device_id = format!(
+            "{:02X}{:02X}{:02X}{:02X}",
+            id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]
+        );
+        let mac = [0x02, 0x48, id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]];
+        let mac_b64 = STANDARD.encode(mac);
+        let stable_id = u32::from_be_bytes(id_bytes) & 0x7FFF_FFFF;
+
+        let hash = Sha256::digest(device_id.as_bytes());
+        let b64url = URL_SAFE_NO_PAD.encode(hash);
+        let id_hash = STANDARD.encode(&b64url.as_bytes()[..3]);
+        let suffix = &b64url[..10];
+
+        let sanitized: String = name
+            .trim()
+            .chars()
+            .map(|c| if c == '.' || c.is_control() { ' ' } else { c })
+            .collect();
+        let trimmed = sanitized.trim();
+        let display_name = if trimmed.is_empty() {
+            "HyperClix".to_owned()
+        } else {
+            std::str::from_utf8(truncate_utf8_bytes(trimmed, 27))
+                .unwrap_or("HyperClix")
+                .trim()
+                .to_owned()
+        };
+        let instance_name = format!("{display_name}({suffix})");
+
+        Self {
+            device_id,
+            display_name,
+            instance_name,
+            id_hash,
+            mac,
+            mac_b64,
+            stable_id,
+        }
+    }
+
+    pub fn mac_colon_upper(&self) -> String {
+        format!(
+            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+            self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
+        )
+    }
+
+    /// Binary `_lyra-mdns._udp` `AppData` payload for audio receiver discovery.
+    pub fn lyra_app_data(&self, port: u16) -> Vec<u8> {
+        let name_bytes = self.display_name.as_bytes();
+        let mut out = Vec::with_capacity(32 + name_bytes.len());
+        out.extend_from_slice(&[0x00, 0x40, 0x03]);
+        out.extend_from_slice(&self.mac[2..6]);
+        out.extend_from_slice(&[0x00, 0x05, 0x19, 0x24, 0x10, 0x01, 0x03]);
+        out.extend_from_slice(&[0x0A, 0x03, 0x01]);
+        out.extend_from_slice(&port.to_be_bytes());
+        out.extend_from_slice(&[0x01, 0x01, 0x80, 0x02, name_bytes.len() as u8]);
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&[0x25, 0x01, 0x03]);
+        out
+    }
+
+    /// TXT key-value pairs for `_mi-connect._udp.local.` (capability descriptor advertises TCP 8899).
+    pub fn miconnect_txt(&self) -> Vec<Vec<u8>> {
+        [
+            ("version", "196608"),
+            ("apps", "[5]"),
+            ("flags", "CgE="),
+            ("name", self.display_name.as_str()),
+            ("idHash", self.id_hash.as_str()),
+            ("dev", "3"),
+            ("sec", "4"),
+            ("appsData", "gQAEBIMiww=="),
+            ("mac", self.mac_b64.as_str()),
+        ]
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}").into_bytes())
+        .collect()
+    }
+
+    /// TXT `appdata=...` JSON string for UDP 5355 `_miplay_lan._tcp.local.`.
+    pub fn lan_discovery_txt(&self) -> String {
+        format!(
+            "appdata={{\"supportLyra\":true,\"mac\":\"{}\",\"ID\":{},\"type\":3,\"idhash\":\"{}\",\"extraAbility\":0}}",
+            self.mac_colon_upper(),
+            self.stable_id,
+            self.id_hash,
+        )
+    }
+}
+
+/// Mask middle two IPv4 octets in the receiver DebugInfo TXT format.
+pub fn encode_debug_ip(ip: Ipv4Addr) -> String {
+    let [a, b, c, d] = ip.octets();
+    let mask = |octet: u8| -> String {
+        octet
+            .to_string()
+            .bytes()
+            .map(|ch| (b'#' + (ch - b'0')) as char)
+            .collect()
+    };
+    format!("{a}.{}.{}.{d}", mask(b), mask(c))
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {

@@ -16,6 +16,8 @@ const GROUP: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 const PORT: u16 = 5353;
 const APP_DATA_PREFIX: &[u8] = b"AppData=";
 const SERVICE: &str = "_lyra-mdns._udp.local.";
+const MICONNECT_SERVICE: &str = "_mi-connect._udp.local.";
+const LAN_AUDIO_SERVICE: &str = "_miplay_lan._tcp.local.";
 
 pub(super) async fn browse(
     adapter: &LanAdapter,
@@ -47,10 +49,11 @@ pub(super) async fn browse(
     Ok(records.endpoints())
 }
 
-pub(super) async fn publish(
+pub(super) async fn publish_audio(
     adapter: &LanAdapter,
-    short_id: &str,
-    app_data: &[u8],
+    identity: &hyperclix_proto::messages::audio_handoff::AudioDiscoveryIdentity,
+    lyra_port: u16,
+    control_port: u16,
     mut stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     use base64::{Engine, engine::general_purpose::STANDARD};
@@ -58,17 +61,32 @@ pub(super) async fn publish(
         Record,
         rdata::{A, PTR, SRV, TXT},
     };
-    anyhow::ensure!(
-        short_id.len() == 8 && short_id.bytes().all(|b| b.is_ascii_hexdigit()),
-        "invalid discovery instance identity"
-    );
-    let socket = net::bind_multicast(adapter, GROUP, PORT)?;
-    let service = Name::from_ascii(SERVICE)?;
-    let instance = Name::from_ascii(format!("{short_id}.{SERVICE}"))?;
-    let host = Name::from_ascii(format!("{short_id}.local."))?;
-    let encoded = STANDARD.encode(app_data);
-    let build_response = |ttl: u32| -> Result<Vec<u8>> {
-        let mut parts: Vec<Vec<u8>> = encoded
+    use hyperclix_proto::messages::audio_handoff::{
+        LAN_DISCOVERY_PORT, MICONNECT_PORT, encode_debug_ip,
+    };
+
+    let mdns_sock = net::bind_multicast(adapter, GROUP, PORT)?;
+    let lan_sock = net::bind_multicast(adapter, GROUP, LAN_DISCOVERY_PORT)
+        .inspect_err(|err| tracing::warn!("UDP 5355 audio LAN discovery bind skipped: {err}"))
+        .ok();
+
+    let lyra_svc = Name::from_ascii(SERVICE)?;
+    let lyra_inst = Name::from_ascii(format!("{}.{SERVICE}", identity.device_id))?;
+    let micon_svc = Name::from_ascii(MICONNECT_SERVICE)?;
+    let micon_inst =
+        Name::from_labels([identity.instance_name.as_bytes()])?.append_domain(&micon_svc)?;
+    let lan_svc = Name::from_ascii(LAN_AUDIO_SERVICE)?;
+    let lan_inst =
+        Name::from_labels([identity.instance_name.as_bytes()])?.append_domain(&lan_svc)?;
+    let host = Name::from_ascii(format!("{}.local.", identity.device_id))?;
+
+    let app_data_b64 = STANDARD.encode(identity.lyra_app_data(lyra_port));
+    let masked_ip = encode_debug_ip(adapter.address);
+    let micon_txt_raw = identity.miconnect_txt();
+    let lan_txt_raw = identity.lan_discovery_txt();
+
+    let build_lyra = |txid: u16, ttl: u32, tag: &str| -> Result<Vec<u8>> {
+        let mut parts: Vec<Vec<u8>> = app_data_b64
             .as_bytes()
             .chunks(240)
             .map(|chunk| {
@@ -79,22 +97,24 @@ pub(super) async fn publish(
             .collect();
         parts.push(b"MediumType=8192".to_vec());
         parts.push(b"CH=0".to_vec());
+        parts.push(format!("DebugInfo={{msg:{tag}, ifname:STA, v4:{masked_ip}}}").into_bytes());
         parts.push(format!("TS={}", hyperclix_proto::epoch_ms()).into_bytes());
         let txt = TXT::try_new(parts.into_iter())?;
 
-        let mut msg = Message::response(0, OpCode::Query);
+        let mut msg = Message::response(txid, OpCode::Query);
+        msg.metadata.authoritative = true;
         msg.add_answer(Record::from_rdata(
-            service.clone(),
+            lyra_svc.clone(),
             ttl,
-            RData::PTR(PTR(instance.clone())),
+            RData::PTR(PTR(lyra_inst.clone())),
         ));
         msg.add_additional(Record::from_rdata(
-            instance.clone(),
+            lyra_inst.clone(),
             ttl,
             RData::SRV(SRV::new(0, 0, PORT, host.clone())),
         ));
         msg.add_additional(Record::from_rdata(
-            instance.clone(),
+            lyra_inst.clone(),
             ttl,
             RData::TXT(txt),
         ));
@@ -106,13 +126,76 @@ pub(super) async fn publish(
         Ok(msg.to_vec()?)
     };
 
-    // Initial 3-round burst so peers with cold caches discover the receiver immediately.
+    let build_micon = |txid: u16, ttl: u32| -> Result<Vec<u8>> {
+        let txt = TXT::try_new(micon_txt_raw.iter().cloned())?;
+        let mut msg = Message::response(txid, OpCode::Query);
+        msg.metadata.authoritative = true;
+        msg.add_answer(Record::from_rdata(
+            micon_svc.clone(),
+            ttl,
+            RData::PTR(PTR(micon_inst.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            micon_inst.clone(),
+            ttl,
+            RData::SRV(SRV::new(0, 0, MICONNECT_PORT, host.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            micon_inst.clone(),
+            ttl,
+            RData::TXT(txt),
+        ));
+        msg.add_additional(Record::from_rdata(
+            host.clone(),
+            ttl,
+            RData::A(A(adapter.address)),
+        ));
+        Ok(msg.to_vec()?)
+    };
+
+    let build_lan = |txid: u16, ttl: u32| -> Result<Vec<u8>> {
+        let txt = TXT::try_new([lan_txt_raw.as_bytes().to_vec()].into_iter())?;
+        let mut msg = Message::response(txid, OpCode::Query);
+        msg.metadata.authoritative = true;
+        msg.add_answer(Record::from_rdata(
+            lan_svc.clone(),
+            ttl,
+            RData::PTR(PTR(lan_inst.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            lan_inst.clone(),
+            ttl,
+            RData::SRV(SRV::new(0, 0, control_port, host.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            lan_inst.clone(),
+            ttl,
+            RData::TXT(txt),
+        ));
+        msg.add_additional(Record::from_rdata(
+            host.clone(),
+            ttl,
+            RData::A(A(adapter.address)),
+        ));
+        Ok(msg.to_vec()?)
+    };
+
+    // Initial 3-round burst across all discovery channels so phones with cold caches see us immediately.
     for round in 0..3 {
         if *stop.borrow() {
             return Ok(());
         }
-        let packet = build_response(120)?;
-        socket.send_to(&packet, (GROUP, PORT)).await?;
+        let _ = mdns_sock
+            .send_to(&build_lyra(0, 120, "announcement")?, (GROUP, PORT))
+            .await;
+        let _ = mdns_sock
+            .send_to(&build_micon(0, 120)?, (GROUP, PORT))
+            .await;
+        if let Some(sock) = &lan_sock {
+            let _ = sock
+                .send_to(&build_lan(0, 60)?, (GROUP, LAN_DISCOVERY_PORT))
+                .await;
+        }
         if round < 2 {
             tokio::select! {
                 _ = stop.changed() => if *stop.borrow() { break; },
@@ -126,7 +209,8 @@ pub(super) async fn publish(
         Duration::from_secs(30),
     );
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut buf = vec![0u8; u16::MAX as usize];
+    let mut mdns_buf = vec![0u8; 4096];
+    let mut lan_buf = vec![0u8; 4096];
 
     while !*stop.borrow() {
         tokio::select! {
@@ -136,34 +220,85 @@ pub(super) async fn publish(
                 }
             }
             _ = refresh.tick() => {
-                let packet = build_response(120)?;
-                let _ = socket.send_to(&packet, (GROUP, PORT)).await;
+                let _ = mdns_sock
+                    .send_to(&build_lyra(0, 120, "refresh")?, (GROUP, PORT))
+                    .await;
+                let _ = mdns_sock
+                    .send_to(&build_micon(0, 120)?, (GROUP, PORT))
+                    .await;
+                if let Some(sock) = &lan_sock {
+                    let _ = sock
+                        .send_to(&build_lan(0, 60)?, (GROUP, LAN_DISCOVERY_PORT))
+                        .await;
+                }
             }
-            received = socket.recv_from(&mut buf) => {
+            received = mdns_sock.recv_from(&mut mdns_buf) => {
                 let (len, sender) = received?;
-                let Ok(query) = Message::from_vec(&buf[..len]) else {
+                let Ok(query) = Message::from_vec(&mdns_buf[..len]) else {
                     continue;
                 };
-                if query.metadata.message_type == MessageType::Query
-                    && query
-                        .queries
-                        .iter()
-                        .any(|q| [&service, &instance, &host].contains(&q.name()))
+                if query.metadata.message_type != MessageType::Query {
+                    continue;
+                }
+                let wants_lyra = query
+                    .queries
+                    .iter()
+                    .any(|q| [&lyra_svc, &lyra_inst, &host].contains(&q.name()));
+                let wants_micon = query
+                    .queries
+                    .iter()
+                    .any(|q| [&micon_svc, &micon_inst, &host].contains(&q.name()));
+                let txid = query.id;
+                if wants_lyra {
+                    // Always multicast so HyperOS's multicast browse socket receives the reply.
+                    let mcast_pkt = build_lyra(txid, 120, "reply")?;
+                    let _ = mdns_sock.send_to(&mcast_pkt, (GROUP, PORT)).await;
+                    if sender.port() != PORT {
+                        let _ = mdns_sock.send_to(&mcast_pkt, sender).await;
+                    }
+                    tracing::debug!(%sender, "answered _lyra-mdns audio discovery query");
+                }
+                if wants_micon {
+                    let mcast_pkt = build_micon(txid, 120)?;
+                    let _ = mdns_sock.send_to(&mcast_pkt, (GROUP, PORT)).await;
+                    if sender.port() != PORT {
+                        let _ = mdns_sock.send_to(&mcast_pkt, sender).await;
+                    }
+                    tracing::debug!(%sender, "answered _mi-connect audio discovery query");
+                }
+            }
+            received = async { lan_sock.as_ref().unwrap().recv_from(&mut lan_buf).await }, if lan_sock.is_some() => {
+                let (len, sender) = received?;
+                let Ok(query) = Message::from_vec(&lan_buf[..len]) else {
+                    continue;
+                };
+                if query.metadata.message_type != MessageType::Query {
+                    continue;
+                }
+                if query
+                    .queries
+                    .iter()
+                    .any(|q| [&lan_svc, &lan_inst, &host].contains(&q.name()))
                 {
-                    let destination = if sender.port() == PORT {
-                        (GROUP, PORT).into()
-                    } else {
-                        sender
-                    };
-                    let packet = build_response(120)?;
-                    let _ = socket.send_to(&packet, destination).await;
-                    tracing::debug!("LAN audio capability mDNS query answered");
+                    let pkt = build_lan(query.id, 10)?;
+                    let _ = lan_sock.as_ref().unwrap().send_to(&pkt, sender).await;
+                    tracing::debug!(%sender, "answered UDP 5355 _miplay_lan discovery query");
                 }
             }
         }
     }
 
-    let _ = socket.send_to(&build_response(0)?, (GROUP, PORT)).await;
+    let _ = mdns_sock
+        .send_to(&build_lyra(0, 0, "goodbye")?, (GROUP, PORT))
+        .await;
+    let _ = mdns_sock
+        .send_to(&build_micon(0, 0)?, (GROUP, PORT))
+        .await;
+    if let Some(sock) = &lan_sock {
+        let _ = sock
+            .send_to(&build_lan(0, 0)?, (GROUP, LAN_DISCOVERY_PORT))
+            .await;
+    }
     Ok(())
 }
 

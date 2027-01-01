@@ -117,16 +117,17 @@ pub async fn discover_lan(
     mdns::browse(&adapter, duration, account_filter).await
 }
 
-/// Actively publish `_lyra-mdns._udp` capability records on the explicitly selected LAN adapter
-/// until `stop` becomes true, then send a TTL-0 goodbye before exiting.
-pub async fn advertise_lan(
+/// Actively publish audio handoff discovery records (`_lyra-mdns._udp`, `_mi-connect._udp`,
+/// and UDP 5355 `_miplay_lan._tcp`) on the explicitly selected LAN adapter until cancelled.
+pub async fn advertise_audio_lan(
     adapter_id: &str,
-    short_id: &str,
-    app_data: &[u8],
+    identity: &hyperclix_proto::messages::audio_handoff::AudioDiscoveryIdentity,
+    lyra_port: u16,
+    control_port: u16,
     stop: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
     let adapter = LanAdapter::resolve(adapter_id).await?;
-    mdns::publish(&adapter, short_id, app_data, stop).await
+    mdns::publish_audio(&adapter, identity, lyra_port, control_port, stop).await
 }
 
 pub async fn scan_ble(duration: Duration, account_filter: [u8; 2]) -> Result<Vec<BleDevice>> {
@@ -250,20 +251,24 @@ mod tests {
             (adv.same_account, adv.name.as_deref(), adv.advertising_id),
             (Some(true), Some("Mi14"), 0x1122_3344)
         );
-        let audio_adv = hyperclix_proto::messages::audio_handoff::build_lyra_audio_app_data(
+        let id = hyperclix_proto::messages::audio_handoff::AudioDiscoveryIdentity::new(
             "a1b2c3d4",
-            [0xAA, 0xBB],
-            "HyperClix",
-            39880,
+            "HyperClix.PC",
         );
+        assert_eq!(id.device_id, "A1B2C3D4");
+        assert_eq!(id.id_hash.len(), 4);
+        assert!(!id.instance_name.contains('.'));
+        assert!(id.lan_discovery_txt().contains(&format!("\"idhash\":\"{}\"", id.id_hash)));
+        assert!(id.miconnect_txt().iter().any(|r| r == format!("idHash={}", id.id_hash).as_bytes()));
+        let audio_adv = id.lyra_app_data(39880);
         assert_eq!(
-            parse_app_data(STANDARD.encode(&audio_adv).as_bytes(), Some([0xAA, 0xBB])),
+            parse_app_data(STANDARD.encode(&audio_adv).as_bytes(), None),
             Some(ParsedAppData {
-                name: "HyperClix".into(),
+                name: "HyperClix PC".into(),
                 port: 39880,
                 device_type: 3,
                 advertising_id: Some("a1b2c3d4".into()),
-                same_account: Some(true),
+                same_account: None,
             })
         );
     }
