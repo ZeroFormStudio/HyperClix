@@ -2,7 +2,7 @@
 //! direct in-memory frame publishing, and optional `sys::vcam` virtual camera feed.
 use super::{PlayerControl, audio::AudioTrack};
 use crate::{
-    media::{FrameFormat, PlaybackOptions, VideoFrame, YuvFormat},
+    media::{FrameFormat, PlaybackOptions, VideoFrame, VirtualCameraSink, YuvFormat},
     sys::{
         hwaccel,
         vcam::{VcamFormat, VirtualCamera},
@@ -11,7 +11,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use ffmpeg_next as av;
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -295,6 +298,7 @@ pub(super) fn decode(
     mut input: av::format::context::Input,
     options: &PlaybackOptions,
     control: &Arc<PlayerControl>,
+    run_replaced: &AtomicBool,
 ) -> Result<()> {
     let video = input
         .streams()
@@ -316,7 +320,7 @@ pub(super) fn decode(
 
     let mut seen_discontinuity = control.wfd_discontinuity_epoch();
     let mut recovery_started_at: Option<Instant> = None;
-    while !control.stopped.load(Ordering::Acquire) {
+    while !control.stopped.load(Ordering::Acquire) && !run_replaced.load(Ordering::Acquire) {
         // Fresh AVPacket each iteration so Drop invokes av_packet_unref and frees every buffer.
         let mut packet = av::Packet::empty();
         let eof = match packet.read(&mut input) {
@@ -375,11 +379,11 @@ pub(super) fn decode(
 #[derive(Default)]
 struct VideoOutput {
     yuv_scaler: Option<(
-        (av::format::Pixel, u32, u32),
+        (av::format::Pixel, u32, u32, u32, u32),
         av::software::scaling::Context,
     )>,
     bgra_scaler: Option<(
-        (av::format::Pixel, u32, u32),
+        (av::format::Pixel, u32, u32, u32, u32),
         av::software::scaling::Context,
     )>,
     vcam: Option<VirtualCamera>,
@@ -400,35 +404,57 @@ impl VideoOutput {
             format == av::format::Pixel::YUVJ420P || frame.color_range() == av::color::Range::JPEG;
         let pts_seconds = pts.unwrap_or(0.0);
 
-        if let Some(target) = &options.virtual_camera
-            && self
-                .vcam
-                .as_ref()
-                .is_none_or(|v| v.width() != width || v.height() != height)
-        {
-            let preferred_yuv = if format == av::format::Pixel::NV12 {
-                VcamFormat::Nv12
-            } else {
-                VcamFormat::I420
-            };
-            self.vcam = None;
-            self.vcam = Some(VirtualCamera::new(target, width, height, preferred_yuv)?);
-        }
+        let shared_vcam_info = match &options.virtual_camera {
+            Some(VirtualCameraSink::Owned(target)) => {
+                if self
+                    .vcam
+                    .as_ref()
+                    .is_none_or(|v| v.width() != width || v.height() != height)
+                {
+                    let preferred_yuv = if format == av::format::Pixel::NV12 {
+                        VcamFormat::Nv12
+                    } else {
+                        VcamFormat::I420
+                    };
+                    self.vcam = None;
+                    self.vcam = Some(VirtualCamera::new(target, width, height, preferred_yuv)?);
+                }
+                None
+            }
+            Some(VirtualCameraSink::Shared(shared)) => {
+                self.vcam = None;
+                let guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                Some((
+                    guard.width(),
+                    guard.height(),
+                    guard.wants_bgra(),
+                    guard.wants_yuv(),
+                ))
+            }
+            None => {
+                self.vcam = None;
+                None
+            }
+        };
 
+        let same_size_shared = shared_vcam_info
+            .filter(|&(vw, vh, _, _)| vw == width && vh == height);
         let need_yuv = matches!(
             options.output_format,
             FrameFormat::Nv12 | FrameFormat::Yuv420p
-        ) || self.vcam.as_ref().is_some_and(VirtualCamera::wants_yuv);
+        ) || self.vcam.as_ref().is_some_and(VirtualCamera::wants_yuv)
+            || same_size_shared.is_some_and(|(_, _, _, wy)| wy);
         let yuv_packed = if need_yuv {
-            Some(self.pack_yuv(frame, format, width, height)?)
+            Some(self.pack_yuv(frame, format, width, height, width, height)?)
         } else {
             None
         };
 
         let need_bgra = options.output_format == FrameFormat::Bgra
-            || self.vcam.as_ref().is_some_and(VirtualCamera::wants_bgra);
+            || self.vcam.as_ref().is_some_and(VirtualCamera::wants_bgra)
+            || same_size_shared.is_some_and(|(_, _, wb, _)| wb);
         let bgra_packed = if need_bgra {
-            Some(self.pack_bgra(frame, format, width, height)?)
+            Some(self.pack_bgra(frame, format, width, height, width, height)?)
         } else {
             None
         };
@@ -442,6 +468,47 @@ impl VideoOutput {
                 (fmt, bytes.as_slice())
             });
             vcam.write(bgra_packed.as_deref(), yuv_slice);
+        } else if let (
+            Some(VirtualCameraSink::Shared(shared)),
+            Some((vw, vh, wants_bgra, wants_yuv)),
+        ) = (&options.virtual_camera, shared_vcam_info)
+            && (wants_bgra || wants_yuv)
+        {
+            if vw == width && vh == height {
+                let yuv_slice = yuv_packed.as_ref().map(|(yuv_fmt, bytes)| {
+                    let fmt = match yuv_fmt {
+                        YuvFormat::Nv12 => VcamFormat::Nv12,
+                        YuvFormat::Yuv420p => VcamFormat::I420,
+                    };
+                    (fmt, bytes.as_slice())
+                });
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write(bgra_packed.as_deref(), yuv_slice);
+            } else {
+                let scaled_bgra = if wants_bgra {
+                    Some(self.pack_bgra(frame, format, width, height, vw, vh)?)
+                } else {
+                    None
+                };
+                let scaled_yuv = if wants_yuv {
+                    Some(self.pack_yuv(frame, format, width, height, vw, vh)?)
+                } else {
+                    None
+                };
+                let yuv_slice = scaled_yuv.as_ref().map(|(yuv_fmt, bytes)| {
+                    let fmt = match yuv_fmt {
+                        YuvFormat::Nv12 => VcamFormat::Nv12,
+                        YuvFormat::Yuv420p => VcamFormat::I420,
+                    };
+                    (fmt, bytes.as_slice())
+                });
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .write(scaled_bgra.as_deref(), yuv_slice);
+            }
         }
 
         let (frame_format, data) = match options.output_format {
@@ -474,39 +541,42 @@ impl VideoOutput {
         format: av::format::Pixel,
         width: u32,
         height: u32,
+        dst_width: u32,
+        dst_height: u32,
     ) -> Result<(YuvFormat, Vec<u8>)> {
-        match format {
-            av::format::Pixel::NV12 => Ok((YuvFormat::Nv12, pack_nv12(frame))),
-            av::format::Pixel::YUV420P | av::format::Pixel::YUVJ420P => {
-                Ok((YuvFormat::Yuv420p, pack_yuv420p(frame)))
-            }
-            _ => {
-                let def = (format, width, height);
-                if self.yuv_scaler.as_ref().is_none_or(|(d, _)| *d != def) {
-                    self.yuv_scaler = Some((
-                        def,
-                        av::software::scaling::Context::get(
-                            format,
-                            width,
-                            height,
-                            av::format::Pixel::YUV420P,
-                            width,
-                            height,
-                            av::software::scaling::flag::Flags::BILINEAR,
-                        )
-                        .context("create YUV420P converter")?,
-                    ));
+        if width == dst_width && height == dst_height {
+            match format {
+                av::format::Pixel::NV12 => return Ok((YuvFormat::Nv12, pack_nv12(frame))),
+                av::format::Pixel::YUV420P | av::format::Pixel::YUVJ420P => {
+                    return Ok((YuvFormat::Yuv420p, pack_yuv420p(frame)));
                 }
-                let mut yuv = av::frame::Video::empty();
-                self.yuv_scaler
-                    .as_mut()
-                    .unwrap()
-                    .1
-                    .run(frame, &mut yuv)
-                    .context("convert video frame to YUV420P")?;
-                Ok((YuvFormat::Yuv420p, pack_yuv420p(&yuv)))
+                _ => {}
             }
         }
+        let def = (format, width, height, dst_width, dst_height);
+        if self.yuv_scaler.as_ref().is_none_or(|(d, _)| *d != def) {
+            self.yuv_scaler = Some((
+                def,
+                av::software::scaling::Context::get(
+                    format,
+                    width,
+                    height,
+                    av::format::Pixel::YUV420P,
+                    dst_width,
+                    dst_height,
+                    av::software::scaling::flag::Flags::BILINEAR,
+                )
+                .context("create YUV420P converter")?,
+            ));
+        }
+        let mut yuv = av::frame::Video::empty();
+        self.yuv_scaler
+            .as_mut()
+            .unwrap()
+            .1
+            .run(frame, &mut yuv)
+            .context("convert video frame to YUV420P")?;
+        Ok((YuvFormat::Yuv420p, pack_yuv420p(&yuv)))
     }
 
     fn pack_bgra(
@@ -515,17 +585,19 @@ impl VideoOutput {
         format: av::format::Pixel,
         width: u32,
         height: u32,
+        dst_width: u32,
+        dst_height: u32,
     ) -> Result<Vec<u8>> {
-        if width == 0 || height == 0 {
+        if width == 0 || height == 0 || dst_width == 0 || dst_height == 0 {
             return Ok(Vec::new());
         }
-        let row_bytes = (width as usize)
+        let row_bytes = (dst_width as usize)
             .checked_mul(4)
             .context("BGRA row size overflow")?;
         let total_bytes = row_bytes
-            .checked_mul(height as usize)
+            .checked_mul(dst_height as usize)
             .context("BGRA buffer size overflow")?;
-        if format == av::format::Pixel::BGRA {
+        if format == av::format::Pixel::BGRA && width == dst_width && height == dst_height {
             let mut out = Vec::with_capacity(total_bytes);
             copy_plane(
                 &mut out,
@@ -536,7 +608,7 @@ impl VideoOutput {
             );
             return Ok(out);
         }
-        let def = (format, width, height);
+        let def = (format, width, height, dst_width, dst_height);
         if self.bgra_scaler.as_ref().is_none_or(|(d, _)| *d != def) {
             self.bgra_scaler = Some((
                 def,
@@ -545,8 +617,8 @@ impl VideoOutput {
                     width,
                     height,
                     av::format::Pixel::BGRA,
-                    width,
-                    height,
+                    dst_width,
+                    dst_height,
                     av::software::scaling::flag::Flags::FAST_BILINEAR,
                 )
                 .context("create BGRA converter")?,
@@ -737,7 +809,7 @@ mod tests {
         frame.data_mut(2).fill(128);
         let mut output = VideoOutput::default();
         let bgra = output
-            .pack_bgra(&frame, av::format::Pixel::YUV420P, 8, 4)
+            .pack_bgra(&frame, av::format::Pixel::YUV420P, 8, 4, 8, 4)
             .unwrap();
         assert_eq!(bgra.len(), 8 * 4 * 4);
         assert!(

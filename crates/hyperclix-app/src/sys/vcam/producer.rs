@@ -64,27 +64,48 @@ pub(super) fn open(spec: FrameSpec, scope: &str) -> Result<FrameMap> {
             &lock,
         )?
     });
-    FrameMap::map(mapping, mutex, spec.bytes())
+    FrameMap::map(mapping, mutex, spec.section_bytes())
+}
+
+pub(super) fn is_active(slot: &mut FrameMap, spec: FrameSpec) -> bool {
+    let offset = spec.bytes();
+    slot.access(10, |buf| {
+        u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap_or([0; 4])) != 0
+    })
+    .unwrap_or(false)
+}
+
+pub(super) fn clear(slot: &mut FrameMap, spec: FrameSpec) {
+    let pixels = spec.bytes();
+    slot.access(10, |dst| {
+        let (y, uv) = dst[..pixels].split_at_mut(pixels * 2 / 3);
+        y.fill(16);
+        uv.fill(128);
+    });
 }
 
 pub(super) fn write(slot: &mut FrameMap, spec: FrameSpec, format: VcamFormat, packed: &[u8]) {
-    if packed.len() != spec.bytes() {
+    let pixels = spec.bytes();
+    if packed.len() != pixels {
         return;
     }
-    slot.access(0, |dst| match format {
-        VcamFormat::Nv12 => dst.copy_from_slice(packed),
-        VcamFormat::I420 => {
-            let pixels = packed.len() / 3 * 2;
-            let (y, chroma) = packed.split_at(pixels);
-            let (u, v) = chroma.split_at(pixels / 4);
-            dst[..pixels].copy_from_slice(y);
-            for (pair, (&u, &v)) in dst[pixels..]
-                .as_chunks_mut::<2>()
-                .0
-                .iter_mut()
-                .zip(u.iter().zip(v))
-            {
-                *pair = [u, v];
+    slot.access(0, |dst| {
+        let dst = &mut dst[..pixels];
+        match format {
+            VcamFormat::Nv12 => dst.copy_from_slice(packed),
+            VcamFormat::I420 => {
+                let y_len = packed.len() / 3 * 2;
+                let (y, chroma) = packed.split_at(y_len);
+                let (u, v) = chroma.split_at(y_len / 4);
+                dst[..y_len].copy_from_slice(y);
+                for (pair, (&u, &v)) in dst[y_len..]
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(u.iter().zip(v))
+                {
+                    *pair = [u, v];
+                }
             }
         }
     });

@@ -61,7 +61,7 @@ pub(super) fn create_slot(attrs: &IMFAttributes, spec: FrameSpec) -> Result<Fram
             Some(&security),
             PAGE_READWRITE,
             0,
-            spec.bytes() as u32,
+            spec.section_bytes() as u32,
             &name,
         )
     };
@@ -70,11 +70,13 @@ pub(super) fn create_slot(attrs: &IMFAttributes, spec: FrameSpec) -> Result<Fram
     }
     let mapping = mapping.map(OwnedHandle::new);
     let mutex = OwnedHandle::new(mutex?);
-    let mut slot = FrameMap::map(mapping?, mutex, spec.bytes())?;
+    let mut slot = FrameMap::map(mapping?, mutex, spec.section_bytes())?;
     slot.access(20, |frame| {
-        let (y, uv) = frame.split_at_mut(spec.bytes() * 2 / 3);
+        let pixels = spec.bytes();
+        let (y, uv) = frame[..pixels].split_at_mut(pixels * 2 / 3);
         y.fill(16);
         uv.fill(128);
+        frame[pixels..pixels + 4].copy_from_slice(&1u32.to_le_bytes());
     });
     Ok(slot)
 }

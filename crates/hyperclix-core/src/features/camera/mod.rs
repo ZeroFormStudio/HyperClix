@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value as Json, json};
 use std::{
     net::Ipv4Addr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
     time::Duration,
 };
 use tokio::{
@@ -113,6 +113,9 @@ pub struct CameraPreview {
     cmd_rx: Mutex<broadcast::Receiver<ChannelEvent>>,
     p2p_ch: Option<Channel>,
     seq: AtomicU64,
+    hardware: HardwareInfo,
+    requested_size: (u32, u32),
+    camera_id: AtomicU32,
     options: CameraOptions,
     feed: CameraFeed,
     closed: watch::Sender<bool>,
@@ -159,11 +162,9 @@ impl CameraPreview {
         let mut cmd_rx = cmd_ch.subscribe();
 
         // 3. Execute JSON-RPC open -> configure -> startPreview (retry once after reassociate).
-        let (width, height) = resolve_preview_size(
-            hw.attributes(),
-            options.camera_id,
-            (options.width, options.height),
-        );
+        let requested_size = (options.width, options.height);
+        let (width, height) =
+            resolve_preview_size(hw.attributes(), options.camera_id, requested_size);
         if (width, height) != (options.width, options.height) {
             tracing::warn!(
                 camera_id = options.camera_id,
@@ -241,6 +242,9 @@ impl CameraPreview {
             cmd_rx: Mutex::new(cmd_rx),
             p2p_ch,
             seq,
+            hardware: hw,
+            requested_size,
+            camera_id: AtomicU32::new(options.camera_id),
             options,
             feed: CameraFeed {
                 ip: cfg.ip,
@@ -259,6 +263,90 @@ impl CameraPreview {
 
     pub fn feed(&self) -> &CameraFeed {
         &self.feed
+    }
+
+    pub fn camera_id(&self) -> u32 {
+        self.camera_id.load(Ordering::Acquire)
+    }
+
+    /// Switch the phone camera lens over the existing command channel without rebinding
+    /// hardware or sending a separate `close` RPC, returning the new WFD stream parameters.
+    pub async fn switch_camera(&self, next_camera_id: u32) -> Result<CameraFeed> {
+        ensure!(!self.cmd_ch.is_closed(), "camera command channel closed");
+        let prev_camera_id = self.camera_id();
+        let (width, height) = resolve_preview_size(
+            self.hardware.attributes(),
+            next_camera_id,
+            self.requested_size,
+        );
+        let streams = [CameraStream::preview(width, height)];
+        let timeout = self.options.timeout.min(Duration::from_secs(15));
+        let mut rx = self.cmd_rx.lock().await;
+        rpc_call(
+            &self.seq,
+            &self.cmd_ch,
+            &mut rx,
+            "open",
+            Some(json!([
+                1,
+                next_camera_id,
+                self.hardware.id(),
+                1,
+                null,
+                {"isComposing": false, "isSwitchingCamera": true}
+            ])),
+            timeout,
+        )
+        .await?;
+        let configured = rpc_call(
+            &self.seq,
+            &self.cmd_ch,
+            &mut rx,
+            "configure",
+            Some(json!([
+                1,
+                next_camera_id,
+                0,
+                0,
+                streams,
+                {"rotation": 0, "mirrorMode": 0, "disableCropRotateScale": false}
+            ])),
+            timeout,
+        )
+        .await?;
+        let mut opts = self.options.clone();
+        opts.camera_id = next_camera_id;
+        opts.width = width;
+        opts.height = height;
+        let cfg = parse_configure_result(&configured, &opts)?;
+        rpc_call(
+            &self.seq,
+            &self.cmd_ch,
+            &mut rx,
+            "startPreview",
+            Some(json!([1, next_camera_id, streams])),
+            timeout,
+        )
+        .await?;
+        self.camera_id.store(next_camera_id, Ordering::Release);
+        tracing::info!(
+            from = prev_camera_id,
+            to = next_camera_id,
+            width = cfg.width,
+            height = cfg.height,
+            port = cfg.port,
+            "switched remote phone camera lens"
+        );
+        Ok(CameraFeed {
+            ip: cfg.ip,
+            port: cfg.port,
+            key: cfg.key,
+            codec: cfg.codec,
+            width: cfg.width,
+            height: cfg.height,
+            local_ip: self.feed.local_ip,
+            bind_target: self.feed.bind_target.clone(),
+        })
     }
 
     pub fn is_closed(&self) -> bool {
@@ -287,7 +375,9 @@ impl CameraPreview {
             Ok(Json::Null)
         } else {
             let mut rx = self.cmd_rx.lock().await;
-            close_rpc(&self.seq, &self.cmd_ch, &mut rx, &self.options).await
+            let mut opts = self.options.clone();
+            opts.camera_id = self.camera_id();
+            close_rpc(&self.seq, &self.cmd_ch, &mut rx, &opts).await
         };
         self.close_channels();
         res.map(|_| ())

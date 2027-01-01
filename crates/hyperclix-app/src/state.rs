@@ -4,7 +4,10 @@ use crate::{
     clipboard::ClipboardBridge,
     config::{self, Config},
     logs::{LogHub, LogReader, log_environment},
-    media::{AudioHandoff, CallAudio, MediaSession, PlaybackOptions, VirtualCameraTarget},
+    media::{
+        AudioHandoff, CallAudio, DualVirtualCameraSnapshot, MediaSession, PlaybackOptions,
+        VcamEvent, VirtualCameraSink, VirtualCameraTarget, dual_vcam::DualVirtualCamera,
+    },
     notify::{self, Notifications},
     sys::{self, instance::Instance, tray::TrayHandle},
 };
@@ -128,6 +131,7 @@ pub struct Connection {
     call_audio: Option<CallAudio>,
     audio_handoff: Option<AudioHandoffController>,
     audio_handoff_media: Option<AudioHandoff>,
+    dual_vcam: Option<DualVirtualCamera>,
     pub media: HashMap<String, MediaSession>,
     pub apps: Vec<PhoneApp>,
     pub mirror_request: Option<(u64, bool)>,
@@ -150,6 +154,7 @@ impl Connection {
             call_audio: None,
             audio_handoff: None,
             audio_handoff_media: None,
+            dual_vcam: None,
             media: HashMap::new(),
             apps: vec![],
             mirror_request: None,
@@ -215,6 +220,14 @@ impl Connection {
         self.calling.as_ref()?.current()
     }
 
+    pub fn dual_vcam_snapshot(&self) -> Option<DualVirtualCameraSnapshot> {
+        self.dual_vcam.as_ref().map(DualVirtualCamera::snapshot)
+    }
+
+    pub fn dual_vcam_enabled(&self) -> bool {
+        self.dual_vcam.is_some()
+    }
+
     pub fn is_connected(&self) -> bool {
         matches!(self.handle, SessionHandle::Connected(_))
     }
@@ -242,6 +255,7 @@ pub enum Event {
     Core(Result<CoreEvent, broadcast::error::RecvError>),
     Clipboard(Result<ClipboardContent>),
     Notification(Result<(u32, Option<String>)>),
+    VirtualCamera(VcamEvent),
     Lifecycle(Lifecycle),
 }
 
@@ -279,6 +293,8 @@ pub struct AppState {
     audio_handoff_hub: AudioHandoffHub,
     notifications: Option<Notifications>,
     tray: Option<TrayHandle>,
+    vcam_tx: mpsc::UnboundedSender<VcamEvent>,
+    vcam_rx: mpsc::UnboundedReceiver<VcamEvent>,
     lifecycle: mpsc::UnboundedReceiver<Lifecycle>,
     _instance: Instance,
 }
@@ -312,6 +328,7 @@ impl AppState {
             .inspect_err(|e| tracing::warn!("notification service unavailable: {e}"))
             .ok();
         let (sink, events) = broadcast::channel(512);
+        let (vcam_tx, vcam_rx) = mpsc::unbounded_channel();
         sys::sync_context_menu(&TraySnapshot::default(), config.language.resolved()).await;
         tracing::info!(
             signed_in = account.is_some(),
@@ -336,6 +353,8 @@ impl AppState {
             audio_handoff_hub: AudioHandoffHub::default(),
             notifications,
             tray,
+            vcam_tx,
+            vcam_rx,
             lifecycle,
             _instance: instance,
         }))
@@ -395,6 +414,13 @@ impl AppState {
         let active = (!self.sessions.is_empty()).then_some(&self.config);
         let prev_dir = self.config.received_dir.clone();
         let prev_flat = self.config.received_flat;
+        let prev_vcam_cfg = (
+            self.config.auto_virtual_camera,
+            self.config.uses_native_virtual_camera(),
+            self.config.virtual_camera_name.clone(),
+            self.config.virtual_camera_resolution(),
+            self.config.language,
+        );
         self.config = next.save(&paths::config_path(), active).await?;
         self.logs.set_level(self.config.level()?)?;
         if let Some(tray) = &self.tray {
@@ -404,12 +430,54 @@ impl AppState {
         if prev_dir != self.config.received_dir || prev_flat != self.config.received_flat {
             self.rearm_idle_receivers();
         }
+        let next_vcam_cfg = (
+            self.config.auto_virtual_camera,
+            self.config.uses_native_virtual_camera(),
+            self.config.virtual_camera_name.clone(),
+            self.config.virtual_camera_resolution(),
+            self.config.language,
+        );
+        if prev_vcam_cfg != next_vcam_cfg {
+            self.sync_dual_virtual_cameras(prev_vcam_cfg.0, prev_vcam_cfg.1)
+                .await;
+        }
         if !self.config.notify_on_transfer
             && let Some(n) = &mut self.notifications
         {
             let _ = n.clear_transfers(None).await;
         }
         Ok(())
+    }
+
+    async fn sync_dual_virtual_cameras(&mut self, prev_auto: bool, prev_native: bool) {
+        let ids: Vec<String> = self.sessions.keys().cloned().collect();
+        let native = self.config.uses_native_virtual_camera()
+            && sys::virtual_camera_notice().is_none();
+        for id in ids {
+            let Some(conn) = self.sessions.get(&id) else {
+                continue;
+            };
+            if !conn.is_connected() || conn.summary().link_kind == LinkKind::Ble {
+                continue;
+            }
+            let currently_on = conn.dual_vcam_enabled();
+            if !native {
+                if currently_on {
+                    let _ = self.set_dual_virtual_camera(&id, false).await;
+                }
+                continue;
+            }
+            if currently_on {
+                let _ = self.set_dual_virtual_camera(&id, false).await;
+                if let Err(err) = self.set_dual_virtual_camera(&id, true).await {
+                    tracing::warn!("dual virtual camera re-registration failed: {err:#}");
+                }
+            } else if self.config.auto_virtual_camera && (!prev_auto || !prev_native)
+                && let Err(err) = self.set_dual_virtual_camera(&id, true).await
+            {
+                tracing::warn!("dual virtual camera start failed: {err:#}");
+            }
+        }
     }
 
     pub fn account(&self) -> Option<AccountSummary> {
@@ -610,6 +678,62 @@ impl AppState {
         {
             tracing::warn!("audio handoff start failed: {e}");
         }
+        if self.config.auto_virtual_camera
+            && self.config.uses_native_virtual_camera()
+            && sys::virtual_camera_notice().is_none()
+            && let Err(e) = self.set_dual_virtual_camera(id, true).await
+        {
+            tracing::warn!("dual virtual camera registration failed: {e:#}");
+        }
+    }
+
+    pub async fn set_dual_virtual_camera(&mut self, id: &str, on: bool) -> Result<()> {
+        if on {
+            ensure!(
+                self.config.uses_native_virtual_camera(),
+                "dual virtual camera requires PipeWire or Windows 11 Media Foundation"
+            );
+            if let Some(notice) = sys::virtual_camera_notice() {
+                anyhow::bail!("{}", self.config.language.text(notice));
+            }
+            let device_name = {
+                let conn = self.connection(id)?;
+                if conn.dual_vcam.is_some() {
+                    return Ok(());
+                }
+                ensure!(
+                    conn.summary().link_kind != LinkKind::Ble,
+                    "virtual camera requires a LAN or Wi-Fi Direct connection"
+                );
+                device_display_name(&conn.summary())
+            };
+            let (width, height) = self.config.virtual_camera_resolution();
+            let dual = DualVirtualCamera::register(
+                id.to_owned(),
+                &device_name,
+                &self.config.virtual_camera_name,
+                width,
+                height,
+                self.config.language,
+                self.vcam_tx.clone(),
+            )
+            .await?;
+            self.connection_mut(id)?.dual_vcam = Some(dual);
+        } else {
+            let active_media = {
+                let conn = self.connection_mut(id)?;
+                let Some(dual) = conn.dual_vcam.take() else {
+                    return Ok(());
+                };
+                dual.active_media_id
+                    .as_deref()
+                    .and_then(|mid| conn.media.remove(mid))
+            };
+            if let Some(media) = active_media {
+                let _ = media.close().await;
+            }
+        }
+        Ok(())
     }
 
     pub async fn set_ringing(&self, id: &str, enabled: bool) -> Result<()> {
@@ -756,8 +880,214 @@ impl AppState {
         self.prune_closed_media(id).await;
         let preview = CameraPreview::open(self.connection(id)?.session()?, options).await?;
         let mut opts = self.config.playback_options();
-        opts.virtual_camera = virtual_camera;
+        opts.virtual_camera = virtual_camera.map(VirtualCameraSink::Owned);
         self.register_media(id, MediaSession::open_camera(preview, opts).await?)
+    }
+
+    async fn start_dual_vcam_stream(&mut self, id: &str, camera_id: u32) -> Result<()> {
+        self.prune_closed_media(id).await;
+        let (session, width, height, sink) = {
+            let conn = self.connection(id)?;
+            let dual = conn
+                .dual_vcam
+                .as_ref()
+                .context("dual virtual camera is not registered")?;
+            (
+                conn.session()?.clone(),
+                dual.width(),
+                dual.height(),
+                dual.sink(camera_id),
+            )
+        };
+        let preview = CameraPreview::open(
+            &session,
+            CameraOptions {
+                camera_id,
+                width,
+                height,
+                ..CameraOptions::default()
+            },
+        )
+        .await?;
+        let mut opts = self.config.playback_options();
+        opts.virtual_camera = Some(VirtualCameraSink::Shared(sink));
+        let media = MediaSession::open_camera(preview, opts).await?;
+        let media_id = media.id().to_owned();
+        let mut closed_rx = media.subscribe_closed();
+        let vcam_tx = self.vcam_tx.clone();
+        let sid_watch = id.to_owned();
+        let mid_watch = media_id.clone();
+        tokio::spawn(async move {
+            if closed_rx.wait_for(|&closed| closed).await.is_ok() {
+                let _ = vcam_tx.send(VcamEvent::StreamClosed {
+                    session_id: sid_watch,
+                    media_id: mid_watch,
+                });
+            }
+        });
+        let conn = self.connection_mut(id)?;
+        conn.media.insert(media_id.clone(), media);
+        if let Some(dual) = conn.dual_vcam.as_mut() {
+            dual.active_camera_id = Some(camera_id);
+            dual.active_media_id = Some(media_id);
+        }
+        Ok(())
+    }
+
+    async fn handle_vcam_event(&mut self, event: VcamEvent) {
+        const START_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(250);
+        const STOP_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(1500);
+
+        match event {
+            VcamEvent::Demand {
+                session_id,
+                camera_id,
+                active,
+            } => {
+                let vcam_tx = self.vcam_tx.clone();
+                let Some(dual) = self
+                    .sessions
+                    .get_mut(&session_id)
+                    .and_then(|c| c.dual_vcam.as_mut())
+                else {
+                    return;
+                };
+                dual.note_demand(camera_id, active);
+                let desired = dual.desired_camera();
+                if desired == dual.active_camera_id {
+                    dual.cancel_reconcile();
+                } else {
+                    let delay = if desired.is_some() {
+                        START_DEBOUNCE
+                    } else {
+                        STOP_DEBOUNCE
+                    };
+                    dual.schedule_reconcile(session_id, delay, vcam_tx);
+                }
+            }
+            VcamEvent::Reconcile { session_id, seq } => {
+                self.prune_closed_media(&session_id).await;
+                let action = {
+                    let Some(conn) = self.sessions.get_mut(&session_id) else {
+                        return;
+                    };
+                    let Some(dual) = conn.dual_vcam.as_mut() else {
+                        return;
+                    };
+                    if dual.debounce_seq != seq {
+                        return;
+                    }
+                    if let Some(mid) = dual.active_media_id.as_deref()
+                        && !conn.media.contains_key(mid)
+                    {
+                        dual.active_media_id = None;
+                        dual.active_camera_id = None;
+                    }
+                    let desired = dual.desired_camera();
+                    let active_id = dual.active_camera_id;
+                    let active_media = dual
+                        .active_media_id
+                        .as_deref()
+                        .and_then(|mid| conn.media.get(mid).cloned());
+                    (desired, active_id, active_media)
+                };
+                match action {
+                    (None, _, Some(media)) => {
+                        let mid = media.id().to_owned();
+                        if let Some(conn) = self.sessions.get_mut(&session_id) {
+                            conn.media.remove(&mid);
+                            if let Some(dual) = conn.dual_vcam.as_mut() {
+                                dual.active_camera_id = None;
+                                dual.active_media_id = None;
+                                dual.clear_all();
+                            }
+                        }
+                        let _ = media.close().await;
+                    }
+                    (Some(target), Some(prev), Some(media)) if target != prev => {
+                        let next_sink = self
+                            .sessions
+                            .get(&session_id)
+                            .and_then(|c| c.dual_vcam.as_ref())
+                            .map(|d| {
+                                d.clear_sink(prev);
+                                d.sink(target)
+                            });
+                        let Some(next_sink) = next_sink else {
+                            return;
+                        };
+                        match media
+                            .switch_camera(target, Some(VirtualCameraSink::Shared(next_sink)))
+                            .await
+                        {
+                            Ok(()) => {
+                                if let Some(dual) = self
+                                    .sessions
+                                    .get_mut(&session_id)
+                                    .and_then(|c| c.dual_vcam.as_mut())
+                                {
+                                    dual.active_camera_id = Some(target);
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    from = prev,
+                                    to = target,
+                                    "in-place camera switch failed ({err:#}); reopening camera"
+                                );
+                                let mid = media.id().to_owned();
+                                if let Some(conn) = self.sessions.get_mut(&session_id) {
+                                    conn.media.remove(&mid);
+                                    if let Some(dual) = conn.dual_vcam.as_mut() {
+                                        dual.active_camera_id = None;
+                                        dual.active_media_id = None;
+                                    }
+                                }
+                                let _ = media.close().await;
+                                if let Err(open_err) =
+                                    self.start_dual_vcam_stream(&session_id, target).await
+                                {
+                                    tracing::warn!(
+                                        camera_id = target,
+                                        "fallback dual virtual camera open failed: {open_err:#}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    (Some(target), None, _) | (Some(target), _, None) => {
+                        if let Err(err) = self.start_dual_vcam_stream(&session_id, target).await {
+                            tracing::warn!(
+                                camera_id = target,
+                                "on-demand dual virtual camera start failed: {err:#}"
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            VcamEvent::StreamClosed {
+                session_id,
+                media_id,
+            } => {
+                let Some(conn) = self.sessions.get_mut(&session_id) else {
+                    return;
+                };
+                let matches = conn
+                    .dual_vcam
+                    .as_ref()
+                    .and_then(|d| d.active_media_id.as_deref())
+                    == Some(media_id.as_str());
+                if matches {
+                    if let Some(dual) = conn.dual_vcam.as_mut() {
+                        dual.active_camera_id = None;
+                        dual.active_media_id = None;
+                        dual.clear_all();
+                    }
+                    conn.media.remove(&media_id);
+                }
+            }
+        }
     }
 
     async fn prune_closed_media(&mut self, id: &str) {
@@ -787,8 +1117,16 @@ impl AppState {
     }
 
     pub async fn close_media(&mut self, session_id: &str, media_id: &str) -> Result<()> {
-        let media = self
-            .connection_mut(session_id)?
+        let conn = self.connection_mut(session_id)?;
+        if conn
+            .dual_vcam
+            .as_ref()
+            .and_then(|d| d.active_media_id.as_deref())
+            == Some(media_id)
+        {
+            return Ok(());
+        }
+        let media = conn
             .media
             .remove(media_id)
             .context("unknown media session")?;
@@ -986,6 +1324,7 @@ impl AppState {
     pub async fn next_event(&mut self) -> Event {
         tokio::select! {
             Some(action) = self.lifecycle.recv() => Event::Lifecycle(action),
+            Some(vcam) = self.vcam_rx.recv() => Event::VirtualCamera(vcam),
             event = self.events.recv() => Event::Core(event),
             content = self.clipboard.next() => Event::Clipboard(content),
             action = async {
@@ -1000,6 +1339,7 @@ impl AppState {
     pub async fn handle(&mut self, event: Event) -> Result<Option<Lifecycle>> {
         match event {
             Event::Lifecycle(action) => return Ok(Some(action)),
+            Event::VirtualCamera(vcam) => self.handle_vcam_event(vcam).await,
             Event::Core(event) => self.process_core(event).await,
             Event::Clipboard(content) => {
                 let content = content?;

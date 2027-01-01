@@ -80,6 +80,7 @@ pub struct Config {
     pub auto_relay: bool,
     pub auto_calling: bool,
     pub auto_audio_handoff: bool,
+    pub auto_virtual_camera: bool,
     pub auto_mirror: bool,
     pub right_click_back: bool,
     pub reverse_scroll: bool,
@@ -89,6 +90,8 @@ pub struct Config {
     pub virtual_camera_enabled: bool,
     pub virtual_camera_backend: VirtualCameraBackend,
     pub virtual_camera_name: String,
+    pub virtual_camera_width: u32,
+    pub virtual_camera_height: u32,
     pub virtual_camera_v4l2_device: String,
     pub log_level: String,
     pub saved_devices: Vec<SavedDevice>,
@@ -113,6 +116,7 @@ impl Default for Config {
             auto_relay: true,
             auto_calling: true,
             auto_audio_handoff: true,
+            auto_virtual_camera: true,
             auto_mirror: true,
             right_click_back: true,
             reverse_scroll: false,
@@ -122,6 +126,8 @@ impl Default for Config {
             virtual_camera_enabled: false,
             virtual_camera_backend: VirtualCameraBackend::PipeWire,
             virtual_camera_name: String::new(),
+            virtual_camera_width: 1280,
+            virtual_camera_height: 720,
             virtual_camera_v4l2_device: String::new(),
             log_level: "info".into(),
             saved_devices: Vec::new(),
@@ -173,6 +179,13 @@ impl Config {
             *sz = WindowSize::normalized(sz.width, sz.height);
         }
         self.virtual_camera_name = self.virtual_camera_name.trim().to_owned();
+        if !matches!(
+            (self.virtual_camera_width, self.virtual_camera_height),
+            (1280, 720) | (1920, 1080)
+        ) {
+            self.virtual_camera_width = 1280;
+            self.virtual_camera_height = 720;
+        }
         self.virtual_camera_v4l2_device = self.virtual_camera_v4l2_device.trim().to_owned();
         self.saved_devices
             .retain(|d| !d.id.trim().is_empty() && !d.name.trim().is_empty());
@@ -211,6 +224,21 @@ impl Config {
             audio: self.audio_playback,
             ..PlaybackOptions::default()
         }
+    }
+
+    pub fn uses_native_virtual_camera(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.virtual_camera_backend == VirtualCameraBackend::PipeWire
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
+    }
+
+    pub fn virtual_camera_resolution(&self) -> (u32, u32) {
+        (self.virtual_camera_width, self.virtual_camera_height)
     }
 
     pub fn upsert_saved_device(&mut self, device: SavedDevice) {

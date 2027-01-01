@@ -1,11 +1,13 @@
 //! In-process media coordinator wiring Core `Screen`, `CameraPreview`, and `CallController`
 //! streams directly to WFD receive, FFmpeg decode, OS audio/vcam, and GPUI-ready frames.
 pub mod call;
+pub(crate) mod dual_vcam;
 pub mod handoff;
 pub mod player;
 pub mod wfd;
 
 pub use call::CallAudio;
+pub use dual_vcam::{DualVirtualCameraSnapshot, VcamEvent};
 pub use handoff::AudioHandoff;
 pub use player::{DEFAULT_GAIN_BP, GAIN_MAX_BP};
 
@@ -13,7 +15,7 @@ use self::{
     player::MediaPlayer,
     wfd::{DEFAULT_QUEUE_BYTES, WfdControl, WfdEndpoint, WfdReceiver, byte_queue},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use hyperclix_core::{CameraCodec, CameraPreview, Screen, ScreenEvent};
 use std::{
     path::PathBuf,
@@ -61,12 +63,20 @@ pub enum VirtualCameraTarget {
     V4l2 { device: PathBuf },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
+pub(crate) enum VirtualCameraSink {
+    /// Decoder-owned virtual camera (manual V4L2 or single-shot preview).
+    Owned(VirtualCameraTarget),
+    /// Pre-registered OS virtual camera shared with the session's dual-camera host.
+    Shared(Arc<Mutex<crate::sys::vcam::VirtualCamera>>),
+}
+
+#[derive(Clone)]
 pub struct PlaybackOptions {
     pub hw_decode: bool,
     pub audio: bool,
     pub output_format: FrameFormat,
-    pub virtual_camera: Option<VirtualCameraTarget>,
+    pub(crate) virtual_camera: Option<VirtualCameraSink>,
 }
 
 impl Default for PlaybackOptions {
@@ -116,10 +126,12 @@ impl MediaSource {
 struct MediaSessionInner {
     id: String,
     source: MediaSource,
-    wfd_control: Arc<WfdControl>,
-    wfd: WfdReceiver,
+    options: Mutex<PlaybackOptions>,
+    wfd_control: Mutex<Arc<WfdControl>>,
+    wfd: Mutex<Option<WfdReceiver>>,
     player: MediaPlayer,
     watcher: Mutex<Option<JoinHandle<()>>>,
+    switch_lock: tokio::sync::Mutex<()>,
 }
 
 /// Unified live in-process media session for a mirrored desktop/app screen or phone camera.
@@ -223,7 +235,7 @@ impl MediaSession {
     ) -> Result<Self> {
         let wfd_control = WfdControl::new();
         let (writer, reader) = byte_queue(DEFAULT_QUEUE_BYTES);
-        let player = MediaPlayer::start(reader, hint, options, Arc::clone(&wfd_control));
+        let player = MediaPlayer::start(reader, hint, options.clone(), Arc::clone(&wfd_control));
         player.set_focus_muted(initial_focus_muted);
         let fail_control = Arc::clone(player.control());
         let wfd = match WfdReceiver::start(endpoint, Arc::clone(&wfd_control), writer, move |err| {
@@ -242,12 +254,100 @@ impl MediaSession {
             inner: Arc::new(MediaSessionInner {
                 id: uuid::Uuid::new_v4().to_string(),
                 source,
-                wfd_control,
-                wfd,
+                options: Mutex::new(options),
+                wfd_control: Mutex::new(wfd_control),
+                wfd: Mutex::new(Some(wfd)),
                 player,
                 watcher: Mutex::new(None),
+                switch_lock: tokio::sync::Mutex::new(()),
             }),
         })
+    }
+
+    pub fn is_shared_vcam(&self) -> bool {
+        matches!(
+            self.inner
+                .options
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .virtual_camera,
+            Some(VirtualCameraSink::Shared(_))
+        )
+    }
+
+    /// Switch the active phone camera lens over the existing `cameraCommand` channel and
+    /// rebind output to `next_sink` while keeping this `MediaSession` alive.
+    pub(crate) async fn switch_camera(
+        &self,
+        next_camera_id: u32,
+        next_sink: Option<VirtualCameraSink>,
+    ) -> Result<()> {
+        let _guard = self.inner.switch_lock.lock().await;
+        ensure!(!self.is_closed(), "camera session is closed");
+        let preview = self.camera().context("media session is not a camera")?;
+
+        let prev_wfd = self
+            .inner
+            .wfd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(wfd) = prev_wfd {
+            wfd.close().await;
+        }
+        self.inner.player.suspend_for_switch().await;
+
+        let feed = preview.switch_camera(next_camera_id).await?;
+        if self.is_closed() {
+            return Ok(());
+        }
+
+        let options = {
+            let mut opts = self.inner.options.lock().unwrap_or_else(|e| e.into_inner());
+            if next_sink.is_some() {
+                opts.virtual_camera = next_sink;
+            }
+            opts.clone()
+        };
+        let hint = match feed.codec {
+            CameraCodec::H264 => "camera.h264",
+            CameraCodec::H265 => "camera.hevc",
+        };
+        let endpoint = WfdEndpoint {
+            local_ip: feed.local_ip,
+            bind_target: feed.bind_target.clone(),
+            peer_ip: feed.ip,
+            port: feed.port,
+            camera: Some(feed),
+        };
+        let wfd_control = WfdControl::new();
+        let (writer, reader) = byte_queue(DEFAULT_QUEUE_BYTES);
+        self.inner
+            .player
+            .resume_after_switch(reader, hint, options, Arc::clone(&wfd_control));
+        let fail_control = Arc::clone(self.inner.player.control());
+        let wfd = match WfdReceiver::start(endpoint, Arc::clone(&wfd_control), writer, move |err| {
+            fail_control.fail(err);
+        })
+        .await
+        {
+            Ok(wfd) => wfd,
+            Err(err) => {
+                if !self.is_closed() {
+                    self.inner
+                        .player
+                        .fail_and_close(format!("camera reconnect failed: {err:#}"));
+                }
+                return Err(err);
+            }
+        };
+        *self
+            .inner
+            .wfd_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = wfd_control;
+        *self.inner.wfd.lock().unwrap_or_else(|e| e.into_inner()) = Some(wfd);
+        Ok(())
     }
 
     pub fn id(&self) -> &str {
@@ -313,7 +413,11 @@ impl MediaSession {
     }
 
     pub fn request_keyframe(&self) {
-        self.inner.wfd_control.request_keyframe();
+        self.inner
+            .wfd_control
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .request_keyframe();
     }
 
     pub fn stop(&self) {
@@ -327,12 +431,29 @@ impl MediaSession {
             handle.abort();
         }
         self.inner.player.stop();
-        self.inner.wfd.stop();
+        if let Some(wfd) = self
+            .inner
+            .wfd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            wfd.stop();
+        }
     }
 
     pub async fn close(&self) -> Result<()> {
         self.stop();
-        self.inner.wfd.close().await;
+        let _guard = self.inner.switch_lock.lock().await;
+        let wfd = self
+            .inner
+            .wfd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(wfd) = wfd {
+            wfd.close().await;
+        }
         let player_res = self.inner.player.close().await;
         let source_res = self.inner.source.close().await;
         player_res?;

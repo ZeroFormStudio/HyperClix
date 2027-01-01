@@ -155,6 +155,7 @@ struct LoopInit {
     streaming: Arc<AtomicBool>,
     negotiated: Arc<AtomicU8>,
     latest: Arc<Mutex<FrameSlot>>,
+    on_demand: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     rx: pw::channel::Receiver<PwCommand>,
     ready_tx: mpsc::SyncSender<Result<()>>,
 }
@@ -169,7 +170,13 @@ struct PipeWireCamera {
 }
 
 impl PipeWireCamera {
-    fn new(display_name: &str, width: u32, height: u32, preferred_yuv: VcamFormat) -> Result<Self> {
+    fn new(
+        display_name: &str,
+        width: u32,
+        height: u32,
+        preferred_yuv: VcamFormat,
+        on_demand: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    ) -> Result<Self> {
         super::init_pipewire();
         let display_name = match display_name.trim() {
             "" => DEFAULT_VIRTUAL_CAMERA_NAME.to_owned(),
@@ -191,6 +198,7 @@ impl PipeWireCamera {
             streaming: Arc::clone(&streaming),
             negotiated: Arc::clone(&negotiated),
             latest: Arc::clone(&latest),
+            on_demand,
             rx,
             ready_tx,
         };
@@ -218,6 +226,17 @@ impl PipeWireCamera {
                     "PipeWire virtual camera thread exited unexpectedly"
                 ))
             }
+        }
+    }
+
+    fn clear(&self) {
+        {
+            let mut slot = self.latest.lock().unwrap_or_else(|e| e.into_inner());
+            slot.format = None;
+            slot.data.clear();
+        }
+        if self.streaming.load(Ordering::Acquire) {
+            let _ = self.tx.send(PwCommand::Frame);
         }
     }
 
@@ -284,10 +303,24 @@ impl VirtualCamera {
         height: u32,
         preferred_yuv: VcamFormat,
     ) -> Result<Self> {
+        Self::new_with_demand(target, width, height, preferred_yuv, None)
+    }
+
+    pub(crate) fn new_with_demand(
+        target: &VirtualCameraTarget,
+        width: u32,
+        height: u32,
+        preferred_yuv: VcamFormat,
+        on_demand: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
+    ) -> Result<Self> {
         let backend = match target {
-            VirtualCameraTarget::Native { name } => {
-                Backend::PipeWire(PipeWireCamera::new(name, width, height, preferred_yuv)?)
-            }
+            VirtualCameraTarget::Native { name } => Backend::PipeWire(PipeWireCamera::new(
+                name,
+                width,
+                height,
+                preferred_yuv,
+                on_demand,
+            )?),
             VirtualCameraTarget::V4l2 { device } => {
                 Backend::V4l2(v4l2::V4l2Camera::new(device, width, height)?)
             }
@@ -297,6 +330,13 @@ impl VirtualCamera {
             height,
             backend,
         })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        match &mut self.backend {
+            Backend::PipeWire(cam) => cam.clear(),
+            Backend::V4l2(_) => {}
+        }
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -352,6 +392,7 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
         streaming,
         negotiated,
         latest,
+        on_demand,
         rx,
         ready_tx,
     } = init;
@@ -382,8 +423,13 @@ fn run_pw_loop_inner(init: LoopInit) -> Result<()> {
         .add_local_listener_with_user_data(PwFormat::Bgra)
         .state_changed(move |stream, _fmt, old, new| {
             let active = matches!(new, StreamState::Streaming);
-            streaming_state.store(active, Ordering::Release);
+            let prev = streaming_state.swap(active, Ordering::AcqRel);
             tracing::debug!("virtual camera state {old:?} -> {new:?}");
+            if prev != active
+                && let Some(tx) = &on_demand
+            {
+                let _ = tx.send(active);
+            }
             if active {
                 let _ = stream.trigger_process();
             }

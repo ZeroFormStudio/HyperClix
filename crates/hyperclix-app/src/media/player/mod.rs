@@ -33,8 +33,8 @@ pub(super) struct PlayerControl {
     audio_updates: watch::Sender<u64>,
     pub(super) focus_muted: AtomicBool,
     pub(super) recovering_video: AtomicBool,
-    wfd: Arc<WfdControl>,
-    queue: ByteQueueCloser,
+    wfd: Mutex<Arc<WfdControl>>,
+    queue: Mutex<ByteQueueCloser>,
     frame_seq: watch::Sender<u64>,
     closed: watch::Sender<bool>,
     pub(super) shared: Mutex<PlayerShared>,
@@ -52,8 +52,8 @@ impl PlayerControl {
             audio_updates,
             focus_muted: AtomicBool::new(false),
             recovering_video: AtomicBool::new(false),
-            wfd,
-            queue,
+            wfd: Mutex::new(wfd),
+            queue: Mutex::new(queue),
             frame_seq,
             closed,
             shared: Mutex::new(PlayerShared {
@@ -62,6 +62,19 @@ impl PlayerControl {
                 next_seq: 0,
             }),
         })
+    }
+
+    fn current_wfd(&self) -> Arc<WfdControl> {
+        Arc::clone(&self.wfd.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn replace_transport(&self, wfd: Arc<WfdControl>, queue: ByteQueueCloser) {
+        *self.wfd.lock().unwrap_or_else(|e| e.into_inner()) = wfd;
+        *self.queue.lock().unwrap_or_else(|e| e.into_inner()) = queue;
+        self.recovering_video.store(false, Ordering::Release);
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.stats.waiting_for_video_keyframe = false;
+        shared.stats.error = None;
     }
 
     pub(super) fn is_muted(&self) -> bool {
@@ -121,21 +134,21 @@ impl PlayerControl {
                 .waiting_for_video_keyframe = true;
             tracing::info!("video recovery active: {reason}");
         }
-        self.wfd.request_recovery_keyframe(reason);
+        self.current_wfd().request_recovery_keyframe(reason);
     }
 
     pub(super) fn remind_recovery_keyframe(&self, reason: &str) {
-        self.wfd.request_recovery_keyframe(reason);
+        self.current_wfd().request_recovery_keyframe(reason);
     }
 
     pub(super) fn wfd_discontinuity_epoch(&self) -> u64 {
-        self.wfd.discontinuity_epoch()
+        self.current_wfd().discontinuity_epoch()
     }
 
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
-        self.queue.close();
-        self.wfd.stop();
+        self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
+        self.current_wfd().stop();
         self.closed.send_replace(true);
     }
 
@@ -147,6 +160,16 @@ impl PlayerControl {
         }
     }
 
+    pub(crate) fn fail_and_close(&self, msg: String) {
+        self.fail(msg);
+        self.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+            .finished = true;
+        self.closed.send_replace(true);
+    }
+
     pub(super) fn audio_failed(&self, msg: String) {
         let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if shared.stats.audio_error.is_none() {
@@ -156,9 +179,16 @@ impl PlayerControl {
     }
 }
 
+struct DecoderRun {
+    replaced: Arc<AtomicBool>,
+    queue: ByteQueueCloser,
+    wfd: Arc<WfdControl>,
+    task: JoinHandle<()>,
+}
+
 pub(crate) struct MediaPlayer {
     control: Arc<PlayerControl>,
-    decoder: Mutex<Option<JoinHandle<()>>>,
+    decoder: Mutex<Option<DecoderRun>>,
 }
 
 impl MediaPlayer {
@@ -168,46 +198,46 @@ impl MediaPlayer {
         options: PlaybackOptions,
         wfd: Arc<WfdControl>,
     ) -> Self {
-        let control = PlayerControl::new(wfd, reader.closer());
-        let c = Arc::clone(&control);
-        let decoder = tokio::task::spawn_blocking(move || {
-            let counting = CountingReader {
-                reader,
-                control: Arc::clone(&c),
-            };
-            let result = (|| {
-                av::init()?;
-                let io = av::format::context::StreamIo::from_read(counting)?;
-                let mut dict = av::Dictionary::new();
-                let (probesize, analyzeduration) = probe_options(hint, options.audio);
-                dict.set("probesize", probesize);
-                dict.set("analyzeduration", analyzeduration);
-                let cancel = Arc::clone(&c);
-                let input = av::format::input_from_stream_with_interrupt(
-                    io,
-                    Some(hint),
-                    Some(dict),
-                    move || cancel.stopped.load(Ordering::Acquire),
-                )
-                .context("open/probe media stream")?;
-                decode::decode(input, &options, &c)
-            })();
-            if let Err(err) = result
-                && !c.stopped.load(Ordering::Acquire)
-            {
-                c.fail(format!("libav: {err:#}"));
-            }
-            c.shared
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .stats
-                .finished = true;
-            c.closed.send_replace(true);
-        });
+        let control = PlayerControl::new(Arc::clone(&wfd), reader.closer());
+        let run = spawn_decoder_run(Arc::clone(&control), reader, hint, options, wfd);
         Self {
             control,
-            decoder: Mutex::new(Some(decoder)),
+            decoder: Mutex::new(Some(run)),
         }
+    }
+
+    /// Stop only the active decoder run for an in-place stream switch without closing the session.
+    pub(crate) async fn suspend_for_switch(&self) {
+        let Some(run) = self
+            .decoder
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return;
+        };
+        run.replaced.store(true, Ordering::Release);
+        run.queue.close();
+        run.wfd.stop();
+        let _ = run.task.await;
+    }
+
+    /// Resume decoding on a newly negotiated stream while keeping the session alive.
+    pub(crate) fn resume_after_switch(
+        &self,
+        reader: ByteQueueReader,
+        hint: &'static str,
+        options: PlaybackOptions,
+        wfd: Arc<WfdControl>,
+    ) {
+        self.control
+            .replace_transport(Arc::clone(&wfd), reader.closer());
+        let run = spawn_decoder_run(Arc::clone(&self.control), reader, hint, options, wfd);
+        *self.decoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(run);
+    }
+
+    pub(crate) fn fail_and_close(&self, msg: String) {
+        self.control.fail_and_close(msg);
     }
 
     pub(super) fn control(&self) -> &Arc<PlayerControl> {
@@ -291,15 +321,76 @@ impl MediaPlayer {
 
     pub(crate) async fn close(&self) -> Result<()> {
         self.stop();
-        let task = self
+        let run = self
             .decoder
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        if let Some(task) = task {
-            task.await?;
+        if let Some(run) = run {
+            run.task.await?;
         }
         Ok(())
+    }
+}
+
+fn spawn_decoder_run(
+    control: Arc<PlayerControl>,
+    reader: ByteQueueReader,
+    hint: &'static str,
+    options: PlaybackOptions,
+    wfd: Arc<WfdControl>,
+) -> DecoderRun {
+    let queue = reader.closer();
+    let replaced = Arc::new(AtomicBool::new(false));
+    let run_replaced = Arc::clone(&replaced);
+    let c = control;
+    let task = tokio::task::spawn_blocking(move || {
+        let counting = CountingReader {
+            reader,
+            control: Arc::clone(&c),
+            replaced: Arc::clone(&run_replaced),
+        };
+        let result = (|| {
+            av::init()?;
+            let io = av::format::context::StreamIo::from_read(counting)?;
+            let mut dict = av::Dictionary::new();
+            let (probesize, analyzeduration) = probe_options(hint, options.audio);
+            dict.set("probesize", probesize);
+            dict.set("analyzeduration", analyzeduration);
+            let cancel = Arc::clone(&c);
+            let cancel_replaced = Arc::clone(&run_replaced);
+            let input = av::format::input_from_stream_with_interrupt(
+                io,
+                Some(hint),
+                Some(dict),
+                move || {
+                    cancel.stopped.load(Ordering::Acquire)
+                        || cancel_replaced.load(Ordering::Acquire)
+                },
+            )
+            .context("open/probe media stream")?;
+            decode::decode(input, &options, &c, &run_replaced)
+        })();
+        if run_replaced.load(Ordering::Acquire) {
+            return;
+        }
+        if let Err(err) = result
+            && !c.stopped.load(Ordering::Acquire)
+        {
+            c.fail(format!("libav: {err:#}"));
+        }
+        c.shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+            .finished = true;
+        c.closed.send_replace(true);
+    });
+    DecoderRun {
+        replaced,
+        queue,
+        wfd,
+        task,
     }
 }
 
@@ -322,11 +413,12 @@ fn probe_options(hint: &str, desktop_audio: bool) -> (&'static str, &'static str
 struct CountingReader {
     reader: ByteQueueReader,
     control: Arc<PlayerControl>,
+    replaced: Arc<AtomicBool>,
 }
 
 impl Read for CountingReader {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        if self.control.stopped.load(Ordering::Acquire) {
+        if self.control.stopped.load(Ordering::Acquire) || self.replaced.load(Ordering::Acquire) {
             self.reader.close();
             return Ok(0);
         }

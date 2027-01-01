@@ -44,6 +44,11 @@ impl FrameSpec {
         (self.width * self.height * 3 / 2) as usize
     }
 
+    /// Section size: NV12 pixel data followed by a 4-byte little-endian streaming flag (`0`/`1`).
+    pub fn section_bytes(self) -> usize {
+        self.bytes() + size_of::<u32>()
+    }
+
     pub fn names(self, scope: &str) -> (HSTRING, HSTRING) {
         let prefix = format!(r"{scope}\HyperClix.{:?}", self.id);
         (

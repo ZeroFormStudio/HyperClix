@@ -599,6 +599,14 @@ impl Render for SettingsPage {
                         cx,
                     ))
                     .child(self.toggle_row(
+                        "set-auto-vcam",
+                        lang.text("camera.autoEnableTitle").to_owned(),
+                        Some(lang.text("camera.autoEnableDesc").to_owned()),
+                        cfg.auto_virtual_camera,
+                        |this, v, cx| this.mutate_config(cx, |c| c.auto_virtual_camera = v),
+                        cx,
+                    ))
+                    .child(self.toggle_row(
                         "set-auto-mirror",
                         lang.text("settings.autoMirror").to_owned(),
                         None,

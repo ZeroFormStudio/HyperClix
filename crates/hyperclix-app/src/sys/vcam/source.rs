@@ -184,9 +184,10 @@ impl CameraStream {
                 false,
             )?;
             let plane: IMF2DBuffer = buffer.cast()?;
-            slot.access(30, |frame| plane.ContiguousCopyFrom(frame))
+            let bytes = self.spec.bytes();
+            slot.access(30, |frame| plane.ContiguousCopyFrom(&frame[..bytes]))
                 .ok_or(MF_E_INVALIDREQUEST)??;
-            buffer.SetCurrentLength(self.spec.bytes() as u32)?;
+            buffer.SetCurrentLength(bytes as u32)?;
             let sample = MFCreateSample()?;
             sample.AddBuffer(&buffer)?;
             sample.SetSampleTime(MFGetSystemTime())?;
@@ -263,6 +264,13 @@ impl IMFMediaSource_Impl for CameraSource_Impl {
         let stream = self.stream.get();
         let mut state = stream.active()?;
         state.running = false;
+        if let Some(slot) = state.slot.as_mut() {
+            let offset = stream.spec.bytes();
+            slot.access(20, |frame| {
+                frame[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+            });
+        }
+        state.slot = None;
         unsafe {
             stream.events.QueueEventParamVar(
                 MEStreamStopped.0 as u32,
@@ -288,6 +296,12 @@ impl IMFMediaSource_Impl for CameraSource_Impl {
         {
             let mut state = stream.active()?;
             state.shutdown = true;
+            if let Some(slot) = state.slot.as_mut() {
+                let offset = stream.spec.bytes();
+                slot.access(20, |frame| {
+                    frame[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+                });
+            }
             state.slot = None;
         }
         unsafe {

@@ -24,6 +24,7 @@ use std::{
     ptr,
     sync::{OnceLock, mpsc},
     thread,
+    time::Duration,
 };
 use windows::{
     Win32::{
@@ -122,7 +123,17 @@ impl VirtualCamera {
         target: &VirtualCameraTarget,
         width: u32,
         height: u32,
+        preferred: VcamFormat,
+    ) -> Result<Self> {
+        Self::new_with_demand(target, width, height, preferred, None)
+    }
+
+    pub(crate) fn new_with_demand(
+        target: &VirtualCameraTarget,
+        width: u32,
+        height: u32,
         _preferred: VcamFormat,
+        on_demand: Option<tokio::sync::mpsc::UnboundedSender<bool>>,
     ) -> Result<Self> {
         let display_name = match target {
             VirtualCameraTarget::Native { name } => match name.trim() {
@@ -150,7 +161,43 @@ impl VirtualCamera {
                     let _mf = Foundation::start()?;
                     let camera = start_camera(&name, spec)?;
                     let _ = ready.take().unwrap().send(Ok(()));
-                    let _ = quit.recv();
+                    if let Some(tx) = on_demand {
+                        let mut probe_slot: Option<FrameMap> = None;
+                        let mut active = false;
+                        loop {
+                            match quit.recv_timeout(Duration::from_millis(150)) {
+                                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                            let now_active = match probe_slot.as_mut() {
+                                Some(slot) => {
+                                    if producer::is_active(slot, spec) {
+                                        true
+                                    } else {
+                                        probe_slot = None;
+                                        false
+                                    }
+                                }
+                                None => match producer::open(spec, "Global") {
+                                    Ok(mut slot) => {
+                                        if producer::is_active(&mut slot, spec) {
+                                            probe_slot = Some(slot);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    }
+                                    Err(_) => false,
+                                },
+                            };
+                            if now_active != active {
+                                active = now_active;
+                                let _ = tx.send(active);
+                            }
+                        }
+                    } else {
+                        let _ = quit.recv();
+                    }
                     unsafe {
                         let _ = camera.Stop();
                         let removed = camera.Remove();
@@ -176,6 +223,15 @@ impl VirtualCamera {
             stop,
             worker: Some(worker),
         })
+    }
+
+    pub(crate) fn clear(&mut self) {
+        if let Some(slot) = &mut self.slot {
+            producer::clear(slot, self.spec);
+            if !producer::is_active(slot, self.spec) {
+                self.slot = None;
+            }
+        }
     }
 
     pub(crate) fn width(&self) -> u32 {
@@ -209,6 +265,10 @@ impl VirtualCamera {
             }
         }
         if let Some(slot) = &mut self.slot {
+            if !producer::is_active(slot, self.spec) {
+                self.slot = None;
+                return;
+            }
             producer::write(slot, self.spec, format, packed);
         }
     }

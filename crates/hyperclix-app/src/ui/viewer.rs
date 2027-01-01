@@ -448,6 +448,9 @@ impl ViewerWindow {
             return;
         }
         self.closed = true;
+        if self.media.is_shared_vcam() {
+            return;
+        }
         self.media.stop();
         self.store.read(cx).send(UiCommand::CloseMedia {
             session_id: self.session_id.clone(),
@@ -776,6 +779,16 @@ impl ViewerWindow {
         let weak_audio = cx.entity().downgrade();
         let weak_popover_close = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
+        let title_label = if let Some(cam) = self.media.camera() {
+            let lens = lang.text(if cam.camera_id() == 0 {
+                "camera.rear"
+            } else {
+                "camera.front"
+            });
+            format!("{} · {lens}", self.title)
+        } else {
+            self.title.clone()
+        };
 
         // Custom viewer header intentionally omits double-click maximize so users
         // cannot accidentally maximize and trigger an unwanted app resolution resize.
@@ -854,7 +867,7 @@ impl ViewerWindow {
                                     .text_xs()
                                     .font_semibold()
                                     .truncate()
-                                    .child(self.title.clone()),
+                                    .child(title_label),
                             ),
                     )
                     // Streamlined controls: nav cluster + audio popover + overflow menu
