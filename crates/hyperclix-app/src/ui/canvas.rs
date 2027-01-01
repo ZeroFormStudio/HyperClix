@@ -2258,6 +2258,8 @@ mod tests {
             relay_enabled: false,
             calling_enabled: false,
             audio_handoff_enabled: false,
+            dual_vcam: None,
+            v4l2_vcam_active: false,
             relay_app: None,
             relay_content: None,
             call: None,

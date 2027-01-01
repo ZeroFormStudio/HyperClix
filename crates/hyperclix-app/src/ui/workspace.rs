@@ -1,8 +1,6 @@
 //! Device workspace pages: Apps launcher, MiShare File Transfer, Clipboard Sync, and Phone Camera.
 #[cfg(target_os = "linux")]
 use crate::config::VirtualCameraBackend;
-#[cfg(target_os = "linux")]
-use gpui_component::label::Label;
 use crate::{
     media::DEFAULT_VIRTUAL_CAMERA_NAME,
     sys::window::CLIPBOARD_BACKEND_NAME,
@@ -18,6 +16,8 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Window, div, img, prelude::FluentBuilder as _,
     px,
 };
+#[cfg(target_os = "linux")]
+use gpui_component::label::Label;
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -1069,14 +1069,18 @@ impl CameraPage {
                 .placeholder(v4l2_placeholder)
         });
         #[cfg(target_os = "linux")]
-        cx.subscribe_in(&v4l2_device, window, |this, _, event: &InputEvent, _, cx| {
-            if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-                this.save_vcam_prefs(cx);
-            }
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &v4l2_device,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.save_vcam_prefs(cx);
+                }
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            },
+        )
         .detach();
 
         let probe = cx
@@ -1096,7 +1100,7 @@ impl CameraPage {
             .iter()
             .position(|&(w, h, _)| (w, h) == cfg.virtual_camera_resolution())
             .unwrap_or(0);
-        let mut page = Self {
+        let page = Self {
             store,
             camera_id: 0,
             preset_idx,
@@ -1112,7 +1116,11 @@ impl CameraPage {
             scanning_v4l2: false,
         };
         #[cfg(target_os = "linux")]
-        page.refresh_v4l2_devices(window, cx);
+        let page = {
+            let mut page = page;
+            page.refresh_v4l2_devices(window, cx);
+            page
+        };
         page
     }
 
@@ -1155,7 +1163,8 @@ impl CameraPage {
                 this.scanning_v4l2 = false;
                 let current_empty = this.v4l2_device.read(cx).value().trim().is_empty();
                 if current_empty
-                    && let Some(first) = devices.iter().find(|d| !d.busy).or_else(|| devices.first())
+                    && let Some(first) =
+                        devices.iter().find(|d| !d.busy).or_else(|| devices.first())
                 {
                     let path = first.path.display().to_string();
                     this.v4l2_device
@@ -1457,47 +1466,45 @@ impl Render for CameraPage {
                                             ),
                                     )
                                     .when(!self.v4l2_devices.is_empty(), |box_| {
-                                        box_.child(
-                                            h_flex().gap_2().flex_wrap().children(
-                                                self.v4l2_devices.iter().enumerate().map(
-                                                    |(idx, dev)| {
-                                                        let path = dev.path.display().to_string();
-                                                        let active = current_v4l2_path == path;
-                                                        let label = if dev.busy {
-                                                            format!(
-                                                                "{path} · {} ({busy_label})",
-                                                                dev.label
-                                                            )
-                                                        } else {
-                                                            format!("{path} · {}", dev.label)
-                                                        };
-                                                        Button::new(SharedString::from(format!(
-                                                            "cam-v4l2-dev-{idx}"
-                                                        )))
-                                                        .label(label)
-                                                        .xsmall()
-                                                        .when(active, |b| b.primary())
-                                                        .when(!active, |b| b.outline())
-                                                        .on_click(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                this.v4l2_device.update(
-                                                                    cx,
-                                                                    |input, cx| {
-                                                                        input.set_value(
-                                                                            path.clone(),
-                                                                            window,
-                                                                            cx,
-                                                                        );
-                                                                    },
-                                                                );
-                                                                this.save_vcam_prefs(cx);
-                                                                cx.notify();
-                                                            },
-                                                        ))
-                                                    },
-                                                ),
+                                        box_.child(h_flex().gap_2().flex_wrap().children(
+                                            self.v4l2_devices.iter().enumerate().map(
+                                                |(idx, dev)| {
+                                                    let path = dev.path.display().to_string();
+                                                    let active = current_v4l2_path == path;
+                                                    let label = if dev.busy {
+                                                        format!(
+                                                            "{path} · {} ({busy_label})",
+                                                            dev.label
+                                                        )
+                                                    } else {
+                                                        format!("{path} · {}", dev.label)
+                                                    };
+                                                    Button::new(SharedString::from(format!(
+                                                        "cam-v4l2-dev-{idx}"
+                                                    )))
+                                                    .label(label)
+                                                    .xsmall()
+                                                    .when(active, |b| b.primary())
+                                                    .when(!active, |b| b.outline())
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.v4l2_device.update(
+                                                                cx,
+                                                                |input, cx| {
+                                                                    input.set_value(
+                                                                        path.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.save_vcam_prefs(cx);
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                },
                                             ),
-                                        )
+                                        ))
                                     })
                                     .when(
                                         self.v4l2_devices.is_empty() && !self.scanning_v4l2,

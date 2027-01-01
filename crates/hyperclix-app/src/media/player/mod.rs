@@ -571,7 +571,7 @@ mod tests {
     #[test]
     fn latest_frame_slot_drops_stale_and_notifies_watchers() {
         let (_w, r) = crate::media::wfd::byte_queue(16);
-        let control = PlayerControl::new(WfdControl::new(), r.closer());
+        let control = PlayerControl::new(WfdControl::new(), r.closer(), None);
         let mut rx = control.frame_seq.subscribe();
         control.publish_frame(frame(1.0));
         control.publish_frame(frame(1.016));

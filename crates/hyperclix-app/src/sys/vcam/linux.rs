@@ -128,7 +128,9 @@ impl Drop for NodeSlotGuard {
         // Releasing the lowest slot lets the next session reuse `hyperclix-camera`
         // so OBS and other clients automatically re-attach to the saved node.
         if let Some(set) = ACTIVE_SLOTS.get() {
-            set.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.slot);
+            set.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&self.slot);
         }
     }
 }
@@ -552,46 +554,38 @@ fn fill_next_buffer(
             (Some(SourceFormat::Bgra), PwFormat::Rgba) if !slot.data.is_empty() => {
                 write_bgra_as_rgba(&mut dst[..len], &slot.data)
             }
-            (Some(SourceFormat::Nv12), PwFormat::Nv12) if !slot.data.is_empty() => {
-                write_yuv_frame(
-                    &mut dst[..len],
-                    &slot.data,
-                    VcamFormat::Nv12,
-                    VcamFormat::Nv12,
-                    width,
-                    height,
-                )
-            }
-            (Some(SourceFormat::Nv12), PwFormat::I420) if !slot.data.is_empty() => {
-                write_yuv_frame(
-                    &mut dst[..len],
-                    &slot.data,
-                    VcamFormat::Nv12,
-                    VcamFormat::I420,
-                    width,
-                    height,
-                )
-            }
-            (Some(SourceFormat::I420), PwFormat::I420) if !slot.data.is_empty() => {
-                write_yuv_frame(
-                    &mut dst[..len],
-                    &slot.data,
-                    VcamFormat::I420,
-                    VcamFormat::I420,
-                    width,
-                    height,
-                )
-            }
-            (Some(SourceFormat::I420), PwFormat::Nv12) if !slot.data.is_empty() => {
-                write_yuv_frame(
-                    &mut dst[..len],
-                    &slot.data,
-                    VcamFormat::I420,
-                    VcamFormat::Nv12,
-                    width,
-                    height,
-                )
-            }
+            (Some(SourceFormat::Nv12), PwFormat::Nv12) if !slot.data.is_empty() => write_yuv_frame(
+                &mut dst[..len],
+                &slot.data,
+                VcamFormat::Nv12,
+                VcamFormat::Nv12,
+                width,
+                height,
+            ),
+            (Some(SourceFormat::Nv12), PwFormat::I420) if !slot.data.is_empty() => write_yuv_frame(
+                &mut dst[..len],
+                &slot.data,
+                VcamFormat::Nv12,
+                VcamFormat::I420,
+                width,
+                height,
+            ),
+            (Some(SourceFormat::I420), PwFormat::I420) if !slot.data.is_empty() => write_yuv_frame(
+                &mut dst[..len],
+                &slot.data,
+                VcamFormat::I420,
+                VcamFormat::I420,
+                width,
+                height,
+            ),
+            (Some(SourceFormat::I420), PwFormat::Nv12) if !slot.data.is_empty() => write_yuv_frame(
+                &mut dst[..len],
+                &slot.data,
+                VcamFormat::I420,
+                VcamFormat::Nv12,
+                width,
+                height,
+            ),
             _ => {
                 fill_black(&mut dst[..len], target_format, width, height);
                 len
@@ -826,7 +820,13 @@ mod tests {
                 .find(|p| p.key == spa::sys::SPA_FORMAT_VIDEO_framerate)
                 .expect("framerate property");
             match &fps_prop.value {
-                Value::Choice(ChoiceValue::Fraction(Choice(_, ChoiceEnum::Enum { default, alternatives }))) => {
+                Value::Choice(ChoiceValue::Fraction(Choice(
+                    _,
+                    ChoiceEnum::Enum {
+                        default,
+                        alternatives,
+                    },
+                ))) => {
                     assert_eq!(*default, Fraction { num: 30, denom: 1 });
                     assert_eq!(
                         alternatives,

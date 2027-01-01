@@ -433,7 +433,9 @@ impl ViewerWindow {
                 .await;
             match res {
                 Ok(Ok(())) => {}
-                Ok(Err(err)) => tracing::warn!(camera_id = next_id, "camera switch failed: {err:#}"),
+                Ok(Err(err)) => {
+                    tracing::warn!(camera_id = next_id, "camera switch failed: {err:#}")
+                }
                 Err(err) => tracing::warn!("camera switch task failed: {err}"),
             }
             let _ = weak.update(cx, |this, cx| {

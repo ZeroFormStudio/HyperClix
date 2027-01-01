@@ -6,7 +6,7 @@ use crate::{
     logs::{LogHub, LogReader, log_environment},
     media::{
         AudioHandoff, CallAudio, DualVirtualCameraSnapshot, MediaSession, PlaybackOptions,
-        VcamEvent, VirtualCameraSink, VirtualCameraTarget, dual_vcam::DualVirtualCamera,
+        VcamEvent, VirtualCameraSink, dual_vcam::DualVirtualCamera,
     },
     notify::{self, Notifications},
     sys::{self, instance::Instance, tray::TrayHandle},
@@ -457,8 +457,8 @@ impl AppState {
 
     async fn sync_dual_virtual_cameras(&mut self, prev_auto: bool, prev_native: bool) {
         let ids: Vec<String> = self.sessions.keys().cloned().collect();
-        let native = self.config.uses_native_virtual_camera()
-            && sys::virtual_camera_notice().is_none();
+        let native =
+            self.config.uses_native_virtual_camera() && sys::virtual_camera_notice().is_none();
         for id in ids {
             let Some(conn) = self.sessions.get(&id) else {
                 continue;
@@ -478,7 +478,8 @@ impl AppState {
                 if let Err(err) = self.set_dual_virtual_camera(&id, true).await {
                     tracing::warn!("dual virtual camera re-registration failed: {err:#}");
                 }
-            } else if self.config.auto_virtual_camera && (!prev_auto || !prev_native)
+            } else if self.config.auto_virtual_camera
+                && (!prev_auto || !prev_native)
                 && let Err(err) = self.set_dual_virtual_camera(&id, true).await
             {
                 tracing::warn!("dual virtual camera start failed: {err:#}");
@@ -915,12 +916,12 @@ impl AppState {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (options, device);
-            bail!("V4L2 virtual camera output is only supported on Linux");
+            anyhow::bail!("V4L2 virtual camera output is only supported on Linux");
         }
 
         #[cfg(target_os = "linux")]
         {
-            let sink = VirtualCameraSink::Owned(VirtualCameraTarget::V4l2 { device });
+            let sink = VirtualCameraSink::Owned(crate::media::VirtualCameraTarget::V4l2 { device });
             if let Some(existing) = self.connection(id)?.find_camera_media().cloned() {
                 ensure!(
                     !existing.is_shared_vcam(),
@@ -937,12 +938,11 @@ impl AppState {
             let mut closed_rx = media.subscribe_closed();
             let vcam_tx = self.vcam_tx.clone();
             let sid_watch = id.to_owned();
-            let mid_watch = media_id.clone();
             tokio::spawn(async move {
                 if closed_rx.wait_for(|&closed| closed).await.is_ok() {
                     let _ = vcam_tx.send(VcamEvent::StreamClosed {
                         session_id: sid_watch,
-                        media_id: mid_watch,
+                        media_id,
                     });
                 }
             });
@@ -1189,10 +1189,7 @@ impl AppState {
             .as_ref()
             .and_then(|d| d.active_media_id.as_deref())
             == Some(media_id)
-            || conn
-                .media
-                .get(media_id)
-                .is_some_and(MediaSession::has_vcam)
+            || conn.media.get(media_id).is_some_and(MediaSession::has_vcam)
         {
             return Ok(());
         }

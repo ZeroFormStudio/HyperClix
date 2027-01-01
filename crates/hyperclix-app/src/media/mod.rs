@@ -66,6 +66,10 @@ pub enum VirtualCameraTarget {
 #[derive(Clone)]
 pub(crate) enum VirtualCameraSink {
     /// Decoder-owned virtual camera (manual V4L2 or single-shot preview).
+    #[cfg_attr(
+        not(target_os = "linux"),
+        expect(dead_code, reason = "constructed only by the Linux V4L2 output path")
+    )]
     Owned(VirtualCameraTarget),
     /// Pre-registered OS virtual camera shared with the session's dual-camera host.
     Shared(Arc<Mutex<crate::sys::vcam::VirtualCamera>>),

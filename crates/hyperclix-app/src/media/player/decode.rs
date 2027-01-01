@@ -3,8 +3,7 @@
 use super::{PlayerControl, audio::AudioTrack};
 use crate::{
     media::{
-        FrameFormat, PlaybackOptions, VideoFrame, VirtualCameraSink, VirtualCameraTarget,
-        YuvFormat,
+        FrameFormat, PlaybackOptions, VideoFrame, VirtualCameraSink, VirtualCameraTarget, YuvFormat,
     },
     sys::{
         hwaccel,
@@ -379,16 +378,13 @@ pub(super) fn decode(
     Ok(())
 }
 
+type ScalerKey = (av::format::Pixel, u32, u32, u32, u32);
+type CachedScaler = (ScalerKey, av::software::scaling::Context);
+
 #[derive(Default)]
 struct VideoOutput {
-    yuv_scaler: Option<(
-        (av::format::Pixel, u32, u32, u32, u32),
-        av::software::scaling::Context,
-    )>,
-    bgra_scaler: Option<(
-        (av::format::Pixel, u32, u32, u32, u32),
-        av::software::scaling::Context,
-    )>,
+    yuv_scaler: Option<CachedScaler>,
+    bgra_scaler: Option<CachedScaler>,
     vcam: Option<VirtualCamera>,
     vcam_target: Option<VirtualCameraTarget>,
 }
@@ -834,7 +830,7 @@ mod tests {
     fn gate_video_frame_freezes_on_corruption_until_clean_keyframe() {
         let (_w, r) = byte_queue(16);
         let wfd = WfdControl::new();
-        let control = PlayerControl::new(Arc::clone(&wfd), r.closer());
+        let control = PlayerControl::new(Arc::clone(&wfd), r.closer(), None);
 
         // First-frame protection: starts non-recovering so normal frames publish immediately.
         assert_eq!(

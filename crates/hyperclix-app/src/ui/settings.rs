@@ -669,10 +669,11 @@ impl Render for SettingsPage {
                     )
                     .when(!cfg.app_window_sizes.is_empty(), |col| {
                         col.child(
-                            v_flex()
-                                .gap_1p5()
-                                .children(cfg.app_window_sizes.iter().enumerate().map(
-                                    |(i, (pkg, sz))| {
+                            v_flex().gap_1p5().children(
+                                cfg.app_window_sizes
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (pkg, sz))| {
                                         let pkg_del = pkg.clone();
                                         h_flex()
                                             .justify_between()
@@ -716,8 +717,8 @@ impl Render for SettingsPage {
                                                         )),
                                                     ),
                                             )
-                                    },
-                                )),
+                                    }),
+                            ),
                         )
                     }),
             )

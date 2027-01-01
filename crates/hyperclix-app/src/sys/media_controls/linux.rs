@@ -68,8 +68,11 @@ impl Player {
             let stale_art = if old.metadata.cover_art != state.metadata.cover_art
                 || old.metadata.cover_url != state.metadata.cover_url
             {
-                let (next_url, next_file) =
-                    sync_art_url(&state.metadata, &paths::cache_dir(), player.art_file.as_deref());
+                let (next_url, next_file) = sync_art_url(
+                    &state.metadata,
+                    &paths::cache_dir(),
+                    player.art_file.as_deref(),
+                );
                 player.art_url = next_url;
                 if player.art_file != next_file {
                     std::mem::replace(&mut player.art_file, next_file)
@@ -404,7 +407,10 @@ mod tests {
         // Falling back to remote URL clears the local file handle.
         meta.cover_art = None;
         let (remote, none_file) = sync_art_url(&meta, &dir, Some(&file2));
-        assert_eq!(remote.as_deref(), Some("https://example.invalid/fallback.jpg"));
+        assert_eq!(
+            remote.as_deref(),
+            Some("https://example.invalid/fallback.jpg")
+        );
         assert!(none_file.is_none());
 
         std::fs::remove_dir_all(&dir)?;
