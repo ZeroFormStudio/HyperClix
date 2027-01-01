@@ -1,8 +1,10 @@
 //! Publish a single MPRIS player for the lifetime of a phone stream.
 use super::{PlaybackAction, Target};
 use anyhow::Result;
-use hyperclix_core::{AudioHandoffPhase, AudioHandoffSnapshot};
-use std::collections::HashMap;
+use hyperclix_core::{AudioHandoffPhase, AudioHandoffSnapshot, paths};
+use hyperclix_proto::messages::audio_handoff::{AudioMediaMetadata, cover_image_extension};
+use std::{collections::HashMap, path::PathBuf};
+use url::Url;
 use zbus::{
     Connection, fdo,
     zvariant::{ObjectPath, Value},
@@ -17,10 +19,14 @@ pub(super) struct Player {
 
 impl Player {
     pub(super) async fn start(target: Target, state: &AudioHandoffSnapshot) -> Result<Self> {
+        let mut art_file = None;
+        let art_url = sync_art_url(&state.metadata, &mut art_file);
         let transport = Transport {
             target,
             state: state.clone(),
             track: 1,
+            art_url,
+            art_file,
         };
         let bus = zbus::connection::Builder::session()?
             .serve_at(PATH, Root)?
@@ -54,6 +60,11 @@ impl Player {
                 || old.metadata.artist != state.metadata.artist
             {
                 player.track += 1;
+            }
+            if old.metadata.cover_art != state.metadata.cover_art
+                || old.metadata.cover_url != state.metadata.cover_url
+            {
+                player.art_url = sync_art_url(&state.metadata, &mut player.art_file);
             }
             player.metadata_changed(emitter).await?;
         }
@@ -119,6 +130,39 @@ struct Transport {
     target: Target,
     state: AudioHandoffSnapshot,
     track: u64,
+    art_url: Option<String>,
+    art_file: Option<PathBuf>,
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        if let Some(path) = self.art_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn sync_art_url(meta: &AudioMediaMetadata, art_file: &mut Option<PathBuf>) -> Option<String> {
+    if let Some(bytes) = meta.cover_art.as_deref()
+        && let Some(ext) = cover_image_extension(bytes)
+    {
+        let dir = paths::cache_dir();
+        let path = dir.join(format!("audio-handoff-cover.{ext}"));
+        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, bytes).is_ok() {
+            if let Some(prev) = art_file.replace(path.clone())
+                && prev != path
+            {
+                let _ = std::fs::remove_file(prev);
+            }
+            if let Ok(url) = Url::from_file_path(&path) {
+                return Some(url.into());
+            }
+        }
+    }
+    if let Some(prev) = art_file.take() {
+        let _ = std::fs::remove_file(prev);
+    }
+    meta.cover_url.clone()
 }
 
 fn micros(ms: u64) -> i64 {
@@ -193,6 +237,9 @@ impl Transport {
         }
         if meta.duration_ms > 0 {
             fields.insert("mpris:length", Value::from(micros(meta.duration_ms)));
+        }
+        if let Some(url) = self.art_url.as_deref() {
+            fields.insert("mpris:artUrl", Value::from(url));
         }
         fields
     }

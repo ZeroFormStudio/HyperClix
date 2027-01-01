@@ -1,5 +1,6 @@
-//! Audio handoff RTSP client (phone sends M1 OPTIONS first) with interleaved RTP and MultiPort.
-use super::decrypt::AudioTsDecryptor;
+//! Audio handoff RTSP client (phone sends M1 OPTIONS first) with interleaved RTP, MultiPort,
+//! UDP clock sync (`wfd_timer_server_port` + `TIME_OFFSET`), and periodic `VIDEO_LATENCY` reports.
+use super::{HandoffSync, decrypt::AudioTsDecryptor};
 use crate::media::wfd::{
     ByteQueueWriter, QueuePush,
     rtsp::{RtspMessage, parse_rtsp},
@@ -8,12 +9,13 @@ use crate::media::wfd::{
 use anyhow::{Context, Result};
 use hyperclix_core::net::{self, NetBindTarget};
 use hyperclix_proto::messages::audio_handoff::{
-    RTSP_CAPABILITIES_BODY, RTSP_LIB_VERSION, RTSP_USER_AGENT, hmac_sha256_hex,
+    RTSP_CAPABILITIES_BODY, RTSP_LIB_VERSION, RTSP_USER_AGENT, TIMER_PACKET_LEN,
+    decode_timer_response, encode_timer_request, hmac_sha256_hex, parse_timer_server_port,
 };
 use rand::RngCore;
 use std::{
     collections::BTreeMap,
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -21,11 +23,17 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::watch,
+    task::JoinHandle,
 };
 use zeroize::Zeroizing;
 
 const RTSP_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const RTSP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+const RTSP_LATENCY_REPORT_INTERVAL: Duration = Duration::from_secs(2);
+const TIMER_BURST_SAMPLES: u32 = 5;
+const TIMER_BURST_INTERVAL: Duration = Duration::from_millis(100);
+const TIMER_STEADY_INTERVAL: Duration = Duration::from_secs(2);
+const TIMER_PROBE_TIMEOUT: Duration = Duration::from_millis(400);
 
 pub(super) struct HandoffRtspParams {
     pub local_ip: Ipv4Addr,
@@ -35,6 +43,7 @@ pub(super) struct HandoffRtspParams {
     pub stream_key: Arc<Mutex<Option<Zeroizing<[u8; 16]>>>>,
     pub rtsp_auth_key: Zeroizing<String>,
     pub fallback_auth_key: Zeroizing<String>,
+    pub sync: Arc<HandoffSync>,
 }
 
 enum StreamItem {
@@ -145,6 +154,9 @@ struct RtspClientState {
     local_auth_msg: String,
     image_port: u16,
     multi_port: u16,
+    image_sock: Option<TcpStream>,
+    multi_sock: Option<TcpStream>,
+    timer_task: TimerTaskGuard,
 }
 
 impl RtspClientState {
@@ -162,6 +174,9 @@ impl RtspClientState {
             local_auth_msg: hex::encode(rnd),
             image_port: 0,
             multi_port: 0,
+            image_sock: None,
+            multi_sock: None,
+            timer_task: TimerTaskGuard(None),
         }
     }
 
@@ -192,6 +207,98 @@ async fn connect_pinned(
         net::connect_tcp_timeout(local_ip, peer_ip, port, bind_opt, RTSP_CONNECT_TIMEOUT).await?;
     let _ = stream.set_nodelay(true);
     Ok(stream)
+}
+
+struct TimerTaskGuard(Option<JoinHandle<()>>);
+
+impl Drop for TimerTaskGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+async fn run_timer_sync(
+    local_ip: Ipv4Addr,
+    bind_target: NetBindTarget,
+    peer_ip: Ipv4Addr,
+    timer_port: u16,
+    sync: Arc<HandoffSync>,
+    mut stop: watch::Receiver<bool>,
+) {
+    let bind_opt = bind_target.name.as_ref().map(|_| &bind_target);
+    let socket = match net::bind_udp(local_ip, 0, bind_opt).await {
+        Ok(sock) => sock,
+        Err(err) => {
+            tracing::debug!(%local_ip, timer_port, "audio clock-sync UDP bind failed: {err}");
+            return;
+        }
+    };
+    let target = SocketAddr::from((peer_ip, timer_port));
+    let mut seq = 1u32;
+    let mut buf = [0u8; 64];
+    tracing::info!(%peer_ip, timer_port, "audio handoff UDP clock sync started");
+
+    while !*stop.borrow() {
+        let req = encode_timer_request(sync.now_us(), seq);
+        if let Err(err) = socket.send_to(&req, target).await {
+            tracing::debug!(%target, "audio clock-sync probe send failed: {err}");
+        } else {
+            let deadline = tokio::time::Instant::now() + TIMER_PROBE_TIMEOUT;
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                let recv = tokio::select! {
+                    biased;
+                    changed = stop.changed() => {
+                        if changed.is_err() || *stop.borrow() {
+                            return;
+                        }
+                        continue;
+                    }
+                    res = tokio::time::timeout(remaining, socket.recv_from(&mut buf)) => res,
+                };
+                match recv {
+                    Ok(Ok((n, from)))
+                        if n == TIMER_PACKET_LEN && from.ip() == IpAddr::V4(peer_ip) =>
+                    {
+                        let pkt: &[u8; TIMER_PACKET_LEN] =
+                            buf[..TIMER_PACKET_LEN].try_into().expect("checked length");
+                        if let Some((offset_us, rtt_us)) =
+                            decode_timer_response(pkt, seq, sync.now_us())
+                        {
+                            sync.record_clock_sample(offset_us, rtt_us);
+                            break;
+                        }
+                    }
+                    Ok(Ok(_)) => continue,
+                    Ok(Err(err)) => {
+                        tracing::debug!(%target, "audio clock-sync recv failed: {err}");
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        let wait = if seq < TIMER_BURST_SAMPLES {
+            TIMER_BURST_INTERVAL
+        } else {
+            TIMER_STEADY_INTERVAL
+        };
+        seq = seq.wrapping_add(1).max(1);
+        tokio::select! {
+            biased;
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
 }
 
 async fn run_once(
@@ -227,14 +334,17 @@ async fn run_once(
     let mut multi_chunk = [0u8; 8192];
     let mut image_chunk = [0u8; 4096];
 
-    let mut image_sock: Option<TcpStream> = None;
-    let mut multi_sock: Option<TcpStream> = None;
     let mut audio_on_multi = false;
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + RTSP_KEEPALIVE_INTERVAL,
         RTSP_KEEPALIVE_INTERVAL,
     );
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut latency_report = tokio::time::interval_at(
+        tokio::time::Instant::now() + RTSP_LATENCY_REPORT_INTERVAL,
+        RTSP_LATENCY_REPORT_INTERVAL,
+    );
+    latency_report.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let result: std::result::Result<(), HandoffRtspError> = async {
         loop {
@@ -255,6 +365,23 @@ async fn run_once(
                             "GET_PARAMETER",
                             "rtsp://localhost/wfd1.0",
                             &[("Session", session)],
+                        ).await;
+                    }
+                }
+                _ = latency_report.tick(), if state.playing => {
+                    let delay_us = params.sync.audio_delay_us();
+                    if delay_us > 0
+                        && let Some(session) = state.session_id.clone()
+                    {
+                        let delay_ms = delay_us.div_ceil(1000);
+                        let _ = state.send_req(
+                            &mut rtsp_sock,
+                            "VIDEO_LATENCY",
+                            "rtsp://localhost/wfd1.0",
+                            &[
+                                ("Session", session),
+                                ("VideoLatency", delay_ms.to_string()),
+                            ],
                         ).await;
                     }
                 }
@@ -297,8 +424,7 @@ async fn run_once(
                                     &msg,
                                     auth_key,
                                     params,
-                                    &mut image_sock,
-                                    &mut multi_sock,
+                                    &stop,
                                 )
                                 .await?
                                 {
@@ -312,12 +438,12 @@ async fn run_once(
                         break;
                     }
                 }
-                n = async { multi_sock.as_mut().unwrap().read(&mut multi_chunk).await }, if multi_sock.is_some() => {
+                n = async { state.multi_sock.as_mut().unwrap().read(&mut multi_chunk).await }, if state.multi_sock.is_some() => {
                     match n {
                         // Only the socket carrying RTP determines the stream lifetime.
                         Ok(0) | Err(_) if audio_on_multi => break,
                         Ok(0) | Err(_) => {
-                            multi_sock = None;
+                            state.multi_sock = None;
                         }
                         Ok(n) => {
                             multi_buf.extend_from_slice(&multi_chunk[..n]);
@@ -345,9 +471,9 @@ async fn run_once(
                         }
                     }
                 }
-                n = async { image_sock.as_mut().unwrap().read(&mut image_chunk).await }, if image_sock.is_some() => {
+                n = async { state.image_sock.as_mut().unwrap().read(&mut image_chunk).await }, if state.image_sock.is_some() => {
                     if !matches!(n, Ok(1..)) {
-                        image_sock = None;
+                        state.image_sock = None;
                     }
                 }
             }
@@ -411,14 +537,35 @@ fn push_rtp_packet(
     !matches!(writer.push(ts), QueuePush::Closed)
 }
 
+fn maybe_start_timer_sync(
+    raw_header: &str,
+    params: &HandoffRtspParams,
+    timer_task: &mut TimerTaskGuard,
+    stop: &watch::Receiver<bool>,
+) {
+    if timer_task.0.is_some() {
+        return;
+    }
+    let Some(timer_port) = parse_timer_server_port(raw_header, params.peer_ip) else {
+        return;
+    };
+    timer_task.0 = Some(tokio::spawn(run_timer_sync(
+        params.local_ip,
+        params.bind_target.clone(),
+        params.peer_ip,
+        timer_port,
+        Arc::clone(&params.sync),
+        stop.clone(),
+    )));
+}
+
 async fn handle_rtsp_msg(
     socket: &mut TcpStream,
     state: &mut RtspClientState,
     msg: &RtspMessage,
     auth_key: &str,
     params: &HandoffRtspParams,
-    image_sock: &mut Option<TcpStream>,
-    multi_sock: &mut Option<TcpStream>,
+    stop: &watch::Receiver<bool>,
 ) -> std::result::Result<bool, HandoffRtspError> {
     if msg.start.starts_with("RTSP/") {
         let status = msg.start.split_whitespace().nth(1).unwrap_or("");
@@ -430,6 +577,18 @@ async fn handle_rtsp_msg(
         let method = state.sent.remove(&cseq);
         if method.as_deref() == Some("TEARDOWN") {
             return Ok(true);
+        }
+        if matches!(
+            method.as_deref(),
+            Some("VIDEO_LATENCY" | "GET_PARAMETER") | None
+        ) && status != "200"
+        {
+            tracing::debug!(
+                ?method,
+                status,
+                "ignoring non-200 RTSP telemetry/keepalive reply"
+            );
+            return Ok(false);
         }
         if status == "401" || status == "403" {
             return Err(HandoffRtspError::AuthRejected);
@@ -479,6 +638,9 @@ async fn handle_rtsp_msg(
         .unwrap_or_else(|| "1".into());
     match method {
         "OPTIONS" => {
+            if let Some(timer_hdr) = msg.headers.get("wfd_timer_server_port") {
+                maybe_start_timer_sync(timer_hdr, params, &mut state.timer_task, stop);
+            }
             let mut headers = vec![
                 ("CSeq", cseq),
                 (
@@ -512,13 +674,44 @@ async fn handle_rtsp_msg(
                     .await?;
             }
         }
+        "TIME_OFFSET" => {
+            let offset_us = msg
+                .headers
+                .get("timeoffset")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .or_else(|| {
+                    msg.body.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.trim()
+                            .eq_ignore_ascii_case("TimeOffset")
+                            .then(|| v.trim().parse::<i64>().ok())
+                            .flatten()
+                    })
+                });
+            if let Some(offset_us) = offset_us {
+                params.sync.set_time_offset(offset_us);
+                tracing::info!(offset_us, "audio handoff RTSP TIME_OFFSET updated");
+            }
+            let mut headers = vec![("CSeq", cseq)];
+            if let Some(session) = state.session_id.clone() {
+                headers.push(("Session", session));
+            }
+            send_rtsp(socket, "RTSP/1.0 200 OK", &headers, "").await?;
+        }
+        "VIDEO_LATENCY" => {
+            tracing::debug!("audio handoff RTSP VIDEO_LATENCY received");
+        }
         "GET_PARAMETER" => {
             if msg.body.trim().is_empty() {
                 // Keepalive GET_PARAMETER from peer.
-                send_rtsp(socket, "RTSP/1.0 200 OK", &[("CSeq", cseq)], "").await?;
+                let mut headers = vec![("CSeq", cseq)];
+                if let Some(session) = state.session_id.clone() {
+                    headers.push(("Session", session));
+                }
+                send_rtsp(socket, "RTSP/1.0 200 OK", &headers, "").await?;
             } else {
                 // Open image_port and multi_port data sockets BEFORE sending M3 capability response.
-                if image_sock.is_none() {
+                if state.image_sock.is_none() {
                     match connect_pinned(
                         params.local_ip,
                         &params.bind_target,
@@ -529,14 +722,14 @@ async fn handle_rtsp_msg(
                     {
                         Ok(s) => {
                             state.image_port = s.local_addr().map_or(0, |a| a.port());
-                            *image_sock = Some(s);
+                            state.image_sock = Some(s);
                         }
                         Err(err) => {
                             tracing::debug!("audio image_port TCP connect skipped: {err}");
                         }
                     }
                 }
-                if multi_sock.is_none() {
+                if state.multi_sock.is_none() {
                     match connect_pinned(
                         params.local_ip,
                         &params.bind_target,
@@ -547,7 +740,7 @@ async fn handle_rtsp_msg(
                     {
                         Ok(s) => {
                             state.multi_port = s.local_addr().map_or(0, |a| a.port());
-                            *multi_sock = Some(s);
+                            state.multi_sock = Some(s);
                         }
                         Err(err) => {
                             tracing::debug!("audio multi_port TCP connect skipped: {err}");
@@ -570,7 +763,9 @@ async fn handle_rtsp_msg(
                 if let Some((k, v)) = line.split_once(':') {
                     let k = k.trim();
                     let v = v.trim();
-                    if k == "wfd_type_encryp" || k == "wfd_audio_codecs_v2" {
+                    if k.eq_ignore_ascii_case("wfd_timer_server_port") {
+                        maybe_start_timer_sync(v, params, &mut state.timer_task, stop);
+                    } else if k == "wfd_type_encryp" || k == "wfd_audio_codecs_v2" {
                         tracing::info!(
                             field = k,
                             value = v,
@@ -636,11 +831,29 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(false);
         let auth_key = "1111222233334444";
 
+        let timer_sock = net::bind_udp(Ipv4Addr::LOCALHOST, 0, None).await?;
+        let timer_port = timer_sock.local_addr()?.port();
+        let timer_server = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            if let Ok((n, from)) =
+                tokio::time::timeout(Duration::from_secs(2), timer_sock.recv_from(&mut buf)).await?
+                && n == TIMER_PACKET_LEN
+            {
+                let mut reply = [0u8; TIMER_PACKET_LEN];
+                reply.copy_from_slice(&buf[..TIMER_PACKET_LEN]);
+                let t1 = i64::from_le_bytes(reply[0..8].try_into().unwrap());
+                reply[16..24].copy_from_slice(&(t1 + 50_000).to_le_bytes());
+                reply[24..32].copy_from_slice(&(t1 + 50_010).to_le_bytes());
+                let _ = timer_sock.send_to(&reply, from).await;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut buf = Vec::new();
             let mut tmp = [0u8; 4096];
-            // M1: Phone speaks OPTIONS first with authMsg.
+            // M1: Phone speaks OPTIONS first with authMsg and wfd_timer_server_port.
             let phone_chal = "abcdef0123456789abcdef0123456789";
             send_rtsp(
                 &mut sock,
@@ -649,6 +862,10 @@ mod tests {
                     ("CSeq", "1".into()),
                     ("Require", "org.wfa.wfd1.0".into()),
                     ("authMsg", phone_chal.into()),
+                    (
+                        "wfd_timer_server_port",
+                        format!("{}:{timer_port}", u32::from(Ipv4Addr::LOCALHOST)),
+                    ),
                 ],
                 "",
             )
@@ -733,6 +950,14 @@ mod tests {
                         )
                         .await
                         .unwrap();
+                        send_rtsp(
+                            &mut sock,
+                            "TIME_OFFSET rtsp://localhost/wfd1.0 RTSP/1.0",
+                            &[("CSeq", "4".into()), ("TimeOffset", "987654".into())],
+                            "",
+                        )
+                        .await
+                        .unwrap();
                         // Send one interleaved RTP packet carrying a PAT-like TS packet (PID 0).
                         let mut rtp = vec![0u8; 12 + 188];
                         rtp[0] = 0x80;
@@ -755,6 +980,7 @@ mod tests {
             }
         });
 
+        let sync = Arc::new(HandoffSync::new());
         let client = tokio::spawn(run_handoff_rtsp(
             HandoffRtspParams {
                 local_ip: Ipv4Addr::LOCALHOST,
@@ -764,6 +990,7 @@ mod tests {
                 stream_key: Arc::new(Mutex::new(Some(Zeroizing::new(*b"0123456789abcdef")))),
                 rtsp_auth_key: Zeroizing::new(auth_key.into()),
                 fallback_auth_key: Zeroizing::new(String::new()),
+                sync: Arc::clone(&sync),
             },
             writer,
             stop_rx,
@@ -777,9 +1004,18 @@ mod tests {
         .await?;
         assert_eq!(ts[0], 0x47);
         assert_eq!(ts[1], 0x40);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sync.clock_offset_us().is_none() || sync.time_offset_us().is_none() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        assert_eq!(sync.time_offset_us(), Some(987_654));
+        assert!(sync.clock_offset_us().unwrap().abs_diff(50_000) < 50_000);
 
         closer.close();
         let _ = stop_tx.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(2), timer_server).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), client).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
         Ok(())

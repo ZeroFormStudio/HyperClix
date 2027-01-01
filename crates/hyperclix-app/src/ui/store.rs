@@ -13,6 +13,7 @@ use crate::{
 };
 use gpui::{Context, RenderImage};
 use hyperclix_core::{AccountSummary, BleDevice, LanEndpoint, PC_DEVICE_TYPE, WifiConcurrencyInfo};
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -36,6 +37,8 @@ pub struct AppStore {
     pub config: Config,
     pub account: Option<AccountSummary>,
     pub account_avatar: Option<Arc<RenderImage>>,
+    audio_cover_hash: Option<[u8; 32]>,
+    pub audio_cover: Option<Arc<RenderImage>>,
     pub sessions: Vec<SessionView>,
     pub transfer_history: Vec<Arc<TransferRecord>>,
     pub selected_session_id: Option<String>,
@@ -78,6 +81,8 @@ impl AppStore {
             },
             account: initial.account,
             account_avatar: None,
+            audio_cover_hash: None,
+            audio_cover: None,
             sessions: initial.sessions,
             transfer_history: initial.transfer_history,
             selected_session_id: None,
@@ -245,6 +250,21 @@ impl AppStore {
                     self.account_avatar = None;
                 }
                 self.sessions = snap.sessions;
+                let active_cover = SessionView::active_handoff(&self.sessions)
+                    .and_then(|(_, handoff)| handoff.metadata.cover_art.as_deref());
+                match active_cover {
+                    Some(bytes) => {
+                        let hash: [u8; 32] = Sha256::digest(bytes).into();
+                        if self.audio_cover_hash != Some(hash) {
+                            self.audio_cover_hash = Some(hash);
+                            self.audio_cover = decode_render_image(bytes);
+                        }
+                    }
+                    None => {
+                        self.audio_cover_hash = None;
+                        self.audio_cover = None;
+                    }
+                }
                 self.transfer_history = snap.transfer_history;
                 if let Some(sel) = &self.selected_session_id
                     && !self.sessions.iter().any(|s| &s.summary.session_id == sel)

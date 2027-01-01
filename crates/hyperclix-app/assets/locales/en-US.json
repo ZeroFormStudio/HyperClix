@@ -406,7 +406,7 @@
   "audioHandoff.pause": "Pause",
   "audioHandoff.resume": "Resume",
   "audioHandoff.next": "Next track",
-  "audioHandoff.volumeDown": "Decrease volume by 10%",
-  "audioHandoff.volumeUp": "Increase volume by 10%",
+  "audioHandoff.volumeDown": "Decrease volume by 5%",
+  "audioHandoff.volumeUp": "Increase volume by 5%",
   "audioHandoff.stop": "Stop"
 }

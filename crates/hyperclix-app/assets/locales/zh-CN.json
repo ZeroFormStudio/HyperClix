@@ -406,7 +406,7 @@
   "audioHandoff.pause": "暂停",
   "audioHandoff.resume": "继续播放",
   "audioHandoff.next": "下一首",
-  "audioHandoff.volumeDown": "降低音量 10%",
-  "audioHandoff.volumeUp": "提高音量 10%",
+  "audioHandoff.volumeDown": "降低音量 5%",
+  "audioHandoff.volumeUp": "提高音量 5%",
   "audioHandoff.stop": "停止"
 }

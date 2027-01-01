@@ -372,6 +372,7 @@ impl MainShell {
         });
 
         let vol = handoff.volume;
+        let cover = store.audio_cover.clone();
         let control = |key: &'static str, icon: IconName, action: PlaybackAction| {
             let session_id = sid.clone();
             Button::new(key)
@@ -413,11 +414,23 @@ impl MainShell {
                         .gap_2()
                         .items_center()
                         .min_w_0()
-                        .child(
+                        .child(if let Some(cover) = cover {
+                            div()
+                                .w(px(36.))
+                                .h(px(36.))
+                                .flex_shrink_0()
+                                .rounded_md()
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(theme.border)
+                                .child(img(cover).size_full().object_fit(ObjectFit::Cover))
+                                .into_any_element()
+                        } else {
                             Icon::new(IconName::Music)
                                 .size_5()
-                                .text_color(theme.primary),
-                        )
+                                .text_color(theme.primary)
+                                .into_any_element()
+                        })
                         .child(
                             v_flex()
                                 .flex_1()
@@ -459,7 +472,7 @@ impl MainShell {
                         .child(control(
                             "audioHandoff.volumeDown",
                             IconName::Minus,
-                            PlaybackAction::Volume(vol.saturating_sub(10)),
+                            PlaybackAction::Volume(vol.saturating_sub(5)),
                         ))
                         .child(
                             div()
@@ -471,7 +484,7 @@ impl MainShell {
                         .child(control(
                             "audioHandoff.volumeUp",
                             IconName::Plus,
-                            PlaybackAction::Volume((vol + 10).min(100)),
+                            PlaybackAction::Volume((vol + 5).min(100)),
                         ))
                         .child(
                             Button::new("banner-audio-stop")

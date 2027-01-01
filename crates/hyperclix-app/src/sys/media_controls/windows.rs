@@ -5,13 +5,14 @@ use anyhow::{Context, Result};
 use hyperclix_core::{AudioHandoffPhase, AudioHandoffSnapshot};
 use tokio::sync::oneshot;
 use windows::{
-    Foundation::{TimeSpan, TypedEventHandler},
+    Foundation::{TimeSpan, TypedEventHandler, Uri},
     Media::{
         MediaPlaybackStatus, MediaPlaybackType, Playback::MediaPlayer,
         SystemMediaTransportControls, SystemMediaTransportControlsButton as Button,
         SystemMediaTransportControlsButtonPressedEventArgs as ButtonArgs,
         SystemMediaTransportControlsTimelineProperties as Timeline,
     },
+    Storage::Streams::{DataWriter, InMemoryRandomAccessStream, RandomAccessStreamReference},
     core::HSTRING,
 };
 
@@ -130,6 +131,12 @@ impl Session {
             music.SetTitle(&HSTRING::from(meta.title.as_str()))?;
             music.SetArtist(&HSTRING::from(meta.artist.as_str()))?;
             music.SetAlbumTitle(&HSTRING::from(meta.album.as_str()))?;
+            if old.is_none_or(|s| {
+                s.metadata.cover_art != meta.cover_art || s.metadata.cover_url != meta.cover_url
+            }) {
+                let thumb = build_thumbnail(meta.cover_art.as_deref(), meta.cover_url.as_deref());
+                display.SetThumbnail(thumb.as_ref())?;
+            }
             display.Update()?;
         }
         let previous_duration = old.map_or(0, |s| s.metadata.duration_ms);
@@ -144,6 +151,26 @@ impl Session {
         }
         Ok(())
     }
+}
+
+fn build_thumbnail(
+    cover_art: Option<&[u8]>,
+    cover_url: Option<&str>,
+) -> Option<RandomAccessStreamReference> {
+    if let Some(bytes) = cover_art {
+        let stream = InMemoryRandomAccessStream::new().ok()?;
+        let out = stream.GetOutputStreamAt(0).ok()?;
+        let writer = DataWriter::CreateDataWriter(&out).ok()?;
+        writer.WriteBytes(bytes).ok()?;
+        let _ = writer.StoreAsync().ok()?.join().ok()?;
+        let _ = writer.FlushAsync().ok()?.join().ok()?;
+        let _ = writer.DetachStream().ok()?;
+        stream.Seek(0).ok()?;
+        return RandomAccessStreamReference::CreateFromStream(&stream).ok();
+    }
+    let url = cover_url?;
+    let uri = Uri::CreateUri(&HSTRING::from(url)).ok()?;
+    RandomAccessStreamReference::CreateFromUri(&uri).ok()
 }
 
 fn timespan(ms: u64) -> TimeSpan {
