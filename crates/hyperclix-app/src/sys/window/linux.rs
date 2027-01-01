@@ -5,6 +5,9 @@ use gpui_component::TitleBar;
 /// Linux Wayland tiling compositors benefit from an explicit floating viewer hint.
 pub const SUPPORTS_FLOATING_HINT: bool = true;
 
+/// Linux client-side decorations draw and handle caption buttons in GPUI click handlers.
+pub const USE_NATIVE_CAPTION_CONTROLS: bool = false;
+
 /// Reserved for platform shell context-menu integration (e.g. Windows Explorer in a later milestone).
 pub const SUPPORTS_CONTEXT_MENU: bool = false;
 

@@ -5,6 +5,9 @@ use gpui_component::TitleBar;
 /// Windows does not use Linux tiling-compositor floating window hints.
 pub const SUPPORTS_FLOATING_HINT: bool = false;
 
+/// Windows transparent titlebars render client caption buttons backed by native hit-testing.
+pub const USE_NATIVE_CAPTION_CONTROLS: bool = true;
+
 /// Reserved for future Windows Explorer shell context-menu integration.
 pub const SUPPORTS_CONTEXT_MENU: bool = false;
 

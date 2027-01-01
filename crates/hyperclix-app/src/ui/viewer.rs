@@ -1,7 +1,8 @@
 //! Native GPUI screen, independent app, and phone camera viewer window.
 use crate::{
     config::WindowSize,
-    media::MediaSession,
+    media::{GAIN_MAX_BP, MediaSession},
+    sys::window::USE_NATIVE_CAPTION_CONTROLS,
     ui::{
         store::{AppStore, UiCommand},
         util::{
@@ -11,18 +12,19 @@ use crate::{
     },
 };
 use gpui::{
-    Anchor, AnyElement, Bounds, Context, Corners, Decorations, ElementInputHandler, Entity,
-    EntityInputHandler, ExternalPaths, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderImage, ScrollDelta, ScrollEvent,
-    Size, StatefulInteractiveElement as _, Styled as _, UTF16Selection, Window, WindowControlArea,
-    canvas, div, prelude::FluentBuilder as _, px, size,
+    Anchor, AnyElement, AppContext as _, Bounds, Context, Corners, Decorations,
+    ElementInputHandler, Entity, EntityInputHandler, ExternalPaths, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ParentElement as _, Pixels, Point, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Size, StatefulInteractiveElement as _, Styled as _, UTF16Selection,
+    Window, WindowControlArea, canvas, div, prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{
     ActiveTheme as _, Icon, IconName as ComponentIconName, Sizable as _, StyledExt as _,
     TITLE_BAR_HEIGHT,
     button::{Button, ButtonVariants as _},
     h_flex,
+    input::{Escape, Input, InputEvent, InputState},
     menu::{DropdownMenu as _, PopupMenuItem},
     popover::Popover,
     v_flex,
@@ -40,7 +42,16 @@ use tokio::runtime::Handle as TokioHandle;
 
 pub(crate) const TITLEBAR_HEIGHT_PX: f32 = 34.0;
 pub(crate) const MIN_WINDOW_SIDE_PX: f32 = 320.0;
-const GAIN_STEP_BP: u32 = 1_000;
+const GAIN_STEP_BP: u32 = 500;
+const GAIN_MAX_PCT: u32 = GAIN_MAX_BP / 100;
+
+fn parse_volume_percent(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim().trim_end_matches('%').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.parse::<u32>().ok()?.min(GAIN_MAX_PCT))
+}
 
 fn wheel_input(delta: ScrollDelta) -> Option<(MouseAction, i32)> {
     let (dx, dy) = match delta {
@@ -150,6 +161,8 @@ pub struct ViewerWindow {
     fullscreen_hover_top: bool,
     closed: bool,
     pending_resize: Option<gpui::Task<()>>,
+    volume_input: Entity<InputState>,
+    editing_volume: bool,
 }
 
 impl ViewerWindow {
@@ -289,6 +302,18 @@ impl ViewerWindow {
 
         cx.observe(&store, |_, _, cx| cx.notify()).detach();
 
+        let volume_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(
+            &volume_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.commit_volume_edit(window, cx);
+                }
+            },
+        )
+        .detach();
+
         let initial_screen = media
             .screen()
             .and_then(|s| effective_screen_dims(&s.config()))
@@ -329,7 +354,50 @@ impl ViewerWindow {
             fullscreen_hover_top: false,
             closed: false,
             pending_resize: None,
+            volume_input,
+            editing_volume: false,
         }
+    }
+
+    fn effective_gain_bp(&self) -> u32 {
+        if self.media.is_muted() {
+            0
+        } else {
+            self.media.gain_basis_points()
+        }
+    }
+
+    fn begin_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pct = (self.effective_gain_bp() / 100).to_string();
+        self.editing_volume = true;
+        self.volume_input.update(cx, |input, cx| {
+            input.set_value(pct, window, cx);
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn commit_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_volume {
+            return;
+        }
+        let raw = self.volume_input.read(cx).value().to_string();
+        self.editing_volume = false;
+        if let Some(pct) = parse_volume_percent(&raw) {
+            self.media.set_gain_basis_points(pct * 100);
+        }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn cancel_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editing_volume {
+            return;
+        }
+        self.editing_volume = false;
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn teardown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -632,10 +700,11 @@ impl ViewerWindow {
         let lang = self.store.read(cx).lang();
         let is_fullscreen = window.is_fullscreen();
         let is_client_decorated = matches!(window.window_decorations(), Decorations::Client { .. });
+        let show_window_controls = USE_NATIVE_CAPTION_CONTROLS || is_client_decorated;
         let is_screen = self.is_screen();
         let muted = self.media.is_muted();
         let gain_pct = self.media.gain_basis_points() / 100;
-        let show_minimize = is_client_decorated && window.window_controls().minimize;
+        let show_minimize = show_window_controls && window.window_controls().minimize;
         let show_hud = self.show_hud;
         let border_color = theme.border;
         let muted_fg = theme.muted_foreground;
@@ -663,6 +732,9 @@ impl ViewerWindow {
             format!("{} · {gain_pct}%", lang.text("viewer.audio"))
         };
         let media_popover = self.media.clone();
+        let volume_input = self.volume_input.clone();
+        let weak_audio = cx.entity().downgrade();
+        let weak_popover_close = cx.entity().downgrade();
         let weak_menu = cx.entity().downgrade();
 
         // Custom viewer header intentionally omits double-click maximize so users
@@ -679,7 +751,6 @@ impl ViewerWindow {
             .border_color(theme.title_bar_border)
             .bg(theme.title_bar)
             .text_color(theme.foreground)
-            .window_control_area(WindowControlArea::Drag)
             .on_mouse_down_out(cx.listener(|this, _, _, _| {
                 this.titlebar_dragging = false;
             }))
@@ -706,7 +777,7 @@ impl ViewerWindow {
                     window.start_window_move();
                 }
             }))
-            .when(is_client_decorated, |bar| {
+            .when(!USE_NATIVE_CAPTION_CONTROLS && is_client_decorated, |bar| {
                 bar.on_mouse_down(MouseButton::Right, |ev, window, _| {
                     window.show_window_menu(ev.position);
                 })
@@ -714,11 +785,13 @@ impl ViewerWindow {
             .child(
                 h_flex()
                     .flex_1()
+                    .h_full()
                     .min_w_0()
                     .items_center()
                     .justify_between()
                     .pr_1p5()
                     .gap_2()
+                    .window_control_area(WindowControlArea::Drag)
                     // Window title (keeps comfortable space for title + drag handle)
                     .child(
                         h_flex()
@@ -794,6 +867,14 @@ impl ViewerWindow {
                                 .child(
                                     Popover::new("vw-audio-popover")
                                         .anchor(Anchor::TopRight)
+                                        .on_open_change(move |open, window, cx| {
+                                            if !*open {
+                                                let _ =
+                                                    weak_popover_close.update(cx, |this, cx| {
+                                                        this.commit_volume_edit(window, cx);
+                                                    });
+                                            }
+                                        })
                                         .trigger(
                                             Button::new("vw-audio")
                                                 .icon(audio_icon)
@@ -804,11 +885,21 @@ impl ViewerWindow {
                                         )
                                         .content(move |_state, _window, cx| {
                                             let cur_muted = media_popover.is_muted();
-                                            let cur_bp = media_popover.gain_basis_points();
+                                            let cur_bp = if cur_muted {
+                                                0
+                                            } else {
+                                                media_popover.gain_basis_points()
+                                            };
                                             let cur_pct = cur_bp / 100;
+                                            let editing = weak_audio
+                                                .upgrade()
+                                                .is_some_and(|v| v.read(cx).editing_volume);
                                             let m_mute = media_popover.clone();
                                             let m_down = media_popover.clone();
                                             let m_up = media_popover.clone();
+                                            let weak_edit = weak_audio.clone();
+                                            let weak_esc = weak_audio.clone();
+                                            let input = volume_input.clone();
                                             h_flex()
                                                 .items_center()
                                                 .gap_1()
@@ -844,8 +935,11 @@ impl ViewerWindow {
                                                         .xsmall()
                                                         .on_click(cx.listener(
                                                             move |_, _, _, cx| {
-                                                                let cur =
-                                                                    m_down.gain_basis_points();
+                                                                let cur = if m_down.is_muted() {
+                                                                    0
+                                                                } else {
+                                                                    m_down.gain_basis_points()
+                                                                };
                                                                 m_down.set_gain_basis_points(
                                                                     cur.saturating_sub(
                                                                         GAIN_STEP_BP,
@@ -855,22 +949,49 @@ impl ViewerWindow {
                                                             },
                                                         )),
                                                 )
-                                                .child(
+                                                .child(if editing {
                                                     div()
-                                                        .w(px(38.))
-                                                        .text_center()
-                                                        .text_xs()
-                                                        .text_color(if cur_muted {
-                                                            muted_fg
-                                                        } else {
-                                                            cx.theme().foreground
+                                                        .w(px(52.))
+                                                        .on_action(move |_: &Escape, window, cx| {
+                                                            let _ =
+                                                                weak_esc.update(cx, |this, cx| {
+                                                                    this.cancel_volume_edit(
+                                                                        window, cx,
+                                                                    );
+                                                                });
                                                         })
-                                                        .child(if cur_muted {
-                                                            "0%".to_owned()
-                                                        } else {
-                                                            format!("{cur_pct}%")
-                                                        }),
-                                                )
+                                                        .child(
+                                                            Input::new(&input)
+                                                                .xsmall()
+                                                                .w_full()
+                                                                .text_xs(),
+                                                        )
+                                                        .into_any_element()
+                                                } else {
+                                                    Button::new("vw-pop-vol-val")
+                                                        .label(format!("{cur_pct}%"))
+                                                        .tooltip(
+                                                            lang.text("viewer.volEdit").to_owned(),
+                                                        )
+                                                        .ghost()
+                                                        .xsmall()
+                                                        .w(px(46.))
+                                                        .when(cur_muted, |b| b.text_color(muted_fg))
+                                                        .on_click(cx.listener(
+                                                            move |_, _, window, cx| {
+                                                                let _ = weak_edit.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        this.begin_volume_edit(
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .into_any_element()
+                                                })
                                                 .child(
                                                     Button::new("vw-pop-vol-up")
                                                         .icon(IconName::Plus)
@@ -881,7 +1002,11 @@ impl ViewerWindow {
                                                         .xsmall()
                                                         .on_click(cx.listener(
                                                             move |_, _, _, cx| {
-                                                                let cur = m_up.gain_basis_points();
+                                                                let cur = if m_up.is_muted() {
+                                                                    0
+                                                                } else {
+                                                                    m_up.gain_basis_points()
+                                                                };
                                                                 m_up.set_gain_basis_points(
                                                                     cur.saturating_add(
                                                                         GAIN_STEP_BP,
@@ -958,7 +1083,7 @@ impl ViewerWindow {
                             }),
                     ),
             )
-            .when(is_client_decorated, |bar| {
+            .when(show_window_controls, |bar| {
                 bar.child(
                     h_flex()
                         .h_full()
@@ -978,13 +1103,23 @@ impl ViewerWindow {
                                     .active(move |s| {
                                         s.bg(secondary_active).text_color(secondary_fg)
                                     })
-                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
+                                    .when(USE_NATIVE_CAPTION_CONTROLS, |btn| {
+                                        btn.window_control_area(WindowControlArea::Min)
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
                                     })
-                                    .on_click(|_, window, cx| {
-                                        cx.stop_propagation();
-                                        window.minimize_window();
+                                    .when(!USE_NATIVE_CAPTION_CONTROLS, |btn| {
+                                        btn.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        })
+                                        .on_click(
+                                            |_, window, cx| {
+                                                cx.stop_propagation();
+                                                window.minimize_window();
+                                            },
+                                        )
                                     })
                                     .child(Icon::new(ComponentIconName::WindowMinimize).small()),
                             )
@@ -999,14 +1134,24 @@ impl ViewerWindow {
                                 .justify_center()
                                 .hover(move |s| s.bg(danger).text_color(danger_fg))
                                 .active(move |s| s.bg(danger_active).text_color(danger_fg))
-                                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
+                                .when(USE_NATIVE_CAPTION_CONTROLS, |btn| {
+                                    btn.window_control_area(WindowControlArea::Close)
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
+                                        })
                                 })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.close_self(window, cx);
-                                }))
+                                .when(!USE_NATIVE_CAPTION_CONTROLS, |btn| {
+                                    btn.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.close_self(window, cx);
+                                        },
+                                    ))
+                                })
                                 .child(Icon::new(ComponentIconName::WindowClose).small()),
                         ),
                 )
@@ -1138,7 +1283,7 @@ impl Render for ViewerWindow {
                     cx.notify();
                     return;
                 }
-                if !this.is_screen() {
+                if !this.is_screen() || !this.focus.is_focused(window) {
                     return;
                 }
                 if is_non_text_key(&ev.keystroke)
@@ -1147,8 +1292,8 @@ impl Render for ViewerWindow {
                     this.send_key(code, true, android_meta(&ev.keystroke));
                 }
             }))
-            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, _| {
-                if !this.is_screen() {
+            .on_key_up(cx.listener(|this, ev: &KeyUpEvent, window, _| {
+                if !this.is_screen() || !this.focus.is_focused(window) {
                     return;
                 }
                 if is_non_text_key(&ev.keystroke)
@@ -1319,13 +1464,24 @@ impl Render for ViewerWindow {
 #[cfg(test)]
 mod tests {
     use super::{
-        compute_app_resize_dims, compute_orientation_window_size, did_orientation_flip,
-        effective_screen_dims, wheel_input,
+        GAIN_STEP_BP, compute_app_resize_dims, compute_orientation_window_size,
+        did_orientation_flip, effective_screen_dims, parse_volume_percent, wheel_input,
     };
     use crate::config::WindowSize;
     use gpui::{ScrollDelta, point, px};
     use hyperclix_core::{MouseAction, ScreenConfig};
     use std::net::Ipv4Addr;
+
+    #[test]
+    fn volume_input_parses_and_clamps_with_5_percent_step() {
+        assert_eq!(GAIN_STEP_BP, 500);
+        assert_eq!(parse_volume_percent("0"), Some(0));
+        assert_eq!(parse_volume_percent(" 45% "), Some(45));
+        assert_eq!(parse_volume_percent("150"), Some(100));
+        assert_eq!(parse_volume_percent(""), None);
+        assert_eq!(parse_volume_percent("-5"), None);
+        assert_eq!(parse_volume_percent("abc"), None);
+    }
 
     #[test]
     fn wheel_direction_is_only_encoded_in_the_action() {
