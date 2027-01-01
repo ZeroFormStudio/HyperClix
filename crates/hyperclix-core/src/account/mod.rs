@@ -1,4 +1,4 @@
-//! Single local account identity (`device_type = 4`), pure-Rust P-256 X.509 CSR/certs, and peer cert cache.
+//! Single local PC or OTHER_PC identity, pure-Rust P-256 X.509 CSR/certs, and peer cert cache.
 pub mod qr;
 
 use crate::sys::save_private;
@@ -31,7 +31,8 @@ use x509_cert::{
     request::{CertReq, CertReqInfo, Version},
 };
 
-pub const LOCAL_DEVICE_TYPE: u32 = 4;
+pub const PC_DEVICE_TYPE: u32 = 4;
+pub const OTHER_PC_DEVICE_TYPE: u32 = 21;
 const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
 const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 
@@ -56,6 +57,39 @@ pub struct Credentials {
     pub service_token: String,
     #[serde(default)]
     pub region: String,
+}
+
+/// A device ID belongs to the type recorded in its certificate.
+#[derive(Serialize, Deserialize)]
+struct LocalDevice {
+    device_id: String,
+    device_type: u32,
+    #[serde(default)]
+    created_epoch: u64,
+}
+
+impl LocalDevice {
+    async fn load(dir: &Path) -> Result<Self> {
+        let device: Self =
+            serde_json::from_slice(&tokio::fs::read(dir.join("device.json")).await?)?;
+        validate_device_type(device.device_type)?;
+        ensure!(
+            !device.device_id.trim().is_empty(),
+            "missing local device ID"
+        );
+        Ok(device)
+    }
+
+    fn new(device_type: u32) -> Self {
+        Self {
+            device_id: format!("hyperclix-{}", uuid::Uuid::new_v4().simple()),
+            device_type,
+            created_epoch: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
 }
 
 /// Cached public display profile (nickname + avatar URL) stored beside local credentials.
@@ -93,6 +127,7 @@ pub struct Account {
     pub directory: PathBuf,
     pub uid: String,
     pub device_id: String,
+    pub device_type: u32,
     pub region: String,
     pub nickname: Option<String>,
     pub avatar_path: Option<PathBuf>,
@@ -105,7 +140,7 @@ impl Account {
     pub fn summary(&self) -> AccountSummary {
         AccountSummary {
             user_id: self.uid.clone(),
-            device_type: LOCAL_DEVICE_TYPE,
+            device_type: self.device_type,
             region: region_endpoint(&self.region).0.to_owned(),
             directory: self.directory.display().to_string(),
             nickname: self.nickname.clone(),
@@ -131,12 +166,7 @@ impl Account {
         let creds: Credentials =
             serde_json::from_slice(&tokio::fs::read(dir.join("credentials.json")).await?)?;
         ensure!(creds.sid == "miconnect", "requires miconnect credentials");
-        let dev: serde_json::Value =
-            serde_json::from_slice(&tokio::fs::read(dir.join("device.json")).await?)?;
-        ensure!(
-            dev["device_type"].as_u64() == Some(u64::from(LOCAL_DEVICE_TYPE)),
-            "requires PC (type 4) identity"
-        );
+        let device = LocalDevice::load(&dir).await?;
         let profile = tokio::fs::read(dir.join("profile.json"))
             .await
             .ok()
@@ -150,7 +180,8 @@ impl Account {
             .map(|_| avatar_candidate);
         let acct = Self {
             uid: creds.user_id,
-            device_id: qr::required(&dev, "device_id")?.to_owned(),
+            device_id: device.device_id,
+            device_type: device.device_type,
             region: region_endpoint(&creds.region).0.to_owned(),
             nickname: profile.nickname.filter(|s| !s.trim().is_empty()),
             avatar_path,
@@ -163,24 +194,30 @@ impl Account {
         Ok(acct)
     }
 
-    /// Persist `new_creds` if supplied, then issue/refresh `cert2.pem` + `cert3.pem`.
-    pub async fn register(dir: impl AsRef<Path>, new_creds: Option<&Credentials>) -> Result<Self> {
+    /// QR sign-in selects a local type. A certificate refresh retains the saved identity.
+    pub async fn register(
+        dir: impl AsRef<Path>,
+        login: Option<(&Credentials, u32)>,
+    ) -> Result<Self> {
         let dir = dir.as_ref();
-        let creds = if let Some(c) = new_creds {
+        let (creds, device) = if let Some((c, device_type)) = login {
+            validate_device_type(device_type)?;
             ensure!(!c.user_id.trim().is_empty(), "missing user_id");
             if let Ok(cur) = Self::load(dir).await
                 && cur.uid != c.user_id
             {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
-            save_private(
-                &dir.join("credentials.json"),
-                &serde_json::to_vec_pretty(c)?,
-            )
-            .await?;
-            c.clone()
+            let device = LocalDevice::load(dir)
+                .await
+                .ok()
+                .filter(|d| d.device_type == device_type)
+                .unwrap_or_else(|| LocalDevice::new(device_type));
+            (c.clone(), device)
         } else {
-            serde_json::from_slice(&tokio::fs::read(dir.join("credentials.json")).await?)?
+            let creds =
+                serde_json::from_slice(&tokio::fs::read(dir.join("credentials.json")).await?)?;
+            (creds, LocalDevice::load(dir).await?)
         };
 
         let client = Client::new();
@@ -191,31 +228,7 @@ impl Account {
             b"{}",
         )
         .await?;
-        save_private(
-            &dir.join("cert2.pem"),
-            qr::required(&c2, "cert")?.as_bytes(),
-        )
-        .await?;
-
-        let dev_path = dir.join("device.json");
-        let existing_id = tokio::fs::read(&dev_path)
-            .await
-            .ok()
-            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-            .filter(|v| v["device_type"].as_u64() == Some(u64::from(LOCAL_DEVICE_TYPE)))
-            .and_then(|v| v["device_id"].as_str().map(str::to_owned));
-        let device_id = if let Some(id) = existing_id {
-            id
-        } else {
-            let id = format!("hyperclix-{}", uuid::Uuid::new_v4().simple());
-            let epoch = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            let doc = serde_json::json!({ "device_id": &id, "device_type": LOCAL_DEVICE_TYPE, "created_epoch": epoch });
-            save_private(&dev_path, &serde_json::to_vec_pretty(&doc)?).await?;
-            id
-        };
+        let cert2 = qr::required(&c2, "cert")?;
 
         let key_path = dir.join("device-key.pem");
         let pkey = match tokio::fs::read_to_string(&key_path).await {
@@ -230,9 +243,9 @@ impl Account {
             }
         };
         let mut req = serde_json::to_vec(&serde_json::json!({
-            "did": URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes())),
-            "deviceType": LOCAL_DEVICE_TYPE,
-            "csr": build_csr(&device_subject(&creds.user_id, &device_id), &pkey)?,
+            "did": URL_SAFE_NO_PAD.encode(Sha256::digest(device.device_id.as_bytes())),
+            "deviceType": device.device_type,
+            "csr": build_csr(&device_subject(&creds.user_id, &device.device_id, device.device_type), &pkey)?,
         }))?;
         req.push(b'\n');
         let c3 = qr::account_post(
@@ -242,11 +255,21 @@ impl Account {
             &req,
         )
         .await?;
-        save_private(
-            &dir.join("cert3.pem"),
-            qr::required(&c3, "cert")?.as_bytes(),
-        )
-        .await?;
+        let cert3 = qr::required(&c3, "cert")?;
+        save_private(&dir.join("cert2.pem"), cert2.as_bytes()).await?;
+        save_private(&dir.join("cert3.pem"), cert3.as_bytes()).await?;
+        if login.is_some() {
+            save_private(
+                &dir.join("credentials.json"),
+                &serde_json::to_vec_pretty(&creds)?,
+            )
+            .await?;
+            save_private(
+                &dir.join("device.json"),
+                &serde_json::to_vec_pretty(&device)?,
+            )
+            .await?;
+        }
         Self::load(dir).await
     }
 
@@ -327,7 +350,7 @@ impl Account {
         verify_dates(&self.cert2)?;
         verify_cert_chain(&self.cert3, &certificate_public_key(&self.cert2)?)?;
         ensure!(
-            cert_cn(&self.cert3)? == device_subject(&self.uid, &self.device_id),
+            cert_cn(&self.cert3)? == device_subject(&self.uid, &self.device_id, self.device_type),
             "CN mismatch"
         );
         ensure!(
@@ -428,10 +451,18 @@ fn parse_key(pem: &str) -> Result<SigningKey> {
         .map_err(|e| anyhow::anyhow!("parse key PEM: {e}"))
 }
 
-fn device_subject(uid: &str, device_id: &str) -> String {
+fn validate_device_type(value: u32) -> Result<()> {
+    ensure!(
+        matches!(value, PC_DEVICE_TYPE | OTHER_PC_DEVICE_TYPE),
+        "invalid local device type"
+    );
+    Ok(())
+}
+
+fn device_subject(uid: &str, device_id: &str, device_type: u32) -> String {
     let dev = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
     let acct = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{dev}{uid}").as_bytes()));
-    format!("lyra.{acct}.{dev}.{LOCAL_DEVICE_TYPE}")
+    format!("lyra.{acct}.{dev}.{device_type}")
 }
 
 fn cert_cn(cert: &Certificate) -> Result<String> {
@@ -580,9 +611,7 @@ pub(crate) mod tests {
         ca_cert: &Certificate,
     ) -> Account {
         let pkey = SigningKey::from(SecretKey::generate());
-        let dev = URL_SAFE_NO_PAD.encode(Sha256::digest(device_id.as_bytes()));
-        let acct = URL_SAFE_NO_PAD.encode(Sha256::digest(format!("{dev}{uid}").as_bytes()));
-        let cn = format!("lyra.{acct}.{dev}.{device_type}");
+        let cn = device_subject(uid, device_id, device_type);
         let cert3 = sign_cert(
             ca_cert.tbs_certificate().subject().clone(),
             utf8_cn(&cn),
@@ -594,6 +623,7 @@ pub(crate) mod tests {
             directory,
             uid: uid.to_owned(),
             device_id: device_id.to_owned(),
+            device_type,
             region: "cn".into(),
             nickname: None,
             avatar_path: None,
@@ -606,13 +636,54 @@ pub(crate) mod tests {
     #[test]
     fn csr_generation_and_verification() {
         let key = SigningKey::from(SecretKey::generate());
-        let cn = device_subject("10001", "hyperclix-pc");
+        let cn = device_subject("10001", "hyperclix-pc", PC_DEVICE_TYPE);
         let csr = CertReq::from_pem(build_csr(&cn, &key).unwrap().as_bytes()).unwrap();
         let sig = DerSignature::from_bytes(csr.signature.raw_bytes()).unwrap();
         assert!(cn.starts_with("lyra.") && cn.ends_with(".4") && cn.len() > 64);
         key.verifying_key()
             .verify(&csr.info.to_der().unwrap(), &sig)
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn reloads_both_pc_types_and_rejects_a_mismatched_certificate() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hc-device-{}", uuid::Uuid::new_v4()));
+        let (key, cert) = test_ca();
+        save_private(
+            &dir.join("credentials.json"),
+            br#"{"sid":"miconnect","user_id":"1","c_user_id":"","security":"","service_token":""}"#,
+        )
+        .await?;
+        save_private(
+            &dir.join("cert2.pem"),
+            cert.to_pem(LineEnding::LF)?.as_bytes(),
+        )
+        .await?;
+        for ty in [PC_DEVICE_TYPE, OTHER_PC_DEVICE_TYPE] {
+            let device = LocalDevice::new(ty);
+            let acct = test_account(dir.clone(), "1", &device.device_id, ty, &key, &cert);
+            let pem = acct.pkey.to_pkcs8_pem(LineEnding::LF).unwrap();
+            save_private(&dir.join("device-key.pem"), pem.as_bytes()).await?;
+            save_private(
+                &dir.join("cert3.pem"),
+                acct.cert3.to_pem(LineEnding::LF)?.as_bytes(),
+            )
+            .await?;
+            save_private(&dir.join("device.json"), &serde_json::to_vec(&device)?).await?;
+            let mut loaded = Account::load(&dir).await?;
+            assert_eq!(loaded.summary().device_type, ty);
+            assert_eq!(loaded.device_id, device.device_id);
+            assert!(cert_cn(&loaded.cert3)?.ends_with(&format!(".{ty}")));
+            loaded.device_type = if ty == PC_DEVICE_TYPE {
+                OTHER_PC_DEVICE_TYPE
+            } else {
+                PC_DEVICE_TYPE
+            };
+            assert!(loaded.validate().is_err());
+        }
+        assert!(validate_device_type(1).is_err());
+        tokio::fs::remove_dir_all(dir).await?;
+        Ok(())
     }
 
     #[test]

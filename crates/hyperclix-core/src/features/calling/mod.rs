@@ -3,10 +3,7 @@ mod dist_audio;
 
 pub use dist_audio::{CallAudioRequest, MicEndpoint};
 
-use crate::{
-    account::LOCAL_DEVICE_TYPE,
-    session::{Channel, ChannelEvent, CoreEvent, Session},
-};
+use crate::session::{Channel, ChannelEvent, CoreEvent, Session};
 use anyhow::{Context, Result, bail, ensure};
 use hyperclix_proto::{
     epoch_ms,
@@ -249,7 +246,7 @@ fn publish_audio(session: &Session, enabled: bool) {
         dist_audio_hardware(
             &session.account().short_id(),
             hardware.local_name(),
-            u64::from(LOCAL_DEVICE_TYPE),
+            u64::from(session.account().device_type),
         )
     } else {
         Vec::new()

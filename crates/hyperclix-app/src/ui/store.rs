@@ -12,7 +12,7 @@ use crate::{
     ui::util::decode_render_image,
 };
 use gpui::{Context, RenderImage};
-use hyperclix_core::{AccountSummary, BleDevice, LanEndpoint};
+use hyperclix_core::{AccountSummary, BleDevice, LanEndpoint, PC_DEVICE_TYPE, WifiConcurrencyInfo};
 use std::{
     collections::HashMap,
     sync::Arc,
@@ -24,6 +24,7 @@ use tokio::{runtime::Handle as TokioHandle, sync::mpsc};
 pub struct QrState {
     pub open: bool,
     pub region: String,
+    pub device_type: u32,
     pub loading: bool,
     pub image: Option<Arc<RenderImage>>,
     pub expires_at: Option<Instant>,
@@ -64,6 +65,17 @@ impl AppStore {
     ) -> Self {
         Self {
             config: initial.config,
+            qr: QrState {
+                region: initial
+                    .account
+                    .as_ref()
+                    .map_or_else(|| "cn".into(), |a| a.region.clone()),
+                device_type: initial
+                    .account
+                    .as_ref()
+                    .map_or(PC_DEVICE_TYPE, |a| a.device_type),
+                ..QrState::default()
+            },
             account: initial.account,
             account_avatar: None,
             sessions: initial.sessions,
@@ -78,10 +90,6 @@ impl AppStore {
             loading_apps_session: None,
             app_icons: HashMap::new(),
             clipboard_history: Vec::new(),
-            qr: QrState {
-                region: "cn".into(),
-                ..QrState::default()
-            },
             update_status: UpdateStatus::Idle,
             pending_toasts: Vec::new(),
             logs,
@@ -92,6 +100,29 @@ impl AppStore {
 
     pub fn lang(&self) -> Language {
         self.config.language
+    }
+
+    pub fn wifi_direct_adapter(&self) -> Option<&str> {
+        self.config.wifi_adapter_id.as_deref().filter(|_| {
+            self.account
+                .as_ref()
+                .is_some_and(|a| a.device_type == PC_DEVICE_TYPE)
+        })
+    }
+
+    pub fn wifi_probe(&self) -> Option<&anyhow::Result<WifiConcurrencyInfo>> {
+        let env = self.environment.as_ref()?;
+        (env.wifi_adapter_id == self.config.wifi_adapter_id)
+            .then_some(env.wifi.as_ref())
+            .flatten()
+    }
+
+    pub fn recommend_other_pc(&self) -> bool {
+        self.wifi_probe().is_some_and(|probe| {
+            !probe
+                .as_ref()
+                .is_ok_and(|info| info.supports_concurrent_p2p)
+        })
     }
 
     /// Resolve a persisted OS adapter ID to its human-readable label when known.
@@ -138,18 +169,26 @@ impl AppStore {
         self.qr = QrState {
             open: true,
             region: region.clone(),
+            device_type: self.qr.device_type,
             loading: true,
             image: None,
             expires_at: None,
             error: None,
         };
-        self.send(UiCommand::StartQrLogin { region });
+        self.send(UiCommand::StartQrLogin {
+            region,
+            device_type: self.qr.device_type,
+        });
         cx.notify();
     }
 
     pub fn close_qr_login(&mut self, cx: &mut Context<Self>) {
         self.qr.open = false;
         self.qr.loading = false;
+        if let Some(acc) = &self.account {
+            self.qr.region = acc.region.clone();
+            self.qr.device_type = acc.device_type;
+        }
         self.send(UiCommand::CancelQrLogin);
         cx.notify();
     }
@@ -187,8 +226,17 @@ impl AppStore {
         match signal {
             AppSignal::Snapshot(snap) => {
                 let prev_uid = self.account.as_ref().map(|a| a.user_id.clone());
+                if snap.config.wifi_adapter_id != self.config.wifi_adapter_id {
+                    self.checking_env = true;
+                }
                 self.config = snap.config;
                 self.account = snap.account;
+                if !self.qr.open
+                    && let Some(acc) = &self.account
+                {
+                    self.qr.region = acc.region.clone();
+                    self.qr.device_type = acc.device_type;
+                }
                 if self
                     .account
                     .as_ref()
@@ -219,8 +267,10 @@ impl AppStore {
                 }
             }
             AppSignal::Environment(env) => {
-                self.environment = Some(*env);
-                self.checking_env = false;
+                if env.wifi_adapter_id == self.config.wifi_adapter_id {
+                    self.environment = Some(*env);
+                    self.checking_env = false;
+                }
             }
             AppSignal::ScanFinished { lan, ble, warning } => {
                 self.lan_devices = lan;
@@ -266,6 +316,7 @@ impl AppStore {
             }
             AppSignal::QrError(err) => {
                 self.qr.loading = false;
+                self.qr.image = None;
                 self.qr.error = Some(err);
             }
             AppSignal::QrCompleted { account } => {

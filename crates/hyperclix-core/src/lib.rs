@@ -8,7 +8,7 @@ pub mod sys;
 pub mod transport;
 
 pub use account::{
-    Account, AccountSummary, LOCAL_DEVICE_TYPE, RefreshedProfile,
+    Account, AccountSummary, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE, RefreshedProfile,
     qr::{QrLogin, QrLoginInfo},
 };
 pub use features::{

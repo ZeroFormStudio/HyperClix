@@ -1,6 +1,6 @@
 //! Local device descriptors and service advertisements.
 use super::{ConnectOptions, upgrade::WifiCapabilities};
-use crate::account::{Account, LOCAL_DEVICE_TYPE};
+use crate::account::Account;
 use anyhow::Result;
 use der::Encode;
 use hyperclix_proto::{
@@ -35,28 +35,28 @@ pub(super) fn next_service_version() -> u64 {
     }
 }
 
-fn supported_media(opts: &ConnectOptions) -> u64 {
+fn supported_media(opts: &ConnectOptions, device_type: u32) -> u64 {
     let mut media = 0;
     if opts.lan_adapter().is_some() {
         media |= MEDIUM_LAN;
     }
-    if opts.wifi_adapter().is_some() {
+    if opts.wifi_adapter(device_type).is_some() {
         media |= MEDIUM_P2P;
     }
     media
 }
 
 fn build_physical_device(account: &Account, opts: &ConnectOptions, medium: u64) -> PhysicalDevice {
-    let supported = supported_media(opts) | medium;
+    let supported = supported_media(opts, account.device_type) | medium;
     PhysicalDevice {
         short_id: Some(account.short_id().into_bytes()),
         version: Some(1),
         account_id: Some(account.account_id().as_bytes()[..4].to_vec()),
-        device_type: Some(u64::from(LOCAL_DEVICE_TYPE)),
+        device_type: Some(u64::from(account.device_type)),
         name: Some(opts.name.clone()),
         supported_medium: Some(supported),
         wifi_proto: opts
-            .wifi_adapter()
+            .wifi_adapter(account.device_type)
             .map(|_| WifiCapabilities::LOCAL.encode()),
     }
 }
@@ -100,13 +100,13 @@ pub(super) fn build_network_device(
         certificate: Some(account.cert3.to_der()?),
         signature: Some(sig.as_bytes().to_vec()),
     });
-    let mut supported = supported_media(opts);
+    let mut supported = supported_media(opts, account.device_type);
     if opts.lan_adapter().is_some() {
         supported |= MEDIUM_LAN1;
     }
     Ok(NetworkDevice {
         name: Some(opts.name.clone()),
-        device_type: Some(u64::from(LOCAL_DEVICE_TYPE)),
+        device_type: Some(u64::from(account.device_type)),
         full_id: Some(account.full_id().into_bytes()),
         account_id: Some(account.account_id().into_bytes()),
         service_version: Some(service_version),
@@ -182,6 +182,10 @@ pub(super) fn upsert_service(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::account::{
+        OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE,
+        tests::{test_account, test_ca},
+    };
 
     #[test]
     fn only_advertises_explicitly_selected_ip_transports() {
@@ -189,12 +193,43 @@ mod tests {
             lan_adapter_id: Some("  ".into()),
             ..Default::default()
         };
-        assert_eq!(supported_media(&options), 0);
+        assert_eq!(supported_media(&options, PC_DEVICE_TYPE), 0);
         options.wifi_adapter_id = Some("radio".into());
-        assert_eq!(supported_media(&options), MEDIUM_P2P);
+        assert_eq!(supported_media(&options, PC_DEVICE_TYPE), MEDIUM_P2P);
         options.lan_adapter_id = options.wifi_adapter_id.clone();
-        assert_eq!(supported_media(&options), MEDIUM_LAN | MEDIUM_P2P);
+        assert_eq!(
+            supported_media(&options, PC_DEVICE_TYPE),
+            MEDIUM_LAN | MEDIUM_P2P
+        );
         options.wifi_adapter_id = None;
-        assert_eq!(supported_media(&options), MEDIUM_LAN);
+        assert_eq!(supported_media(&options, PC_DEVICE_TYPE), MEDIUM_LAN);
+    }
+
+    #[test]
+    fn other_pc_advertises_lan_without_wifi_direct() -> Result<()> {
+        let (key, cert) = test_ca();
+        let account = test_account(
+            Default::default(),
+            "1001",
+            "desktop",
+            OTHER_PC_DEVICE_TYPE,
+            &key,
+            &cert,
+        );
+        let opts = ConnectOptions {
+            lan_adapter_id: Some("lan".into()),
+            wifi_adapter_id: Some("radio".into()),
+            ..Default::default()
+        };
+        let physical = build_physical_device(&account, &opts, MEDIUM_LAN);
+        assert_eq!(physical.device_type, Some(21));
+        assert_eq!(physical.supported_medium, Some(MEDIUM_LAN));
+        assert!(physical.wifi_proto.is_none());
+        let network = build_network_device(&account, &opts, 1, None, &[])?;
+        assert_eq!(network.device_type, Some(21));
+        assert_eq!(network.supported_medium, Some(MEDIUM_LAN | MEDIUM_LAN1));
+        assert!(opts.wifi_adapter(account.device_type).is_none());
+        assert_eq!(opts.wifi_adapter(PC_DEVICE_TYPE), Some("radio"));
+        Ok(())
     }
 }

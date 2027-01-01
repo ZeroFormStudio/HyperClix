@@ -50,6 +50,7 @@ pub async fn probe_environment(
     Ok(Environment {
         adapters: net::adapters().await?,
         lan,
+        wifi_adapter_id,
         wifi,
         bluetooth: hyperclix_core::sys::ble::probe_available().await.0,
         system_clipboard: sys::clipboard::available().await,
@@ -91,6 +92,7 @@ impl Peer {
 pub struct Environment {
     pub adapters: Vec<net::Adapter>,
     pub lan: Option<Result<()>>,
+    pub wifi_adapter_id: Option<String>,
     pub wifi: Option<Result<WifiConcurrencyInfo>>,
     pub bluetooth: bool,
     pub system_clipboard: bool,
@@ -388,9 +390,11 @@ impl AppState {
     pub async fn finish_login(
         &mut self,
         creds: hyperclix_core::account::Credentials,
+        device_type: u32,
     ) -> Result<()> {
         self.disconnect_all().await;
-        self.account = Some(Account::register(paths::account_dir(), Some(&creds)).await?);
+        self.account =
+            Some(Account::register(paths::account_dir(), Some((&creds, device_type))).await?);
         self.transfer_history.clear();
         Ok(())
     }
@@ -421,6 +425,7 @@ impl AppState {
     pub async fn connect(&mut self, peer: Peer) -> Result<String> {
         let account = self.identity()?.clone();
         let opts = self.config.connect_options();
+        let wifi_adapter_id = opts.wifi_adapter(account.device_type).map(str::to_owned);
         let sink = self.sink.clone();
         let future = async move {
             match peer {
@@ -464,7 +469,7 @@ impl AppState {
             .entry(id.clone())
             .or_insert_with(|| Connection::pending(summary));
         entry.handle = SessionHandle::Connected(session);
-        entry.wifi_adapter_id = self.config.wifi_adapter_id.clone();
+        entry.wifi_adapter_id = wifi_adapter_id;
         if self.config.auto_clipboard
             && let Err(e) = self.set_clipboard(&id, true).await
         {
@@ -557,8 +562,8 @@ impl AppState {
     pub async fn upgrade(&self, id: &str) -> Result<()> {
         let conn = self.connection(id)?;
         ensure!(
-            self.config.wifi_adapter_id.is_some(),
-            "no Wi-Fi Direct adapter selected"
+            conn.wifi_adapter_id.is_some(),
+            "Wi-Fi Direct requires a PC (4) identity and a selected adapter"
         );
         ensure!(
             conn.wifi_adapter_id == self.config.wifi_adapter_id,
@@ -722,9 +727,12 @@ impl AppState {
         if session.link_kind() == LinkKind::Ble {
             ensure!(paths.is_none(), "file sending requires an IP link");
             ensure!(
-                conn.wifi_adapter_id.is_some()
-                    && conn.wifi_adapter_id == self.config.wifi_adapter_id,
-                "select a Wi-Fi Direct adapter and reconnect before receiving over BLE"
+                conn.wifi_adapter_id.is_some(),
+                "Wi-Fi Direct requires a PC (4) identity and a selected adapter"
+            );
+            ensure!(
+                conn.wifi_adapter_id == self.config.wifi_adapter_id,
+                "Wi-Fi Direct adapter changed, reconnect before receiving over BLE"
             );
         }
         let share = MiShare::new(session.clone(), self.config.connect_options().name);

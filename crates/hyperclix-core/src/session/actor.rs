@@ -330,8 +330,10 @@ impl SessionActor {
                     let _ = reply.send(Err(anyhow!("link upgrade already in progress")));
                     return;
                 }
-                let Some(station) = self.opts.wifi_adapter() else {
-                    let _ = reply.send(Err(anyhow!("no Wi-Fi Direct adapter selected")));
+                let Some(station) = self.opts.wifi_adapter(self.shared.account.device_type) else {
+                    let _ = reply.send(Err(anyhow!(
+                        "Wi-Fi Direct requires a PC (4) identity and a selected adapter"
+                    )));
                     return;
                 };
                 self.set_state(SessionState::Upgrading);
@@ -728,8 +730,14 @@ impl SessionActor {
         ch.service = svc;
         ch.phase = LogicalPhase::Active;
         if wants_upgrade {
-            let Some(station) = self.opts.wifi_adapter().map(str::to_owned) else {
-                tracing::warn!("cannot prepare upgrade: no Wi-Fi Direct adapter selected");
+            let Some(station) = self
+                .opts
+                .wifi_adapter(self.shared.account.device_type)
+                .map(str::to_owned)
+            else {
+                tracing::warn!(
+                    "cannot prepare upgrade: Wi-Fi Direct requires a PC (4) identity and a selected adapter"
+                );
                 return self.send_service_response(full, 1, Vec::new(), None);
             };
             // Reserve the channel before processing an embedded SDK port request.
@@ -1543,7 +1551,7 @@ mod tests {
     async fn staged_actor(full: u32, outbound: bool) -> Result<(SessionActor, Session, KcpSocket)> {
         use crate::{
             account::{
-                LOCAL_DEVICE_TYPE,
+                PC_DEVICE_TYPE,
                 tests::{test_account, test_ca},
             },
             session::{SessionSummary, channel::loopback_path},
@@ -1556,7 +1564,7 @@ mod tests {
         let primary = Link::open_ip(path.clone(), port).await?;
         let summary = SessionSummary::new(&primary, String::new(), 1);
         let (ca, cert) = test_ca();
-        let account = test_account(Default::default(), "1", "pc", LOCAL_DEVICE_TYPE, &ca, &cert);
+        let account = test_account(Default::default(), "1", "pc", PC_DEVICE_TYPE, &ca, &cert);
         let shared = Arc::new(SessionShared::new(
             account,
             summary,

@@ -1,7 +1,6 @@
 //! Distributed phone camera hardware association, JSON-RPC 2.0 control, and stream metadata.
 use crate::{
     LinkKind,
-    account::LOCAL_DEVICE_TYPE,
     net::NetBindTarget,
     session::{Channel, ChannelEvent, Session},
 };
@@ -123,7 +122,7 @@ pub struct CameraPreview {
 impl CameraPreview {
     pub async fn open(session: &Session, options: CameraOptions) -> Result<Self> {
         let own_id = session.account().short_id();
-        let dev_type = u64::from(LOCAL_DEVICE_TYPE);
+        let dev_type = u64::from(session.account().device_type);
 
         // 1. Associate phone camera hardware via distributedHardware metadata channel.
         let meta_ch = session

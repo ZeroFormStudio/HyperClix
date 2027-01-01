@@ -445,7 +445,7 @@ fn verify_proof(
 mod tests {
     use super::*;
     use crate::account::{
-        LOCAL_DEVICE_TYPE,
+        OTHER_PC_DEVICE_TYPE,
         tests::{test_account, test_ca},
     };
 
@@ -473,7 +473,7 @@ mod tests {
             pc_dir.clone(),
             "99001",
             "pc-1",
-            LOCAL_DEVICE_TYPE,
+            OTHER_PC_DEVICE_TYPE,
             &ca_key,
             &ca_cert,
         );
@@ -483,7 +483,7 @@ mod tests {
         let (mut client, m1) = PeerAuth::start_client();
         let mut server = PeerAuth::start_server(&m1).unwrap();
         let o2 = server
-            .step(&phone, LOCAL_DEVICE_TYPE, Some(&pc.short_id()), &m1)
+            .step(&phone, pc.device_type, Some(&pc.short_id()), &m1)
             .await
             .unwrap();
         let o3 = client
@@ -493,7 +493,7 @@ mod tests {
         let o4 = server
             .step(
                 &phone,
-                LOCAL_DEVICE_TYPE,
+                pc.device_type,
                 Some(&pc.short_id()),
                 o3.reply.as_deref().unwrap(),
             )

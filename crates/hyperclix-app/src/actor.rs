@@ -168,6 +168,7 @@ pub enum UiCommand {
     RefreshEnvironment,
     StartQrLogin {
         region: String,
+        device_type: u32,
     },
     CancelQrLogin,
     RefreshCertificate,
@@ -303,7 +304,7 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
 }
 
 enum InternalEvent {
-    QrFinished(Result<hyperclix_core::account::Credentials>),
+    QrFinished(Result<(hyperclix_core::account::Credentials, u32)>),
     ProfileLoaded {
         user_id: String,
         profile: RefreshedProfile,
@@ -345,9 +346,9 @@ pub async fn run_actor(
         tokio::select! {
             Some(internal) = int_rx.recv() => {
                 match internal {
-                    InternalEvent::QrFinished(Ok(creds)) => {
+                    InternalEvent::QrFinished(Ok((creds, device_type))) => {
                         qr_task = None;
-                        match app.finish_login(creds).await {
+                        match app.finish_login(creds, device_type).await {
                             Ok(()) => {
                                 let acc = app.account();
                                 let name = acc
@@ -438,7 +439,7 @@ pub async fn run_actor(
                     UiCommand::RefreshEnvironment => {
                         spawn_env_probe(&app, &signals);
                     }
-                    UiCommand::StartQrLogin { region } => {
+                    UiCommand::StartQrLogin { region, device_type } => {
                         if let Some(t) = qr_task.take() {
                             t.abort();
                         }
@@ -454,7 +455,7 @@ pub async fn run_actor(
                                             png_bytes,
                                             expires_in_secs: qr.info.expires_in_secs,
                                         });
-                                        let res = qr.wait().await;
+                                        let res = qr.wait().await.map(|creds| (creds, device_type));
                                         let _ = tx.send(InternalEvent::QrFinished(res));
                                     } else {
                                         let _ = sig.try_send(AppSignal::QrError("invalid QR image payload".into()));

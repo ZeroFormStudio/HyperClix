@@ -366,7 +366,7 @@ impl DeviceCanvas {
         let theme = cx.theme();
         let store_ref = self.store.read(cx);
         let lang = store_ref.lang();
-        let has_wifi = store_ref.config.wifi_adapter_id.is_some();
+        let has_wifi = store_ref.wifi_direct_adapter().is_some();
         let sid = session.summary.session_id.clone();
         let sid_drop = sid.clone();
         let name = session.name();
@@ -387,7 +387,7 @@ impl DeviceCanvas {
             (None, _) => session.summary.ble_address.clone(),
         };
         let menu_local_ip = session.summary.local_ip.map(|ip| ip.to_string());
-        let menu_can_upgrade = session.can_upgrade_p2p();
+        let menu_can_upgrade = session.can_upgrade_p2p() && has_wifi;
         let menu_upgrade_disabled = session.upgrade_p2p_disabled(has_wifi);
         let menu_clip_on = session.clipboard_enabled;
         let menu_relay_on = session.relay_enabled;
@@ -645,7 +645,7 @@ impl DeviceCanvas {
         let store = self.store.read(cx);
         let lang = store.lang();
         let has_lan = store.config.lan_adapter_id.is_some();
-        let has_wifi = store.config.wifi_adapter_id.is_some();
+        let has_wifi = store.wifi_direct_adapter().is_some();
 
         let online = orb.is_online();
         let label = orb.display_name();
@@ -1042,7 +1042,7 @@ impl DeviceCanvas {
         let theme = cx.theme();
         let store = self.store.read(cx);
         let lang = store.lang();
-        let has_wifi = store.config.wifi_adapter_id.is_some();
+        let has_wifi = store.wifi_direct_adapter().is_some();
         let sid = session.summary.session_id.clone();
         let ip_link = session.connected && session.is_ip_link();
 
@@ -1501,7 +1501,7 @@ impl DeviceCanvas {
         let theme = cx.theme().colors;
         let store = self.store.read(cx);
         let lang = store.lang();
-        let has_wifi = store.config.wifi_adapter_id.is_some();
+        let has_wifi = store.wifi_direct_adapter().is_some();
 
         let mut rows: Vec<(String, String)> = Vec::new();
         let title: String;
@@ -1818,9 +1818,7 @@ impl Render for DeviceCanvas {
             .as_deref()
             .map(|id| store.adapter_label(id).to_owned());
         let wifi_label = store
-            .config
-            .wifi_adapter_id
-            .as_deref()
+            .wifi_direct_adapter()
             .map(|id| store.adapter_label(id).to_owned());
 
         let total_orbs = sessions.len() + nearby_orbs.len();

@@ -9,7 +9,7 @@ pub mod upgrade;
 use self::actor::{ActorCmd, SessionActor};
 pub use self::channel::{Channel, ChannelEvent};
 use crate::{
-    account::Account,
+    account::{Account, PC_DEVICE_TYPE},
     features::{
         calling::CallSnapshot,
         clipboard::ClipboardContent,
@@ -205,7 +205,11 @@ impl ConnectOptions {
             .filter(|s| !s.is_empty())
     }
 
-    fn wifi_adapter(&self) -> Option<&str> {
+    /// OTHER_PC uses the LAN for IP traffic even if a Direct adapter is configured.
+    pub fn wifi_adapter(&self, device_type: u32) -> Option<&str> {
+        if device_type != PC_DEVICE_TYPE {
+            return None;
+        }
         self.wifi_adapter_id
             .as_deref()
             .map(str::trim)
@@ -233,7 +237,7 @@ impl SessionShared {
     ) -> Self {
         Self {
             id: summary.session_id.clone(),
-            hardware: HardwareService::new(account.short_id(), local_name),
+            hardware: HardwareService::new(&account, local_name),
             account,
             state: RwLock::new((summary, None)),
             cast: tokio::sync::Mutex::new(None),
@@ -351,7 +355,7 @@ impl Session {
             let _ = self.close().await;
             return result;
         }
-        if opts.wifi_adapter().is_some() {
+        if opts.wifi_adapter(self.account().device_type).is_some() {
             tracing::info!(session = %self.id(), "no usable LAN address for nearby peer");
             return self.into_direct().await;
         }
@@ -368,7 +372,7 @@ impl Session {
     ) -> Result<Option<Self>> {
         let id = opts.lan_adapter().context("no LAN adapter selected")?;
         let adapter = LanAdapter::resolve(id).await?;
-        let direct_available = opts.wifi_adapter().is_some();
+        let direct_available = opts.wifi_adapter(account.device_type).is_some();
         tracing::info!(
             port = ep.port,
             direct_available,
@@ -468,8 +472,8 @@ impl Session {
         opts: ConnectOptions,
         events: broadcast::Sender<CoreEvent>,
     ) -> Result<Self> {
-        opts.wifi_adapter()
-            .context("no Wi-Fi Direct adapter selected")?;
+        opts.wifi_adapter(account.device_type)
+            .context("Wi-Fi Direct requires a PC (4) identity and a selected adapter")?;
         Self::connect_ble(account, dev, opts, events)
             .await?
             .into_direct()
@@ -756,10 +760,7 @@ fn resolve_peer_lan(
 pub(crate) mod tests {
     use super::*;
     use crate::{
-        account::{
-            LOCAL_DEVICE_TYPE,
-            tests::{test_account, test_ca},
-        },
+        account::tests::{test_account, test_ca},
         session::handshake::PeerAuth,
         transport::kcp_socket::KcpSocket,
     };
@@ -833,7 +834,7 @@ pub(crate) mod tests {
             pc_dir.clone(),
             "77001",
             "pc-dev",
-            LOCAL_DEVICE_TYPE,
+            PC_DEVICE_TYPE,
             &ca_key,
             &ca_cert,
         );
@@ -915,7 +916,7 @@ pub(crate) mod tests {
                                         PeerAuth::start_server(&payload).unwrap()
                                     });
                                     let out = a
-                                        .step(&phone, LOCAL_DEVICE_TYPE, Some(&pc_short), &payload)
+                                        .step(&phone, PC_DEVICE_TYPE, Some(&pc_short), &payload)
                                         .await
                                         .unwrap();
                                     if let Some(reply) = out.reply {
@@ -1105,6 +1106,13 @@ pub(crate) mod tests {
             Session::try_lan(session.account(), ep.clone(), &opts, &events)
                 .await?
                 .is_none()
+        );
+        let mut other_pc = session.account().clone();
+        other_pc.device_type = crate::account::OTHER_PC_DEVICE_TYPE;
+        assert!(
+            Session::try_lan(&other_pc, ep.clone(), &opts, &events)
+                .await
+                .is_err()
         );
         opts.wifi_adapter_id = None;
         assert!(

@@ -176,9 +176,11 @@ cargo build --locked --release -p hyperclix-app
 ## Connect Your Phone
 
 1. On first launch, review and accept the EULA, then complete the setup wizard: select your active **LAN Interface** (and optionally a **Wi-Fi Direct Adapter** if you plan to use Wi-Fi Direct).
-2. Choose your Xiaomi account region. On your phone, open **Settings → Xiaomi Account → Scan** and scan the QR code displayed on your computer, then finish the environment check.
+2. Choose your Xiaomi account region and device type. **PC (4)** supports Wi-Fi Direct. If the selected adapter cannot run Wi-Fi Direct concurrently, choose **OTHER_PC (21)** and connect both devices to the same LAN. On your phone, open **Settings → Xiaomi Account → Scan** and scan the QR code displayed on your computer, then finish the environment check.
 3. Make sure your computer and phone are on the same local network (or within Bluetooth range). In **Overview**, click **Scan**, select your phone, and connect.
 4. Click **Start Mirroring** to control the phone screen, or open standalone apps from **Screen & Apps**.
+
+To switch device types later, disconnect all devices and select the new type in **Settings**. Scan the new QR code to register it. Your saved adapter selections are preserved.
 
 Mirroring offers lossless 48 kHz LPCM and AAC. Your phone selects the codec. Set `HYPERCLIX_MIRROR_LPCM=0` before launching HyperClix to request AAC only.
 

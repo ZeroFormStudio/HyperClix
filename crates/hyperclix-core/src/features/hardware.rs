@@ -1,6 +1,6 @@
 //! Shared hardware discovery for remote camera binding and local audio endpoints.
 use crate::{
-    account::LOCAL_DEVICE_TYPE,
+    account::Account,
     session::{Channel, ChannelEvent},
 };
 use hyperclix_proto::{
@@ -17,15 +17,17 @@ use tokio::sync::broadcast;
 
 pub(crate) struct HardwareService {
     id: String,
+    device_type: u64,
     name: String,
     local_devices: RwLock<Vec<HardwareInfo>>,
     replies: broadcast::Sender<CameraEnvelope>,
 }
 
 impl HardwareService {
-    pub(crate) fn new(id: String, name: String) -> Arc<Self> {
+    pub(crate) fn new(account: &Account, name: String) -> Arc<Self> {
         Arc::new(Self {
-            id,
+            id: account.short_id(),
+            device_type: u64::from(account.device_type),
             name,
             local_devices: RwLock::new(Vec::new()),
             replies: broadcast::channel(16).0,
@@ -80,7 +82,6 @@ impl HardwareService {
             return None;
         }
         let body = env.body.as_ref()?;
-        let device_type = u64::from(LOCAL_DEVICE_TYPE);
         match body.action() {
             QUERY_REPLY | BIND_REPLY | UNBIND_REPLY | RESET_DEFAULT_REPLY => {
                 let _ = self.replies.send(env);
@@ -95,7 +96,7 @@ impl HardwareService {
                 Some(metadata_response(
                     &self.id,
                     env.seq_id(),
-                    device_type,
+                    self.device_type,
                     QUERY_REPLY,
                     0,
                     devices,
@@ -115,7 +116,7 @@ impl HardwareService {
                 }
                 Some(hardware_association_reply(
                     &self.id,
-                    device_type,
+                    self.device_type,
                     action + 1,
                     body.hardware.clone(),
                     4,

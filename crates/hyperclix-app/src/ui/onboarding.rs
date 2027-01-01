@@ -21,6 +21,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
+use hyperclix_core::{AccountSummary, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE};
 use std::time::{Duration, Instant};
 
 const REGIONS: &[(&str, &str)] = &[
@@ -208,6 +209,7 @@ impl Render for QrLoginModal {
             .child(
                 v_flex()
                     .w(px(460.))
+                    .max_h(gpui::relative(1.))
                     .rounded_xl()
                     .border_1()
                     .border_color(theme.border)
@@ -235,9 +237,92 @@ impl Render for QrLoginModal {
                                     })),
                             ),
                     )
-                    .child(render_qr_body(&self.store, lang, &qr, cx)),
+                    .child(div().overflow_y_scrollbar().child(render_qr_body(
+                        &self.store,
+                        lang,
+                        &qr,
+                        cx,
+                    ))),
             )
     }
+}
+
+/// Settings shows the registered type until a new QR sign-in completes.
+pub(super) fn device_type_selector(
+    store: &Entity<AppStore>,
+    registered: Option<&AccountSummary>,
+    cx: &gpui::App,
+) -> AnyElement {
+    let state = store.read(cx);
+    let lang = state.lang();
+    let selected = registered.map_or(state.qr.device_type, |a| a.device_type);
+    let disabled = registered.is_some() && !state.sessions.is_empty();
+    let recommend_other = selected == PC_DEVICE_TYPE && state.recommend_other_pc();
+    let hint = if recommend_other {
+        "qr.pcUnsupportedHint"
+    } else if selected == OTHER_PC_DEVICE_TYPE {
+        "qr.otherPcHint"
+    } else if state.config.wifi_adapter_id.is_none() {
+        "qr.noWifiHint"
+    } else {
+        "qr.pcSupportedHint"
+    };
+    let label = if registered.is_some() {
+        "settings.deviceType"
+    } else {
+        "qr.deviceType"
+    };
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_medium()
+                        .child(lang.text(label).to_owned()),
+                )
+                .child(
+                    h_flex().gap_1p5().children(
+                        [
+                            (PC_DEVICE_TYPE, "qr.pc"),
+                            (OTHER_PC_DEVICE_TYPE, "qr.otherPc"),
+                        ]
+                        .into_iter()
+                        .map(|(ty, key)| {
+                            let store = store.clone();
+                            let region = registered.map_or(&state.qr.region, |a| &a.region).clone();
+                            Button::new(SharedString::from(format!("{label}-{ty}")))
+                                .label(lang.text(key).to_owned())
+                                .xsmall()
+                                .disabled(disabled)
+                                .when(selected == ty, |b| b.primary())
+                                .when(selected != ty, |b| {
+                                    b.outline().on_click(move |_, _, cx| {
+                                        store.update(cx, |s, cx| {
+                                            s.qr.device_type = ty;
+                                            s.open_qr_login(region.clone(), cx);
+                                        });
+                                    })
+                                })
+                        }),
+                    ),
+                ),
+        )
+        .child(
+            div()
+                .text_xs()
+                .text_color(if recommend_other {
+                    cx.theme().warning
+                } else {
+                    cx.theme().muted_foreground
+                })
+                .child(lang.text(hint).to_owned()),
+        )
+        .into_any_element()
 }
 
 /// Shared QR body used in both the standalone QR modal and Wizard Step 2.
@@ -262,7 +347,7 @@ fn render_qr_body<V: 'static>(
 
     v_flex()
         .items_center()
-        .gap_4()
+        .gap_3()
         // Region pills
         .child(
             v_flex()
@@ -297,6 +382,7 @@ fn render_qr_body<V: 'static>(
                         })),
                 ),
         )
+        .child(device_type_selector(store, None, cx))
         // QR preview box
         .child(
             div()
@@ -574,6 +660,11 @@ impl Render for SetupWizard {
                                                 .label(lang.text("wizard.prev").to_owned())
                                                 .outline()
                                                 .on_click(cx.listener(|this, _, _, cx| {
+                                                    if this.step == 1 {
+                                                        this.store.update(cx, |s, cx| {
+                                                            s.close_qr_login(cx)
+                                                        });
+                                                    }
                                                     this.step = this.step.saturating_sub(1);
                                                     cx.notify();
                                                 })),
@@ -628,6 +719,18 @@ impl SetupWizard {
         let theme = cx.theme();
         let wifi_adapters: Vec<_> = adapters.iter().filter(|a| a.wireless).collect();
 
+        let store = self.store.read(cx);
+        let wifi_detail = if cfg.wifi_adapter_id.is_none() {
+            None
+        } else if let Some(probe) = store.wifi_probe() {
+            Some(match probe {
+                Ok(info) => info.detail.clone(),
+                Err(err) => err.to_string(),
+            })
+        } else {
+            Some(lang.text("wizard.checking").to_owned())
+        };
+        let recommend_other = store.recommend_other_pc();
         v_flex()
             .gap_4()
             // Language quick pick
@@ -802,18 +905,34 @@ impl SetupWizard {
                             .into_any_element()
                     }),
             )
+            .when_some(wifi_detail, |col, detail| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(detail),
+                )
+            })
+            .when(recommend_other, |col| {
+                col.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(lang.text("qr.pcUnsupportedHint").to_owned()),
+                )
+            })
             .into_any_element()
     }
 
     fn render_step_account(
         &self,
         lang: Language,
-        account: Option<&hyperclix_core::AccountSummary>,
+        account: Option<&AccountSummary>,
         qr: &crate::ui::store::QrState,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        if let Some(acc) = account {
+        if let Some(acc) = account.filter(|_| !qr.open) {
             v_flex()
                 .items_center()
                 .justify_center()
@@ -834,8 +953,13 @@ impl SetupWizard {
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(format!("Region: {}", acc.region.to_uppercase())),
+                        .child(format!(
+                            "{} · {}",
+                            lang.text("qr.region"),
+                            acc.region.to_uppercase()
+                        )),
                 )
+                .child(device_type_selector(&self.store, Some(acc), cx))
                 .into_any_element()
         } else {
             render_qr_body(&self.store, lang, qr, cx)
@@ -914,12 +1038,16 @@ impl SetupWizard {
                     ),
             )
             .child(if let Some(e) = env {
-                let wifi_detail = match &e.wifi {
-                    Some(Ok(info)) => info.detail.clone(),
-                    Some(Err(err)) => err.to_string(),
-                    None => lang.text("dashboard.disabled").to_owned(),
+                let (wifi_ok, wifi_detail) = if store.config.wifi_adapter_id.is_none() {
+                    (false, lang.text("dashboard.disabled").to_owned())
+                } else if let Some(probe) = store.wifi_probe() {
+                    match probe {
+                        Ok(info) => (info.supports_concurrent_p2p, info.detail.clone()),
+                        Err(err) => (false, err.to_string()),
+                    }
+                } else {
+                    (false, lang.text("wizard.checking").to_owned())
                 };
-                let wifi_ok = matches!(&e.wifi, Some(Ok(info)) if info.supports_concurrent_p2p);
                 let clip_detail = if e.system_clipboard {
                     lang.format(
                         "wizard.envClipboardAvailable",
@@ -985,7 +1113,7 @@ impl SetupWizard {
         &self,
         lang: Language,
         cfg: &crate::config::Config,
-        account: Option<&hyperclix_core::AccountSummary>,
+        account: Option<&AccountSummary>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -997,7 +1125,16 @@ impl SetupWizard {
         let wifi_label = cfg
             .wifi_adapter_id
             .as_deref()
+            .filter(|_| account.is_none_or(|a| a.device_type == PC_DEVICE_TYPE))
             .map(|id| store.adapter_label(id).to_owned());
+        let device_type_label = account.map(|a| {
+            let key = if a.device_type == OTHER_PC_DEVICE_TYPE {
+                "qr.otherPc"
+            } else {
+                "qr.pc"
+            };
+            format!("{}: {}", lang.text("qr.deviceType"), lang.text(key))
+        });
         v_flex()
             .items_center()
             .justify_center()
@@ -1043,6 +1180,7 @@ impl SetupWizard {
                             .as_deref()
                             .unwrap_or(lang.text("dashboard.disabled"))
                     ))
+                    .when_some(device_type_label, |col, label| col.child(label))
                     .child(match account {
                         Some(a) => lang.format("wizard.accountLoaded", &[("name", &a.user_id)]),
                         None => lang.text("dashboard.noAccount").to_owned(),

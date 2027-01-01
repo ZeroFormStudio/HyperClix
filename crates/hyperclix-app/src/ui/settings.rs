@@ -4,6 +4,7 @@ use crate::{
     i18n::Language,
     sys::{hwaccel::BACKEND_NAME as HW_DECODE_BACKEND_NAME, window::SUPPORTS_FLOATING_HINT},
     ui::{
+        onboarding::device_type_selector,
         store::{AppStore, UiCommand},
         util::default_device_name,
     },
@@ -174,14 +175,16 @@ impl Render for SettingsPage {
             .map(|e| e.adapters.clone())
             .unwrap_or_default();
         let wifi_adapters: Vec<_> = adapters.iter().filter(|a| a.wireless).collect();
-        let wifi_detail = store
-            .environment
-            .as_ref()
-            .and_then(|e| e.wifi.as_ref())
-            .map(|r| match r {
+        let wifi_detail = if cfg.wifi_adapter_id.is_none() {
+            None
+        } else if let Some(probe) = store.wifi_probe() {
+            Some(match probe {
                 Ok(info) => info.detail.clone(),
                 Err(err) => err.to_string(),
-            });
+            })
+        } else {
+            Some(lang.text("wizard.checking").to_owned())
+        };
         let autostart_enabled = store
             .environment
             .as_ref()
@@ -307,7 +310,10 @@ impl Render for SettingsPage {
                                     .w(px(280.))
                                     .child(Input::new(&self.device_name).small()),
                             ),
-                    ),
+                    )
+                    .when_some(store.account.as_ref(), |col, account| {
+                        col.child(device_type_selector(&self.store, Some(account), cx))
+                    }),
             )
             // Card 2: Explicit LAN & Wi-Fi Direct Adapters
             .child(
@@ -444,6 +450,17 @@ impl Render for SettingsPage {
                                     }))
                                     .into_any_element()
                             })
+                            .when(
+                                store.account.is_none() && store.recommend_other_pc(),
+                                |col| {
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.warning)
+                                            .child(lang.text("qr.pcUnsupportedHint").to_owned()),
+                                    )
+                                },
+                            )
                             .when_some(wifi_detail, |col, detail| {
                                 col.child(
                                     div()

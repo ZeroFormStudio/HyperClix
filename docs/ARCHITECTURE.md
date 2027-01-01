@@ -160,12 +160,14 @@ Use line counts to guide reviews for duplication and dead code. A cohesive imple
 
 - Settings enumerate candidate adapters for user selection. App state persists two independent OS IDs, `lan_adapter_id` and `wifi_adapter_id`, and passes them to `ConnectOptions`. Both may refer to the same adapter. Omitting either disables its transport, even on a single-adapter host.
 - `discover_lan(adapter_id, duration)` scopes mDNS to the selected interface index. Core resolves the adapter's current IPv4 at connection time. Automatic connections use a matching mDNS endpoint or a LAN address and port advertised by the authenticated BLE peer. Only an explicit BLE-to-LAN request may use the selected adapter's gateway for a phone hotspot.
-- With a BLE peer and a selected Wi-Fi Direct adapter, automatic connections wait up to two seconds for the first LAN physical reply. A missing endpoint, transport refusal, unreachable host, or missing reply leads to a Direct upgrade over BLE. Once the peer responds, the normal handshake deadline applies. Adapter, authentication and protocol failures are reported to the caller. Explicit transport choices stay on the requested path.
+- With a PC (4) identity, a BLE peer and a selected Wi-Fi Direct adapter, automatic connections wait up to two seconds for the first LAN physical reply. A missing endpoint, transport refusal, unreachable host, or missing reply leads to a Direct upgrade over BLE. Once the peer responds, the normal handshake deadline applies. Adapter, authentication and protocol failures are reported to the caller. Explicit transport choices stay on the requested path.
 - Wi-Fi Direct capability checks and group setup use the chosen physical radio. The helper creates a temporary interface on that radio. The active lease supplies the binding for all traffic over that link.
 - `net` propagates pinning errors. Loopback and receive-only wildcard sockets are exempt. SDK channels retain the IP addresses and binding of the link on which they opened.
 - `KcpSocket` owns UDP and KCP state. One actor timer drives the primary and staging links. Each SDK channel drives its own socket in its existing event loop. Both use the same 10 ms interval and skip missed ticks.
 
 ### Session identity and events
+
+QR sign-in registers one local identity, PC (4) or OTHER_PC (21). Certificate refresh retains the saved device ID and type. Physical and network advertisements, camera metadata and call endpoints use the registered type. OTHER_PC uses LAN for IP traffic and leaves the saved Wi-Fi Direct adapter inactive.
 
 Use `SessionSummary.session_id` to index the session map from the first update through disconnection. `device_id` identifies the peer and starts empty until the handshake supplies it. Disconnecting wakes all pending inbound-channel waits.
 
