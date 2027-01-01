@@ -8,10 +8,11 @@ use gpui::{
     SharedString, Styled as _, Window, div, prelude::FluentBuilder as _, px, svg,
 };
 use gpui_component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
+    label::Label,
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -114,13 +115,13 @@ impl Render for LogsPage {
         let store = self.store.read(cx);
         let lang = store.lang();
         let capture_level = store.config.log_level.clone();
-        let all_lines = store.logs.recent();
+        let (first_id, all_lines) = store.logs.snapshot();
         let total = all_lines.len();
         let query = self.search.read(cx).value().trim().to_ascii_lowercase();
 
-        let shown: Vec<String> = all_lines
-            .into_iter()
-            .filter(|line| {
+        let shown: Vec<_> = (first_id..)
+            .zip(all_lines)
+            .filter(|(_, line)| {
                 let level_ok = match self.level_filter {
                     LogLevelFilter::All => true,
                     LogLevelFilter::Error => line.contains(" ERROR "),
@@ -140,7 +141,11 @@ impl Render for LogsPage {
             })
             .collect();
         let shown_count = shown.len();
-        let copy_payload = shown.join("\n");
+        let copy_payload = shown
+            .iter()
+            .map(|(_, line)| line.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
 
         v_flex()
             .size_full()
@@ -185,7 +190,8 @@ impl Render for LogsPage {
                             .child(
                                 Button::new("logs-copy")
                                     .icon(IconName::Copy)
-                                    .label(lang.text("common.copy").to_owned())
+                                    .label(lang.text("logs.copyAll").to_owned())
+                                    .disabled(shown_count == 0)
                                     .outline()
                                     .small()
                                     .on_click(move |_, _, cx| {
@@ -322,7 +328,7 @@ impl Render for LogsPage {
                     } else {
                         v_flex()
                             .gap(px(2.))
-                            .children(shown.into_iter().map(|line| {
+                            .children(shown.into_iter().map(|(id, line)| {
                                 let color = if line.contains(" ERROR ") {
                                     theme.danger
                                 } else if line.contains(" WARN ") {
@@ -332,11 +338,12 @@ impl Render for LogsPage {
                                 } else {
                                     theme.foreground
                                 };
-                                div()
+                                Label::new(line)
+                                    .id(("log-line", id))
+                                    .selectable(true)
                                     .text_xs()
                                     .font_family(theme.mono_font_family.clone())
                                     .text_color(color)
-                                    .child(line)
                             }))
                             .into_any_element()
                     }),

@@ -278,6 +278,7 @@
   "about.collapse": "Collapse",
 
   "logs.openDir": "Logs Folder",
+  "logs.copyAll": "Copy All",
   "logs.empty": "No logs yet",
   "logs.noMatch": "No matching log entries",
   "logs.levelAll": "All",

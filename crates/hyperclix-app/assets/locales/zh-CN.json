@@ -278,6 +278,7 @@
   "about.collapse": "收起",
 
   "logs.openDir": "日志目录",
+  "logs.copyAll": "复制全部",
   "logs.empty": "暂无日志",
   "logs.noMatch": "没有匹配的日志",
   "logs.levelAll": "全部",

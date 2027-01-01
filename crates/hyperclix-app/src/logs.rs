@@ -33,12 +33,14 @@ impl LogReader {
     }
 
     pub fn recent(&self) -> Vec<String> {
-        self.lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect()
+        self.snapshot().1
+    }
+
+    /// Keep row identities stable as the live buffer drops its oldest entries.
+    pub(crate) fn snapshot(&self) -> (u64, Vec<String>) {
+        let lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        let first_id = self.revision() - lines.len() as u64;
+        (first_id, lines.iter().cloned().collect())
     }
 
     pub fn clear(&self) {
