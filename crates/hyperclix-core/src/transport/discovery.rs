@@ -258,8 +258,15 @@ mod tests {
         assert_eq!(id.device_id, "A1B2C3D4");
         assert_eq!(id.id_hash.len(), 4);
         assert!(!id.instance_name.contains('.'));
-        assert!(id.lan_discovery_txt().contains(&format!("\"idhash\":\"{}\"", id.id_hash)));
-        assert!(id.miconnect_txt().iter().any(|r| r == format!("idHash={}", id.id_hash).as_bytes()));
+        assert!(
+            id.lan_discovery_txt()
+                .contains(&format!("\"idhash\":\"{}\"", id.id_hash))
+        );
+        assert!(
+            id.miconnect_txt()
+                .iter()
+                .any(|r| r == format!("idHash={}", id.id_hash).as_bytes())
+        );
         let audio_adv = id.lyra_app_data(39880);
         assert_eq!(
             parse_app_data(STANDARD.encode(&audio_adv).as_bytes(), None),

@@ -13,15 +13,14 @@ use hyperclix_proto::{
             CMD_GET_MEDIA_INFO, CMD_GET_MIRROR_MODE, CMD_GET_MIRROR_MODE_ACK, CMD_GET_STATE,
             CMD_GET_STATE_ACK, CMD_GET_VERSION, CMD_GET_VERSION_ACK, CMD_GET_VOLUME,
             CMD_GET_VOLUME_ACK, CMD_HEARTBEAT, CMD_HEARTBEAT_ACK, CMD_NOTIFY, CMD_OPEN,
-            CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK, CMD_RESUME, CMD_RESUME_ACK,
-            CMD_SAFETY_AUTH, CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK,
-            CMD_SET_DEVICE_INFO, CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO,
-            CMD_SET_MEDIA_INFO_ACK, CMD_SET_MEDIA_STATE, CMD_SET_MEDIA_STATE_ACK,
-            CMD_SET_MIRROR_KEY, CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE,
-            CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION, CMD_SET_POSITION_ACK, CMD_SET_VOLUME,
-            CMD_SET_VOLUME_ACK, ControlFrame, EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN,
-            encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame, encode_kv_u8,
-            encode_kv_u32,
+            CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK, CMD_RESUME, CMD_RESUME_ACK, CMD_SAFETY_AUTH,
+            CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK, CMD_SET_DEVICE_INFO,
+            CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO, CMD_SET_MEDIA_INFO_ACK,
+            CMD_SET_MEDIA_STATE, CMD_SET_MEDIA_STATE_ACK, CMD_SET_MIRROR_KEY,
+            CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE, CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION,
+            CMD_SET_POSITION_ACK, CMD_SET_VOLUME, CMD_SET_VOLUME_ACK, ControlFrame,
+            EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN, encode_device_info_ack,
+            encode_first_audio_pcm_notify, encode_frame, encode_kv_u8, encode_kv_u32,
         },
         audio_handoff::{
             AudioDiscoveryIdentity, AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget,
@@ -160,8 +159,13 @@ impl AudioHandoffHub {
             slot.local_port
         } else {
             let bind_opt = bind_target.name.as_ref().map(|_| bind_target);
-            let listener = net::bind_tcp_listener(local_ip, self.port, bind_opt)
-                .with_context(|| format!("bind audio handoff TCP listener on {local_ip}:{}", self.port))?;
+            let listener =
+                net::bind_tcp_listener(local_ip, self.port, bind_opt).with_context(|| {
+                    format!(
+                        "bind audio handoff TCP listener on {local_ip}:{}",
+                        self.port
+                    )
+                })?;
             let bound_port = listener.local_addr()?.port();
             let routes: PeerRouteMap = Arc::new(StdMutex::new(HashMap::from([(peer_ip, tx)])));
             let accept_routes = Arc::clone(&routes);
@@ -708,8 +712,15 @@ async fn serve_control_connection(
             frame.payload
         };
 
-        handle_command(&mut ctrl, &inner, frame.command, frame.sequence, &payload, &mut first_pcm_rx)
-            .await?;
+        handle_command(
+            &mut ctrl,
+            &inner,
+            frame.command,
+            frame.sequence,
+            &payload,
+            &mut first_pcm_rx,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -777,7 +788,8 @@ async fn handle_command(
             tracing::info!("audio handoff mutual SafetyAuth complete");
         }
         CMD_GET_DEVICE_INFO => {
-            let body = encode_device_info_ack(&inner.device_id, &inner.local_name, RECEIVER_VERSION);
+            let body =
+                encode_device_info_ack(&inner.device_id, &inner.local_name, RECEIVER_VERSION);
             ctrl.send_auto(CMD_GET_DEVICE_INFO_ACK, seq, &body).await?;
         }
         CMD_SET_DEVICE_INFO => {
@@ -891,7 +903,8 @@ async fn handle_command(
         }
         CMD_SET_VOLUME => {
             if payload.len() >= 4 {
-                let vol = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]).min(100);
+                let vol =
+                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]).min(100);
                 inner.volume.store(vol, Ordering::Release);
                 let mut body = [0u8; 5];
                 body[1..5].copy_from_slice(&vol.to_be_bytes());
@@ -959,13 +972,9 @@ mod tests {
         let (session, _peer) = crate::session::tests::ready_lan_pair().await;
         let hub = AudioHandoffHub::with_port(0);
         let (media_tx, mut media_rx) = mpsc::channel(8);
-        let controller = AudioHandoffController::start(
-            &session,
-            &hub,
-            Some(media_tx),
-            "HyperClix Test".into(),
-        )
-        .await?;
+        let controller =
+            AudioHandoffController::start(&session, &hub, Some(media_tx), "HyperClix Test".into())
+                .await?;
         let port = {
             let listeners = hub.listeners.lock().unwrap();
             listeners.values().next().unwrap().local_port
@@ -1036,8 +1045,10 @@ mod tests {
             ))
             .await?;
         let ack_for_receiver = hmac_sha256_hex(auth_key.as_bytes(), receiver_auth_msg.as_bytes());
-        let phone_ack_env =
-            encode_safety_envelope(true, encode_safety_auth_ack_json(&ack_for_receiver).as_bytes())?;
+        let phone_ack_env = encode_safety_envelope(
+            true,
+            encode_safety_auth_ack_json(&ack_for_receiver).as_bytes(),
+        )?;
         phone
             .write_all(&encode_frame(
                 CMD_SAFETY_AUTH_ACK,
@@ -1119,7 +1130,10 @@ mod tests {
             }
         }
         assert!(saw_first_pcm);
-        assert_eq!(controller.current().unwrap().phase, AudioHandoffPhase::Playing);
+        assert_eq!(
+            controller.current().unwrap().phase,
+            AudioHandoffPhase::Playing
+        );
 
         controller.stop().await;
         session.close().await

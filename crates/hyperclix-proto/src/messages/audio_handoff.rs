@@ -246,9 +246,10 @@ pub fn build_safety_selection_json(offer_json: &[u8]) -> (String, &'static str) 
             .get("aesKeyType")
             .and_then(|f| match f {
                 serde_json::Value::String(s) => Some(s.split(',').any(|t| t.trim() == "2")),
-                serde_json::Value::Array(arr) => {
-                    Some(arr.iter().any(|x| x.as_str() == Some("2") || x.as_u64() == Some(2)))
-                }
+                serde_json::Value::Array(arr) => Some(
+                    arr.iter()
+                        .any(|x| x.as_str() == Some("2") || x.as_u64() == Some(2)),
+                ),
                 serde_json::Value::Number(n) => Some(n.as_u64() == Some(2)),
                 _ => None,
             })
@@ -447,7 +448,14 @@ impl AudioDiscoveryIdentity {
             "{:02X}{:02X}{:02X}{:02X}",
             id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]
         );
-        let mac = [0x02, 0x48, id_bytes[0], id_bytes[1], id_bytes[2], id_bytes[3]];
+        let mac = [
+            0x02,
+            0x48,
+            id_bytes[0],
+            id_bytes[1],
+            id_bytes[2],
+            id_bytes[3],
+        ];
         let mac_b64 = STANDARD.encode(mac);
         let stable_id = u32::from_be_bytes(id_bytes) & 0x7FFF_FFFF;
 
@@ -691,7 +699,11 @@ mod tests {
     #[test]
     fn parses_media_metadata_from_tlv() {
         let mut payload = Vec::new();
-        for (k, v) in [("mTitle", "Song"), ("mArtist", "Artist"), ("mAlbum", "Album")] {
+        for (k, v) in [
+            ("mTitle", "Song"),
+            ("mArtist", "Artist"),
+            ("mAlbum", "Album"),
+        ] {
             payload.push(k.len() as u8);
             payload.extend_from_slice(k.as_bytes());
             payload.push(0x04);

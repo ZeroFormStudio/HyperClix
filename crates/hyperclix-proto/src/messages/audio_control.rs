@@ -234,8 +234,35 @@ pub fn encode_kv_u64(key: &str, value: u64) -> Vec<u8> {
 
 /// Nested empty `mediaInfoEx` NOTIFY payload (29 bytes).
 pub const EMPTY_MEDIA_INFO_EX_NOTIFY: [u8; 29] = [
-    0x0B, b'm', b'e', b'd', b'i', b'a', b'I', b'n', b'f', b'o', b'E', b'x', KV_NESTED_U32, 0x00,
-    0x00, 0x00, 0x0C, 0x06, b'm', b'T', b'i', b't', b'l', b'e', KV_STR_U32, 0x00, 0x00, 0x00, 0x00,
+    0x0B,
+    b'm',
+    b'e',
+    b'd',
+    b'i',
+    b'a',
+    b'I',
+    b'n',
+    b'f',
+    b'o',
+    b'E',
+    b'x',
+    KV_NESTED_U32,
+    0x00,
+    0x00,
+    0x00,
+    0x0C,
+    0x06,
+    b'm',
+    b'T',
+    b'i',
+    b't',
+    b'l',
+    b'e',
+    KV_STR_U32,
+    0x00,
+    0x00,
+    0x00,
+    0x00,
 ];
 
 /// Encode the `0x001F` GetDeviceInfoAck TLV body.

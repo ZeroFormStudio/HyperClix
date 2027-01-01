@@ -410,12 +410,10 @@ impl MainShell {
                                 .outline()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.read(cx).send(
-                                        UiCommand::SetAudioHandoffVolume {
-                                            session_id: sid_down.clone(),
-                                            volume: vol.saturating_sub(10),
-                                        },
-                                    );
+                                    this.store.read(cx).send(UiCommand::SetAudioHandoffVolume {
+                                        session_id: sid_down.clone(),
+                                        volume: vol.saturating_sub(10),
+                                    });
                                 })),
                         )
                         .child(
@@ -431,12 +429,10 @@ impl MainShell {
                                 .outline()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.read(cx).send(
-                                        UiCommand::SetAudioHandoffVolume {
-                                            session_id: sid_up.clone(),
-                                            volume: (vol + 10).min(100),
-                                        },
-                                    );
+                                    this.store.read(cx).send(UiCommand::SetAudioHandoffVolume {
+                                        session_id: sid_up.clone(),
+                                        volume: (vol + 10).min(100),
+                                    });
                                 })),
                         )
                         .child(
@@ -445,11 +441,11 @@ impl MainShell {
                                 .outline()
                                 .xsmall()
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.read(cx).send(
-                                        UiCommand::StopAudioHandoffPlayback {
+                                    this.store
+                                        .read(cx)
+                                        .send(UiCommand::StopAudioHandoffPlayback {
                                             session_id: sid_stop.clone(),
-                                        },
-                                    );
+                                        });
                                 })),
                         ),
                 )

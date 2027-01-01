@@ -113,11 +113,7 @@ pub(super) async fn publish_audio(
             ttl,
             RData::SRV(SRV::new(0, 0, PORT, host.clone())),
         ));
-        msg.add_additional(Record::from_rdata(
-            lyra_inst.clone(),
-            ttl,
-            RData::TXT(txt),
-        ));
+        msg.add_additional(Record::from_rdata(lyra_inst.clone(), ttl, RData::TXT(txt)));
         msg.add_additional(Record::from_rdata(
             host.clone(),
             ttl,
@@ -140,11 +136,7 @@ pub(super) async fn publish_audio(
             ttl,
             RData::SRV(SRV::new(0, 0, MICONNECT_PORT, host.clone())),
         ));
-        msg.add_additional(Record::from_rdata(
-            micon_inst.clone(),
-            ttl,
-            RData::TXT(txt),
-        ));
+        msg.add_additional(Record::from_rdata(micon_inst.clone(), ttl, RData::TXT(txt)));
         msg.add_additional(Record::from_rdata(
             host.clone(),
             ttl,
@@ -276,9 +268,7 @@ pub(super) async fn publish_audio(
     let _ = mdns_sock
         .send_to(&build_lyra(0, 0, "goodbye")?, (GROUP, PORT))
         .await;
-    let _ = mdns_sock
-        .send_to(&build_micon(0, 0)?, (GROUP, PORT))
-        .await;
+    let _ = mdns_sock.send_to(&build_micon(0, 0)?, (GROUP, PORT)).await;
     if let Some(sock) = &lan_sock {
         let _ = sock
             .send_to(&build_lan(0, 0), (GROUP, LAN_DISCOVERY_PORT))

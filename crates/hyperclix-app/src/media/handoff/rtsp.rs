@@ -200,8 +200,13 @@ async fn run_once(
     writer: &ByteQueueWriter,
     mut stop: watch::Receiver<bool>,
 ) -> std::result::Result<(), HandoffRtspError> {
-    let mut rtsp_sock =
-        connect_pinned(params.local_ip, &params.bind_target, params.peer_ip, params.port).await?;
+    let mut rtsp_sock = connect_pinned(
+        params.local_ip,
+        &params.bind_target,
+        params.peer_ip,
+        params.port,
+    )
+    .await?;
     tracing::info!(
         peer = %params.peer_ip,
         port = params.port,
@@ -349,7 +354,12 @@ async fn run_once(
     if let Some(session) = state.session_id.take() {
         let _ = tokio::time::timeout(
             Duration::from_millis(500),
-            state.send_req(&mut rtsp_sock, "TEARDOWN", &state.pres_url.clone(), &[("Session", session)]),
+            state.send_req(
+                &mut rtsp_sock,
+                "TEARDOWN",
+                &state.pres_url.clone(),
+                &[("Session", session)],
+            ),
         )
         .await;
     }
@@ -437,7 +447,9 @@ async fn handle_rtsp_msg(
                     .trim()
                     .to_owned();
                 if session.is_empty() {
-                    return Err(HandoffRtspError::Other(anyhow::anyhow!("empty RTSP Session")));
+                    return Err(HandoffRtspError::Other(anyhow::anyhow!(
+                        "empty RTSP Session"
+                    )));
                 }
                 state.session_id = Some(session.clone());
                 let url = state.pres_url.clone();
@@ -554,7 +566,11 @@ async fn handle_rtsp_msg(
                     let k = k.trim();
                     let v = v.trim();
                     if k == "wfd_type_encryp" || k == "wfd_audio_codecs_v2" {
-                        tracing::info!(field = k, value = v, "audio handoff RTSP selected parameter");
+                        tracing::info!(
+                            field = k,
+                            value = v,
+                            "audio handoff RTSP selected parameter"
+                        );
                     } else if k == "wfd_presentation_URL"
                         && let Some(url) = v.split_whitespace().next()
                         && url.starts_with("rtsp://")
@@ -726,7 +742,8 @@ mod tests {
                         framed.extend_from_slice(&rtp);
                         sock.write_all(&framed).await.unwrap();
                     } else if msg.start.starts_with("TEARDOWN") {
-                        let _ = send_rtsp(&mut sock, "RTSP/1.0 200 OK", &[("CSeq", cseq)], "").await;
+                        let _ =
+                            send_rtsp(&mut sock, "RTSP/1.0 200 OK", &[("CSeq", cseq)], "").await;
                         return;
                     }
                 }
