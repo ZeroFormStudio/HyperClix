@@ -45,6 +45,7 @@ pub mod service {
     pub const MI_HANDOFF: &str = "com.milink.service:miHandoff";
     pub const CALL_RELAY_PC: &str = "com.windows.phone:relayCall";
     pub const DIST_AUDIO: &str = "com.miui.audiomonitor:DistAudioService";
+    pub const SMARTPLAY: &str = "com.milink.service:smartplay";
     /// Service names that mark relay-call support regardless of the advertising app.
     pub const RELAY_CALL_NAME: &str = "relayCall";
     pub const METADATA_VERSION_NAME: &str = "publicMetadataVersion";

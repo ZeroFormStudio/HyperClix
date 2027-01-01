@@ -8,16 +8,22 @@ publish.workspace = true
 description = "Frozen Lyra / HyperConnect wire schemas (prost) and framing codecs"
 
 [dependencies]
+aes.workspace = true
 aes-gcm.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 bytes.workspace = true
+cbc.workspace = true
+crc.workspace = true
 hex.workspace = true
+hmac.workspace = true
+md-5.workspace = true
 prost.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+zeroize.workspace = true
 
 [build-dependencies]
 prost-build.workspace = true

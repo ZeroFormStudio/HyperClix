@@ -26,7 +26,9 @@ auto-launch = "0.6"
 base64 = "0.22"
 bytes = "1"
 bytemuck = "1"
+cbc = "0.2"
 cc = "1"
+crc = "3"
 crc32fast = "1"
 der = { version = "0.8", features = ["pem", "std", "oid", "flagset"] }
 directories = "6"
@@ -39,6 +41,7 @@ hostname = "0.4"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
+md-5 = "0.11"
 open = "5"
 netdev = { version = "0.48", default-features = false, features = ["gateway"] }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa", "pkcs8", "pem"] }

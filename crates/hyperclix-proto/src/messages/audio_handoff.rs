@@ -1,0 +1,607 @@
+//! Wire primitives, SafetyData v1 crypto, and capability definitions for phone-to-PC audio handoff.
+use super::audio_control::{KvValue, decode_kv_fields};
+use aes::{
+    Aes128,
+    cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit},
+};
+use anyhow::{Context, Result, ensure};
+use cbc::{Decryptor, Encryptor};
+use crc::{CRC_32_MPEG_2, Crc};
+use hmac::{Hmac, KeyInit as HmacKeyInit, Mac};
+use md5::{Digest as _, Md5};
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::net::Ipv4Addr;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+pub const SERVICE: &str = crate::service::SMARTPLAY;
+pub const CONTROL_PORT: u16 = 8899;
+pub const RECEIVER_VERSION: &str = "2.1.6082018";
+pub const RTSP_LIB_VERSION: &str = "audio-display-release4.0 2.1.6082018";
+pub const RTSP_USER_AGENT: &str = "stagefright/1.1 (Linux;Android 4.1)";
+pub const AUDIO_TS_PID: u16 = 0x1100;
+pub const PES_ENCRYPTED_PREFIX_BYTES: usize = 256;
+
+const SAFETY_HEADER_LEN: usize = 9;
+const SAFETY_VERSION: u8 = 1;
+const SAFETY_FLAGS: u8 = 0xE0;
+const SAFETY_ENVELOPE_VALUE_TYPE: u32 = 30;
+const AES_BLOCK_LEN: usize = 16;
+
+const CRC_MPEG2: Crc<u32> = Crc::<u32>::new(&CRC_32_MPEG_2);
+
+/// Fixed 12-line audio-only RTSP M3 GET_PARAMETER capability response.
+pub const RTSP_CAPABILITIES_BODY: &str = "\
+wfd_audio_codecs_v2: 15 3 3\r\n\
+wfd_video_formats: none\r\n\
+wfd_video_enctype: none\r\n\
+wfd_video_gamuttype: none\r\n\
+wfd_video_bitrate: none\r\n\
+wfd_current_video_info: none\r\n\
+wfd_client_rtp_ports: RTP/AVP/TCP;interleaved mode=play\r\n\
+miplay_support_image: none\r\n\
+wfd_standby_resume_capability: supported\r\n\
+wfd_content_SP_protection: 4 1 256 3 1 1 0 0\r\n\
+wfd_support_secure_win:enable\r\n\
+device_info: -1 -1 -1 -1 -1 -1 -1\r\n";
+
+/// SafetyData v1 integrity checksum: byte-swapped CRC-32/MPEG-2 (no final XOR).
+pub fn safety_integrity_crc(ciphertext: &[u8]) -> u32 {
+    CRC_MPEG2.checksum(ciphertext).swap_bytes()
+}
+
+/// Returns true if a control frame payload starts with the SafetyData v1 encrypted prefix.
+pub fn is_safety_frame(payload: &[u8]) -> bool {
+    payload.len() >= SAFETY_HEADER_LEN
+        && payload[0] == 0x00
+        && payload[1] == 0x07
+        && payload[2] == SAFETY_VERSION
+        && (payload[3] & 0x80) != 0
+}
+
+/// Stateful per-direction AES-128-CBC cipher with cross-frame IV chaining for SafetyData v1.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct SafetyCipher {
+    key: [u8; 16],
+    iv: [u8; 16],
+}
+
+impl SafetyCipher {
+    pub fn new(key: [u8; 16], iv: [u8; 16]) -> Self {
+        Self { key, iv }
+    }
+
+    /// Encrypt plaintext with mandatory 1..=16 zero padding and wrap in a SafetyData v1 container.
+    /// Advances the internal CBC IV to the last ciphertext block.
+    pub fn encrypt(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let pad_len = AES_BLOCK_LEN - (plaintext.len() % AES_BLOCK_LEN);
+        let padded_len = plaintext.len() + pad_len;
+        let mut out = vec![0u8; SAFETY_HEADER_LEN + padded_len];
+        out[SAFETY_HEADER_LEN..SAFETY_HEADER_LEN + plaintext.len()].copy_from_slice(plaintext);
+
+        let ct = &mut out[SAFETY_HEADER_LEN..];
+        let mut enc = Encryptor::<Aes128>::new(&self.key.into(), &self.iv.into());
+        for chunk in ct.as_chunks_mut::<AES_BLOCK_LEN>().0 {
+            let mut block = aes::Block::from(*chunk);
+            enc.encrypt_block_inout((&mut block).into());
+            chunk.copy_from_slice(&block);
+        }
+        self.iv
+            .copy_from_slice(&ct[padded_len - AES_BLOCK_LEN..padded_len]);
+
+        let crc = safety_integrity_crc(ct);
+        out[0] = 0x00;
+        out[1] = 0x07;
+        out[2] = SAFETY_VERSION;
+        out[3] = SAFETY_FLAGS;
+        out[4] = pad_len as u8;
+        out[5..9].copy_from_slice(&crc.to_be_bytes());
+        out
+    }
+
+    /// Verify SafetyData v1 header + CRC, decrypt with chained CBC, verify zero padding,
+    /// and advance the internal CBC IV to the last ciphertext block.
+    pub fn decrypt(&mut self, frame: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            frame.len() >= SAFETY_HEADER_LEN,
+            "SafetyData frame shorter than header"
+        );
+        ensure!(
+            frame[0] == 0x00 && frame[1] == 0x07,
+            "invalid SafetyData header length prefix"
+        );
+        ensure!(
+            frame[2] == SAFETY_VERSION,
+            "unsupported SafetyData version {}",
+            frame[2]
+        );
+        let flags = frame[3];
+        ensure!(flags & 0x80 != 0, "SafetyData frame is not encrypted");
+        let pad_len = if flags & 0x40 != 0 {
+            frame[4] as usize
+        } else {
+            0
+        };
+        let expected_crc = u32::from_be_bytes([frame[5], frame[6], frame[7], frame[8]]);
+        let ct = &frame[SAFETY_HEADER_LEN..];
+        ensure!(
+            !ct.is_empty() && ct.len().is_multiple_of(AES_BLOCK_LEN),
+            "SafetyData ciphertext length {} is not block-aligned",
+            ct.len()
+        );
+        ensure!(
+            safety_integrity_crc(ct) == expected_crc,
+            "SafetyData CRC mismatch"
+        );
+        ensure!(
+            pad_len <= ct.len(),
+            "SafetyData padding {pad_len} exceeds ciphertext {}",
+            ct.len()
+        );
+
+        let mut plain = ct.to_vec();
+        let mut dec = Decryptor::<Aes128>::new(&self.key.into(), &self.iv.into());
+        for chunk in plain.as_chunks_mut::<AES_BLOCK_LEN>().0 {
+            let mut block = aes::Block::from(*chunk);
+            dec.decrypt_block_inout((&mut block).into());
+            chunk.copy_from_slice(&block);
+        }
+        // Advance IV before padding check so callers see consistent chain state on valid frames.
+        let pt_len = ct.len() - pad_len;
+        ensure!(
+            plain[pt_len..].iter().all(|&b| b == 0),
+            "SafetyData zero-padding verification failed"
+        );
+        self.iv
+            .copy_from_slice(&ct[ct.len() - AES_BLOCK_LEN..ct.len()]);
+        plain.truncate(pt_len);
+        Ok(plain)
+    }
+}
+
+/// Encode a `0x14xx` safety command envelope:
+/// `[tag_len=3][tag("cmd"|"ack")][value_type=30 u32 LE][data_len u8][data]`.
+pub fn encode_safety_envelope(is_ack: bool, data: &[u8]) -> Result<Vec<u8>> {
+    ensure!(
+        data.len() <= u8::MAX as usize,
+        "safety envelope payload exceeds 255 bytes"
+    );
+    let tag = if is_ack { b"ack" } else { b"cmd" };
+    let mut out = Vec::with_capacity(1 + tag.len() + 4 + 1 + data.len());
+    out.push(tag.len() as u8);
+    out.extend_from_slice(tag);
+    out.extend_from_slice(&SAFETY_ENVELOPE_VALUE_TYPE.to_le_bytes());
+    out.push(data.len() as u8);
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Decode a `0x14xx` safety command envelope, returning `(tag, payload_bytes)`.
+pub fn decode_safety_envelope(bytes: &[u8]) -> Result<(&str, &[u8])> {
+    ensure!(bytes.len() >= 6, "safety envelope too short");
+    let tag_len = bytes[0] as usize;
+    ensure!(
+        bytes.len() >= 1 + tag_len + 5,
+        "safety envelope truncated before data length"
+    );
+    let tag = std::str::from_utf8(&bytes[1..1 + tag_len]).context("non-UTF-8 envelope tag")?;
+    let data_len = bytes[1 + tag_len + 4] as usize;
+    let start = 1 + tag_len + 5;
+    ensure!(
+        bytes.len() >= start + data_len,
+        "safety envelope data truncated"
+    );
+    Ok((tag, &bytes[start..start + data_len]))
+}
+
+/// Derive the 32-char lowercase hex control-channel `authKey` from socket endpoints:
+/// `MD5(letterize(local_ip + local_port + peer_ip + peer_port))` where `'0'..='9'` -> `'a'..='j'`.
+pub fn derive_control_auth_key(
+    local_ip: Ipv4Addr,
+    local_port: u16,
+    peer_ip: Ipv4Addr,
+    peer_port: u16,
+) -> Zeroizing<String> {
+    let raw = format!("{local_ip}{local_port}{peer_ip}{peer_port}");
+    let letterized: Vec<u8> = raw
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_digit() {
+                b'a' + (b - b'0')
+            } else {
+                b
+            }
+        })
+        .collect();
+    let digest = Md5::digest(&letterized);
+    Zeroizing::new(hex::encode(digest))
+}
+
+/// Compute lowercase 64-char hex HMAC-SHA256.
+pub fn hmac_sha256_hex(key: &[u8], msg: &[u8]) -> String {
+    let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(key)
+        .expect("HMAC-SHA256 accepts keys of any length");
+    mac.update(msg);
+    hex::encode(mac.finalize().into_bytes())
+}
+
+/// Deterministically derive a stable 14-digit decimal receiver ID from an identity seed.
+pub fn derive_receiver_device_id(seed: &str) -> String {
+    let digest = Md5::digest(seed.as_bytes());
+    let num = u64::from_be_bytes(digest[..8].try_into().unwrap()) % 100_000_000_000_000;
+    format!("{num:014}")
+}
+
+/// Build the `0x1401` SafetyInfoAck JSON selection from a `0x1400` SafetyInfo offer.
+/// Prefers `aesKeyType = "2"` (first 16 ASCII bytes of `authKey`) when offered, falling back to `"1"`.
+pub fn build_safety_selection_json(offer_json: &[u8]) -> (String, &'static str) {
+    let aes_key_type = if let Ok(v) = serde_json::from_slice::<serde_json::Value>(offer_json) {
+        let supports_type_2 = v
+            .get("aesKeyType")
+            .and_then(|f| match f {
+                serde_json::Value::String(s) => Some(s.split(',').any(|t| t.trim() == "2")),
+                serde_json::Value::Array(arr) => {
+                    Some(arr.iter().any(|x| x.as_str() == Some("2") || x.as_u64() == Some(2)))
+                }
+                serde_json::Value::Number(n) => Some(n.as_u64() == Some(2)),
+                _ => None,
+            })
+            .unwrap_or(false);
+        if supports_type_2 { "2" } else { "1" }
+    } else {
+        "1"
+    };
+    let json = format!(
+        r#"{{"aesIvType":"2","aesKeyType":"{aes_key_type}","authAlgorithmType":"4","authKeyType":"1","integrityType":"1","result":"0"}}"#
+    );
+    (json, aes_key_type)
+}
+
+#[derive(Deserialize)]
+struct AuthMsgPayload {
+    #[serde(rename = "authMsg")]
+    auth_msg: String,
+}
+
+#[derive(Deserialize)]
+struct AuthMsgAckPayload {
+    #[serde(rename = "authMsgAck")]
+    auth_msg_ack: String,
+}
+
+pub fn encode_safety_auth_json(auth_msg: &str) -> String {
+    format!("{{\n\t\"authMsg\": \"{auth_msg}\" \n}} \n")
+}
+
+pub fn encode_safety_auth_ack_json(auth_msg_ack: &str) -> String {
+    format!("{{\n\t\"authMsgAck\": \"{auth_msg_ack}\",\n\t\"result\": \"0\" \n}} \n")
+}
+
+pub fn parse_safety_auth_msg(json: &[u8]) -> Result<String> {
+    let parsed: AuthMsgPayload =
+        serde_json::from_slice(json).context("parse SafetyAuth authMsg JSON")?;
+    ensure!(!parsed.auth_msg.is_empty(), "empty authMsg in SafetyAuth");
+    Ok(parsed.auth_msg)
+}
+
+pub fn parse_safety_auth_ack(json: &[u8]) -> Result<String> {
+    let parsed: AuthMsgAckPayload =
+        serde_json::from_slice(json).context("parse SafetyAuthAck authMsgAck JSON")?;
+    ensure!(
+        !parsed.auth_msg_ack.is_empty(),
+        "empty authMsgAck in SafetyAuthAck"
+    );
+    Ok(parsed.auth_msg_ack)
+}
+
+/// Stream key material delivered by `0x006C` SetMirrorKey (and pre-delivered on channel A).
+#[derive(Clone, Debug, Deserialize, Zeroize, ZeroizeOnDrop)]
+pub struct MirrorKey {
+    #[serde(default)]
+    pub wlan0ip: String,
+    #[serde(rename = "authKey", default)]
+    pub auth_key: String,
+    #[serde(rename = "streamKey", default)]
+    pub stream_key: String,
+    #[serde(rename = "streamIV", default)]
+    pub stream_iv: String,
+}
+
+impl MirrorKey {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let trimmed = trim_nul_and_space(bytes);
+        serde_json::from_slice(trimmed).context("parse SetMirrorKey JSON")
+    }
+
+    /// 16-byte ASCII stream decryption key for PID 4352 PES payloads.
+    pub fn stream_key_bytes(&self) -> Result<Zeroizing<[u8; 16]>> {
+        let raw = self.stream_key.as_bytes();
+        ensure!(
+            raw.len() == 16,
+            "streamKey must be 16 ASCII bytes, got {}",
+            raw.len()
+        );
+        let mut key = Zeroizing::new([0u8; 16]);
+        key.copy_from_slice(raw);
+        Ok(key)
+    }
+}
+
+/// Parsed RTSP target from a `0x0000` Open payload (`wfd://<ip>:<port>?mirrorMode=...`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OpenTarget {
+    pub host_ip: Ipv4Addr,
+    pub port: u16,
+    pub mirror_mode: u8,
+}
+
+impl OpenTarget {
+    /// Locate `wfd://` inside the payload (skipping any optional prefix bytes) and parse it.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let needle = b"wfd://";
+        let pos = bytes
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .context("Open payload missing wfd:// URI")?;
+        let slice = trim_nul_and_space(&bytes[pos..]);
+        let text = std::str::from_utf8(slice).context("Open URI is not UTF-8")?;
+        let rest = &text[needle.len()..];
+        let (addr_part, query) = rest.split_once('?').unwrap_or((rest, ""));
+        let (ip_str, port_str) = addr_part
+            .split_once(':')
+            .context("Open URI missing host:port")?;
+        let host_ip: Ipv4Addr = ip_str.parse().context("invalid IPv4 in Open URI")?;
+        let port: u16 = port_str.parse().context("invalid port in Open URI")?;
+        ensure!(port != 0, "Open URI port is zero");
+        let mirror_mode = query
+            .split('&')
+            .find_map(|kv| kv.strip_prefix("mirrorMode="))
+            .and_then(|v| v.parse::<u8>().ok())
+            .unwrap_or(1);
+        Ok(Self {
+            host_ip,
+            port,
+            mirror_mode,
+        })
+    }
+}
+
+/// Best-effort media metadata extracted from `0x0012` SetMediaInfo.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AudioMediaMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub duration_ms: u64,
+}
+
+impl AudioMediaMetadata {
+    pub fn parse_tlv(payload: &[u8]) -> Self {
+        let mut meta = Self::default();
+        let fields = decode_kv_fields(payload);
+        let mut all = Vec::new();
+        for (k, v) in fields {
+            if let KvValue::Nested(inner) = v {
+                all.extend(decode_kv_fields(inner));
+            } else {
+                all.push((k, v));
+            }
+        }
+        for (k, v) in all {
+            match (k, v) {
+                ("mTitle" | "title", KvValue::Str(s)) if !s.is_empty() => meta.title = s.to_owned(),
+                ("mArtist" | "artist", KvValue::Str(s)) if !s.is_empty() => {
+                    meta.artist = s.to_owned()
+                }
+                ("mAlbum" | "album", KvValue::Str(s)) if !s.is_empty() => meta.album = s.to_owned(),
+                ("mDuration" | "duration", KvValue::U64(ms)) => meta.duration_ms = ms,
+                ("mDuration" | "duration", KvValue::U32(ms)) => meta.duration_ms = u64::from(ms),
+                ("mDuration" | "duration", KvValue::Str(s)) => {
+                    if let Ok(ms) = s.parse::<u64>() {
+                        meta.duration_ms = ms;
+                    }
+                }
+                _ => {}
+            }
+        }
+        meta
+    }
+}
+
+/// Build the `_lyra-mdns._udp` binary `AppData` advertisement payload for audio handoff discovery.
+pub fn build_lyra_audio_app_data(
+    short_id: &str,
+    account_filter: [u8; 2],
+    name: &str,
+    port: u16,
+) -> Vec<u8> {
+    let adv_id = u32::from_str_radix(short_id, 16).unwrap_or(0);
+    let name_bytes = truncate_utf8_bytes(name, 48);
+    let mut out = Vec::with_capacity(32 + name_bytes.len());
+    // Flags: bit 0 = 2-byte account filter present, bit 6 = LAN discovery capability.
+    out.extend_from_slice(&0x0041u16.to_be_bytes());
+    // Receiver audio capability device type = 3.
+    out.push(0x03);
+    out.extend_from_slice(&adv_id.to_be_bytes());
+    out.extend_from_slice(&account_filter);
+    // Service capability descriptor TLV (kind 0, len 5) + audio endpoint port (kind 10).
+    out.extend_from_slice(&[0x00, 0x05, 0x19, 0x24, 0x10, 0x01, 0x03]);
+    out.extend_from_slice(&[0x0A, 0x03, 0x01]);
+    out.extend_from_slice(&port.to_be_bytes());
+    // Flags TLV (kind 1), display name TLV (kind 2), capability version TLV (kind 0x25).
+    out.extend_from_slice(&[0x01, 0x01, 0x80]);
+    out.push(0x02);
+    out.push(name_bytes.len() as u8);
+    out.extend_from_slice(name_bytes);
+    out.extend_from_slice(&[0x25, 0x01, 0x03]);
+    out
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &[u8] {
+    let mut end = s.len().min(max_bytes);
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s.as_bytes()[..end]
+}
+
+fn trim_nul_and_space(bytes: &[u8]) -> &[u8] {
+    let mut s = bytes;
+    while let Some(&last) = s.last() {
+        if last == 0 || last.is_ascii_whitespace() {
+            s = &s[..s.len() - 1];
+        } else {
+            break;
+        }
+    }
+    while let Some(&first) = s.first() {
+        if first == 0 || first.is_ascii_whitespace() {
+            s = &s[1..];
+        } else {
+            break;
+        }
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_swapped_mpeg2_crc(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            let idx = (crc as u8) ^ b;
+            let mut val = u32::from(idx) << 24;
+            for _ in 0..8 {
+                val = if val & 0x8000_0000 != 0 {
+                    (val << 1) ^ 0x04C1_1DB7
+                } else {
+                    val << 1
+                };
+            }
+            crc = val.swap_bytes() ^ (crc >> 8);
+        }
+        crc
+    }
+
+    #[test]
+    fn crc_matches_byte_swapped_mpeg2_variant() {
+        for input in [
+            b"".as_slice(),
+            b"123456789",
+            b"hyperclix-audio-safety-frame-test-vector",
+        ] {
+            assert_eq!(
+                safety_integrity_crc(input),
+                reference_swapped_mpeg2_crc(input)
+            );
+        }
+    }
+
+    #[test]
+    fn safety_cipher_chains_iv_across_frames_and_rejects_tampering() {
+        let key = *b"0123456789abcdef";
+        let iv = *b"0123456789abcdef";
+        let mut enc = SafetyCipher::new(key, iv);
+        let mut dec = SafetyCipher::new(key, iv);
+
+        for msg in [
+            b"".as_slice(),
+            b"hello",
+            b"0123456789abcdef", // exact 16-byte block must still append 16 zero pad bytes
+            b"{\"authMsg\":\"0123456789abcdef0123456789abcdef\"}",
+        ] {
+            let wire = enc.encrypt(msg);
+            assert!(is_safety_frame(&wire));
+            assert_eq!(wire[4] as usize, 16 - (msg.len() % 16));
+            let plain = dec.decrypt(&wire).unwrap();
+            assert_eq!(plain, msg);
+        }
+
+        // Tampered ciphertext must fail CRC before touching IV.
+        let mut bad = enc.encrypt(b"integrity-check");
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert!(dec.decrypt(&bad).is_err());
+    }
+
+    #[test]
+    fn safety_envelope_auth_key_hmac_and_selection_work() {
+        let env = encode_safety_envelope(false, br#"{"authMsg":"abcd"}"#).unwrap();
+        let (tag, body) = decode_safety_envelope(&env).unwrap();
+        assert_eq!(tag, "cmd");
+        assert_eq!(body, br#"{"authMsg":"abcd"}"#);
+
+        let key = derive_control_auth_key(
+            Ipv4Addr::new(192, 168, 1, 10),
+            8899,
+            Ipv4Addr::new(192, 168, 1, 20),
+            54321,
+        );
+        assert_eq!(key.len(), 32);
+        assert!(key.chars().all(|c| c.is_ascii_hexdigit()));
+
+        let mac = hmac_sha256_hex(key.as_bytes(), b"0123456789abcdef0123456789abcdef");
+        assert_eq!(mac.len(), 64);
+
+        let (sel2, kind2) = build_safety_selection_json(br#"{"aesKeyType":"1,2"}"#);
+        assert_eq!(kind2, "2");
+        assert!(sel2.contains(r#""aesKeyType":"2""#));
+
+        let (sel1, kind1) = build_safety_selection_json(br#"{"aesKeyType":"1"}"#);
+        assert_eq!(kind1, "1");
+        assert!(sel1.contains(r#""aesKeyType":"1""#));
+
+        let did = derive_receiver_device_id("account-seed");
+        assert_eq!(did.len(), 14);
+        assert!(did.bytes().all(|b| b.is_ascii_digit()));
+    }
+
+    #[test]
+    fn parses_mirror_key_and_open_target_with_optional_prefix() {
+        let raw_key = br#"{"wlan0ip":"192.168.1.20","authKey":"0123456789abcdef","streamKey":"fedcba9876543210","streamIV":"aaaaaaaaaaaaaaaa"}"#;
+        let mk = MirrorKey::parse(raw_key).unwrap();
+        assert_eq!(mk.auth_key, "0123456789abcdef");
+        assert_eq!(&*mk.stream_key_bytes().unwrap(), b"fedcba9876543210");
+
+        let mut open = vec![0x00, 0x01, 0x02, 0x03];
+        open.extend_from_slice(b"wfd://192.168.1.20:7236?mirrorMode=1\0");
+        let target = OpenTarget::parse(&open).unwrap();
+        assert_eq!(
+            target,
+            OpenTarget {
+                host_ip: Ipv4Addr::new(192, 168, 1, 20),
+                port: 7236,
+                mirror_mode: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn parses_media_metadata_from_tlv() {
+        let mut payload = Vec::new();
+        for (k, v) in [("mTitle", "Song"), ("mArtist", "Artist"), ("mAlbum", "Album")] {
+            payload.push(k.len() as u8);
+            payload.extend_from_slice(k.as_bytes());
+            payload.push(0x04);
+            payload.extend_from_slice(&(v.len() as u16).to_be_bytes());
+            payload.extend_from_slice(v.as_bytes());
+        }
+        payload.push(9);
+        payload.extend_from_slice(b"mDuration");
+        payload.push(0x09);
+        payload.extend_from_slice(&215_000u64.to_be_bytes());
+
+        let meta = AudioMediaMetadata::parse_tlv(&payload);
+        assert_eq!(
+            meta,
+            AudioMediaMetadata {
+                title: "Song".into(),
+                artist: "Artist".into(),
+                album: "Album".into(),
+                duration_ms: 215_000,
+            }
+        );
+    }
+}
