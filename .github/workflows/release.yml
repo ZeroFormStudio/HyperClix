@@ -3,7 +3,18 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g. v2.1.0)"
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional release tag to build and publish (defaults to Cargo.toml version without publishing)"
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -14,8 +25,47 @@ env:
   NFPM_VERSION: "2.49.2"
 
 jobs:
+  prepare:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compute tag and version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_TAG" ]]; then
+            TAG="$INPUT_TAG"
+            PUBLISH="true"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            PUBLISH="true"
+          else
+            VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
+            TAG="v${VER}"
+            PUBLISH="false"
+          fi
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if [[ "$VERSION" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "publish=${PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "Resolved release: tag=${TAG} version=${VERSION} prerelease=${PRERELEASE} publish=${PUBLISH}"
+
   build-linux:
     name: Linux ${{ matrix.arch }} (Ubuntu 24.04 / static minimal FFmpeg)
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -105,10 +155,7 @@ jobs:
       - name: Package .deb, .rpm, .pkg.tar.zst, and .tar.gz
         run: |
           set -euo pipefail
-          RAW_VER="${GITHUB_REF_NAME#v}"
-          if [ -z "$RAW_VER" ] || [ "$RAW_VER" = "main" ]; then
-            RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
-          fi
+          RAW_VER="${{ needs.prepare.outputs.version }}"
           mkdir -p dist
 
           STAGE="dist/hyperclix-${RAW_VER}-linux-${{ matrix.arch }}"
@@ -136,6 +183,7 @@ jobs:
 
   build-windows:
     name: Windows ${{ matrix.arch }} (MSVC / LGPL shared FFmpeg)
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -231,12 +279,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $rawVer = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME -replace '^v', '' } else { '' }
-          if ([string]::IsNullOrWhiteSpace($rawVer)) {
-            $match = Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
-            if (-not $match) { throw 'Failed to parse workspace version from Cargo.toml' }
-            $rawVer = $match.Matches[0].Groups[1].Value
-          }
+          $rawVer = '${{ needs.prepare.outputs.version }}'
 
           New-Item -ItemType Directory -Force -Path 'dist' | Out-Null
           $stageName = "hyperclix-$rawVer-windows-${{ matrix.arch }}"
@@ -383,10 +426,14 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-linux, build-windows]
+    if: needs.prepare.outputs.publish == 'true'
+    needs: [prepare, build-linux, build-windows]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
@@ -399,8 +446,44 @@ jobs:
           cd release-assets
           rm -f SHA256SUMS SHA256SUMS.*
           sha256sum -- *.deb *.rpm *.pkg.tar.zst *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Determine git-cliff arguments
+        id: cliff_args
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            echo "args=--latest --strip all" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=--unreleased --tag ${TAG} --strip all" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes with git-cliff
+        uses: orhun/git-cliff-action@v4
+        with:
+          config: cliff.toml
+          args: ${{ steps.cliff_args.outputs.args }}
+        env:
+          OUTPUT: release-notes.md
+          GITHUB_TOKEN: ${{ github.token }}
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+        run: |
+          set -euo pipefail
+          cat release-notes.md
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+          else
+            ARGS=(--title "HyperClix ${TAG}" --notes-file release-notes.md)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              ARGS+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* "${ARGS[@]}"
+          fi

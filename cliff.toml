@@ -1,0 +1,52 @@
+# git-cliff configuration for HyperClix release notes
+# https://git-cliff.org/docs/configuration
+
+[changelog]
+body = """
+{%- for group, commits in commits | group_by(attribute="group") %}
+### {{ group | striptags | trim | upper_first }}
+{% for commit in commits %}
+- {% if commit.scope %}**{{ commit.scope }}**: {% endif %}{{ commit.message | split(pat="\n") | first | upper_first | trim }}
+  {%- if commit.remote.username %} by @{{ commit.remote.username }}{% endif -%}
+  {%- if commit.remote.pr_number %} in [#{{ commit.remote.pr_number }}](https://github.com/ZeroFormStudio/HyperClix/pull/{{ commit.remote.pr_number }}){% else %} ([{{ commit.id | truncate(length=7, end="") }}](https://github.com/ZeroFormStudio/HyperClix/commit/{{ commit.id }})){% endif -%}
+{% endfor %}
+{% endfor -%}
+{%- if github.contributors %}
+{%- set first_timers = github.contributors | filter(attribute="is_first_time", value=true) -%}
+{%- if first_timers | length != 0 %}
+### New Contributors
+{% for contributor in first_timers %}
+- @{{ contributor.username }} made their first contribution{% if contributor.pr_number %} in [#{{ contributor.pr_number }}](https://github.com/ZeroFormStudio/HyperClix/pull/{{ contributor.pr_number }}){% endif %}
+{% endfor %}
+{% endif -%}
+{% endif -%}
+{%- if previous.version and version %}
+**Full Changelog**: https://github.com/ZeroFormStudio/HyperClix/compare/{{ previous.version }}...{{ version }}
+{% endif -%}
+"""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = false
+split_commits = false
+commit_parsers = [
+  { message = "^Merge pull request", skip = true },
+  { message = "^Merge branch", skip = true },
+  { message = "^chore\\(release\\):", skip = true },
+  { message = "^feat", group = "<!-- 0 -->Features" },
+  { message = "^fix", group = "<!-- 1 -->Bug Fixes" },
+  { message = "^perf", group = "<!-- 2 -->Performance" },
+  { message = "^refactor", group = "<!-- 3 -->Refactoring" },
+  { message = "^docs", group = "<!-- 4 -->Documentation" },
+  { message = "^(ci|build)", group = "<!-- 5 -->CI & Packaging" },
+  { message = "^chore\\((packaging|deps|ci)\\)", group = "<!-- 5 -->CI & Packaging" },
+  { message = ".*", group = "<!-- 6 -->Miscellaneous" },
+]
+filter_commits = false
+tag_pattern = "v[0-9].*"
+sort_commits = "newest"
+
+[remote.github]
+owner = "ZeroFormStudio"
+repo = "HyperClix"
