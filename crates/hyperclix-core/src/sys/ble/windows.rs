@@ -82,7 +82,7 @@ fn parse_address_type(s: &str) -> Option<BluetoothAddressType> {
     }
 }
 
-fn ready_ble_adapter() -> Result<String> {
+fn ready_ble_adapter() -> Result<BluetoothAdapter> {
     let adapter = BluetoothAdapter::GetDefaultAsync()
         .and_then(|op| op.join())
         .map_err(|e| anyhow::anyhow!("Windows Bluetooth adapter unavailable: {e}"))?;
@@ -95,10 +95,7 @@ fn ready_ble_adapter() -> Result<String> {
         .and_then(|op| op.join())
         .map_err(|e| anyhow::anyhow!("failed to query Bluetooth radio state: {e}"))?;
     match radio.State().unwrap_or(RadioState::Unknown) {
-        RadioState::On => Ok(adapter
-            .BluetoothAddress()
-            .map(format_bt_addr)
-            .unwrap_or_default()),
+        RadioState::On => Ok(adapter),
         RadioState::Off => anyhow::bail!("Bluetooth radio is turned off"),
         RadioState::Disabled => anyhow::bail!("Bluetooth radio is disabled"),
         _ => anyhow::bail!("Bluetooth radio is not ready"),
@@ -137,9 +134,17 @@ struct ScanEntry {
 }
 
 fn scan_sync(duration: Duration, filter: [u8; 2]) -> Result<Vec<BleDevice>> {
-    let adapter_addr = ready_ble_adapter()?;
+    let adapter = ready_ble_adapter()?;
+    let adapter_addr = adapter
+        .BluetoothAddress()
+        .map(format_bt_addr)
+        .unwrap_or_default();
     let w = BluetoothLEAdvertisementWatcher::new()?;
     w.SetScanningMode(BluetoothLEScanningMode::Active)?;
+    // Some phones send their service data only in extended BLE advertisements.
+    if adapter.IsExtendedAdvertisingSupported().unwrap_or(false) {
+        w.SetAllowExtendedAdvertisements(true)?;
+    }
     let seen: Arc<Mutex<BTreeMap<String, ScanEntry>>> = Arc::new(Mutex::new(BTreeMap::new()));
     let cb = seen.clone();
     let tok = w.Received(&TypedEventHandler::<
