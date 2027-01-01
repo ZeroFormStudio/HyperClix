@@ -201,11 +201,14 @@ async fn establish_lease_inner(
     let deadline = Instant::now() + timeout;
 
     let station = req.station.to_owned();
-    let (use_p2pcl, vif, iw) = tokio::task::spawn_blocking(move || -> Result<_> {
+    let ssid = req.ssid.to_owned();
+    let password = req.password.to_owned();
+    let (use_p2pcl, vif, iw, pmk) = tokio::task::spawn_blocking(move || -> Result<_> {
         Ok((
             p2pcl::station_needs_p2pcl(&station),
             pick_vif_name()?,
             find_tool("iw")?,
+            eapol::wpa2_pmk(&password, &ssid)?,
         ))
     })
     .await??;
@@ -272,9 +275,9 @@ async fn establish_lease_inner(
         .with_context(|| format!("failed to bring up virtual interface {vif} via rtnetlink"))?;
 
     if use_p2pcl {
-        associate_p2pcl(req, &vif, ifindex, vif_mac, &iw, deadline).await?;
+        associate_p2pcl(req, &vif, ifindex, vif_mac, &iw, pmk, deadline).await?;
     } else {
-        associate_managed_wpa(guard, req, &vif, deadline).await?;
+        associate_managed_wpa(guard, req, &vif, &pmk, deadline).await?;
     }
 
     let (local_ip, prefix_len) = if let Some(ip) = req.client_ip {
@@ -305,10 +308,10 @@ async fn associate_p2pcl(
     ifindex: u32,
     vif_mac: [u8; 6],
     iw: &Path,
+    pmk: [u8; 32],
     deadline: Instant,
 ) -> Result<()> {
     let ssid = req.ssid.to_owned();
-    let password = req.password.to_owned();
     let station = req.station.to_owned();
     let vif = vif.to_owned();
     let iw = iw.to_path_buf();
@@ -328,8 +331,7 @@ async fn associate_p2pcl(
             &pae,
             actual_bssid,
             vif_mac,
-            &ssid,
-            &password,
+            &pmk,
             deadline.saturating_duration_since(Instant::now()),
         )?;
         nl_cmd.install_ccmp_key(ifindex, actual_bssid, 0, true, &keys.tk, &[0u8; 6])?;
@@ -352,6 +354,7 @@ async fn associate_managed_wpa(
     guard: &mut CleanupGuard,
     req: &LeaseRequest<'_>,
     vif: &str,
+    pmk: &[u8; 32],
     deadline: Instant,
 ) -> Result<()> {
     let (wpa_supplicant, base_dir) = tokio::task::spawn_blocking(|| -> Result<_> {
@@ -371,7 +374,7 @@ async fn associate_managed_wpa(
         .await
         .context("failed to create wpa_supplicant control socket directory")?;
     let conf_path = run_dir.join("wpa.conf");
-    write_wpa_conf(&conf_path, &ctrl_dir, req.ssid, req.password).await?;
+    write_wpa_conf(&conf_path, &ctrl_dir, req.ssid, pmk).await?;
 
     let stderr_path = run_dir.join("wpa.stderr");
     let stderr_file = tokio::fs::OpenOptions::new()

@@ -34,9 +34,20 @@ pub(crate) struct HandshakeKeys {
     pub gtk_rsc: [u8; 6],
 }
 
-/// PBKDF2-HMAC-SHA1 (4096 iterations, 32-byte PMK).
-pub(crate) fn pbkdf2_pmk(psk: &str, ssid: &str) -> [u8; 32] {
-    pbkdf2_hmac_array::<Sha1, 32>(psk.as_bytes(), ssid.as_bytes(), 4096)
+/// WPA2 accepts a passphrase or an already derived, hex-encoded 32-byte key.
+pub(crate) fn wpa2_pmk(password: &str, ssid: &str) -> Result<[u8; 32]> {
+    if password.len() == 64 {
+        let mut pmk = [0; 32];
+        if hex::decode_to_slice(password, &mut pmk).is_err() {
+            bail!("invalid hexadecimal WPA2 key");
+        }
+        return Ok(pmk);
+    }
+    Ok(pbkdf2_hmac_array::<Sha1, 32>(
+        password.as_bytes(),
+        ssid.as_bytes(),
+        4096,
+    ))
 }
 
 /// IEEE 802.11i PRF-384 deriving `(KCK[16], KEK[16], TK[16])`.
@@ -265,11 +276,9 @@ pub(crate) fn complete_4way_handshake(
     sock: &PaeSocket,
     bssid: [u8; 6],
     sta_mac: [u8; 6],
-    ssid: &str,
-    psk: &str,
+    pmk: &[u8; 32],
     timeout: Duration,
 ) -> Result<HandshakeKeys> {
-    let pmk = pbkdf2_pmk(psk, ssid);
     let mut snonce = [0u8; 32];
     rand::thread_rng().fill_bytes(&mut snonce);
     let deadline = Instant::now() + timeout;
@@ -277,7 +286,7 @@ pub(crate) fn complete_4way_handshake(
     let m1 = sock.recv_rsn_key(bssid, deadline, false, "EAPOL Msg 1/4")?;
     let replay1: [u8; 8] = m1[9..17].try_into().unwrap();
     let anonce: [u8; 32] = m1[17..49].try_into().unwrap();
-    let (kck, kek, tk) = derive_ptk(&pmk, &bssid, &sta_mac, &anonce, &snonce);
+    let (kck, kek, tk) = derive_ptk(pmk, &bssid, &sta_mac, &anonce, &snonce);
 
     let msg2 = build_eapol_key_reply(
         2 | KEY_INFO_PAIRWISE | KEY_INFO_MIC,
@@ -330,7 +339,9 @@ mod tests {
             0x5f, 0x90, 0x2e, 0x83, 0xfe, 0x1b, 0x13, 0x5a, 0x70, 0xe2, 0x3a, 0xed, 0x76, 0x2e,
             0x97, 0x10, 0xa1, 0x2e,
         ];
-        assert_eq!(pbkdf2_pmk("password", "IEEE"), expected);
+        assert_eq!(wpa2_pmk("password", "IEEE").unwrap(), expected);
+        assert_eq!(wpa2_pmk(&hex::encode(expected), "IEEE").unwrap(), expected);
+        assert!(wpa2_pmk(&"z".repeat(64), "IEEE").is_err());
     }
 
     #[test]

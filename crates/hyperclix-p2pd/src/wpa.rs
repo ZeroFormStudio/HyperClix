@@ -140,20 +140,14 @@ pub(crate) async fn write_wpa_conf(
     path: &Path,
     ctrl_dir: &Path,
     ssid: &str,
-    password: &str,
+    pmk: &[u8; 32],
 ) -> Result<()> {
-    let ssid_hex = hex::encode(ssid.as_bytes());
-    let psk_line = if password.len() == 64 && password.bytes().all(|b| b.is_ascii_hexdigit()) {
-        format!("    psk={password}")
-    } else {
-        let escaped = password.replace('\\', "\\\\").replace('"', "\\\"");
-        format!("    psk=\"{escaped}\"")
-    };
+    // Quoted passphrases treat backslashes literally, including ones added to escape quotes.
     let conf = format!(
-        "ctrl_interface={}\nap_scan=1\np2p_disabled=1\nnetwork={{\n    ssid={}\n{}\n    scan_ssid=1\n    proto=RSN\n    key_mgmt=WPA-PSK\n    pairwise=CCMP\n}}\n",
+        "ctrl_interface={}\nap_scan=1\np2p_disabled=1\nnetwork={{\n    ssid={}\n    psk={}\n    scan_ssid=1\n    proto=RSN\n    key_mgmt=WPA-PSK\n    pairwise=CCMP\n}}\n",
         ctrl_dir.display(),
-        ssid_hex,
-        psk_line,
+        hex::encode(ssid),
+        hex::encode(pmk),
     );
     let mut file = tokio::fs::OpenOptions::new()
         .write(true)
@@ -181,6 +175,7 @@ pub(crate) async fn wait_wpa_completed(
 ) -> Result<()> {
     let ctrl_socket = ctrl_dir.join(vif);
     let mut last_state = String::from("UNKNOWN");
+    let mut reached_4way = false;
     while Instant::now() < deadline {
         if let Some(child) = wpa_child.as_mut()
             && let Some(status) = child.try_wait()?
@@ -194,13 +189,16 @@ pub(crate) async fn wait_wpa_completed(
                 .find_map(|line| line.strip_prefix("wpa_state="))
         {
             last_state = state.trim().to_owned();
+            reached_4way |= last_state == "4WAY_HANDSHAKE";
             if last_state == "COMPLETED" {
                 return Ok(());
             }
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
-    bail!("timed out waiting for phone P2P GO WPA2 association (last_state={last_state})")
+    bail!(
+        "timed out waiting for phone P2P GO WPA2 association (last_state={last_state}, reached_4way={reached_4way})"
+    )
 }
 
 #[cfg(test)]
@@ -208,7 +206,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn write_wpa_conf_sets_0600_and_escapes_password() {
+    async fn private_wpa_config_preserves_passphrase_bytes_as_hex_psk() {
         let dir = std::env::temp_dir().join(format!(
             "hyperclix-wpa-test-{}",
             uuid::Uuid::new_v4().simple()
@@ -216,13 +214,17 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let conf_path = dir.join("wpa.conf");
         let ctrl_dir = dir.join("ctrl");
-        write_wpa_conf(&conf_path, &ctrl_dir, "DIRECT-ab-Phone", r#"pass"word\12"#)
+        let ssid = "DIRECT-ab-Phone";
+        let pmk = crate::eapol::wpa2_pmk(r#"pass"word\12"#, ssid).unwrap();
+        write_wpa_conf(&conf_path, &ctrl_dir, ssid, &pmk)
             .await
             .unwrap();
         let meta = fs::metadata(&conf_path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
         let text = fs::read_to_string(&conf_path).unwrap();
-        assert!(text.contains(r#"psk="pass\"word\\12""#));
+        assert!(
+            text.contains("psk=ff06e2d99be3fb10811ede651167b1a24c24967d033add277e4b6927ddb96b68\n")
+        );
         assert!(text.contains("ssid=4449524543542d61622d50686f6e65"));
         let _ = fs::remove_dir_all(&dir);
     }
