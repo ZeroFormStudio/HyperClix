@@ -229,6 +229,7 @@ async fn run_once(
 
     let mut image_sock: Option<TcpStream> = None;
     let mut multi_sock: Option<TcpStream> = None;
+    let mut audio_on_multi = false;
     let mut keepalive = tokio::time::interval_at(
         tokio::time::Instant::now() + RTSP_KEEPALIVE_INTERVAL,
         RTSP_KEEPALIVE_INTERVAL,
@@ -281,11 +282,12 @@ async fn run_once(
                                     decryptor.set_key(k);
                                     active_key_present = true;
                                 }
-                                if channel == 0
-                                    && !push_rtp_packet(&payload, &mut decryptor, writer)
-                                {
-                                    teardown = true;
-                                    break;
+                                if channel == 0 {
+                                    audio_on_multi = false;
+                                    if !push_rtp_packet(&payload, &mut decryptor, writer) {
+                                        teardown = true;
+                                        break;
+                                    }
                                 }
                             }
                             StreamItem::Rtsp(msg) => {
@@ -312,6 +314,8 @@ async fn run_once(
                 }
                 n = async { multi_sock.as_mut().unwrap().read(&mut multi_chunk).await }, if multi_sock.is_some() => {
                     match n {
+                        // Only the socket carrying RTP determines the stream lifetime.
+                        Ok(0) | Err(_) if audio_on_multi => break,
                         Ok(0) | Err(_) => {
                             multi_sock = None;
                         }
@@ -319,6 +323,7 @@ async fn run_once(
                             multi_buf.extend_from_slice(&multi_chunk[..n]);
                             let mut closed = false;
                             while let Some(item) = parse_multi_item(&mut multi_buf) {
+                                audio_on_multi = true;
                                 if !active_key_present
                                     && let Some(k) = params
                                         .stream_key

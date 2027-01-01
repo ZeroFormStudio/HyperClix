@@ -20,7 +20,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::{
-    sync::{mpsc, oneshot, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
 };
 
@@ -32,8 +32,8 @@ struct ActivePlayback {
     decode_task: JoinHandle<()>,
 }
 
-impl ActivePlayback {
-    fn stop(self) {
+impl Drop for ActivePlayback {
+    fn drop(&mut self) {
         self.stopped.store(true, Ordering::Release);
         let _ = self.stop_tx.send(true);
         self.queue_closer.close();
@@ -84,11 +84,9 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                 rtsp_auth_key,
                 fallback_auth_key,
                 volume,
-                first_pcm_tx,
+                pcm_tx,
             } => {
-                if let Some(prev) = active.take() {
-                    prev.stop();
-                }
+                drop(active.take());
                 paused.store(false, Ordering::Release);
                 gain_bp.store(volume.min(100) * 100, Ordering::Release);
                 *shared_key.lock().unwrap_or_else(|e| e.into_inner()) = stream_key;
@@ -108,27 +106,21 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                     fallback_auth_key,
                 };
                 let rtsp_stopped = Arc::clone(&stopped);
-                let rtsp_closer = queue_closer.clone();
                 let rtsp_task = tokio::spawn(async move {
                     if let Err(err) = run_handoff_rtsp(rtsp_params, writer, stop_rx).await
                         && !rtsp_stopped.load(Ordering::Acquire)
                     {
                         tracing::warn!("audio handoff RTSP ended: {err:#}");
                     }
-                    rtsp_closer.close();
                 });
 
                 let dec_stopped = Arc::clone(&stopped);
                 let dec_paused = Arc::clone(&paused);
                 let dec_gain = Arc::clone(&gain_bp);
                 let decode_task = tokio::task::spawn_blocking(move || {
-                    if let Err(err) = run_audio_decoder(
-                        reader,
-                        dec_stopped.clone(),
-                        dec_paused,
-                        dec_gain,
-                        first_pcm_tx,
-                    ) && !dec_stopped.load(Ordering::Acquire)
+                    if let Err(err) =
+                        run_audio_decoder(reader, dec_stopped.clone(), dec_paused, dec_gain, pcm_tx)
+                        && !dec_stopped.load(Ordering::Acquire)
                     {
                         tracing::warn!("audio handoff decoder ended: {err:#}");
                     }
@@ -152,15 +144,9 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                 gain_bp.store(percent.min(100) * 100, Ordering::Release);
             }
             AudioHandoffRequest::Stop => {
-                if let Some(prev) = active.take() {
-                    prev.stop();
-                }
+                drop(active.take());
             }
         }
-    }
-
-    if let Some(prev) = active.take() {
-        prev.stop();
     }
 }
 
@@ -169,7 +155,7 @@ fn run_audio_decoder(
     stopped: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     gain_bp: Arc<AtomicU32>,
-    first_pcm_tx: oneshot::Sender<u32>,
+    pcm_tx: mpsc::Sender<u32>,
 ) -> Result<()> {
     av::init()?;
     let io = av::format::context::StreamIo::from_read(reader)?;
@@ -192,7 +178,7 @@ fn run_audio_decoder(
     let audio_index = stream.index();
     let mut decoder = FfmpegAudioDecoder::open(&stream)?;
     let output = MediaAudioOut::start(MEDIA_AUDIO_RATE)?;
-    let mut first_pcm_tx = Some(first_pcm_tx);
+    let mut first_pcm = true;
     let mut current_scale = gain_basis_to_scale(
         gain_bp.load(Ordering::Acquire),
         paused.load(Ordering::Acquire),
@@ -215,9 +201,10 @@ fn run_audio_decoder(
             );
             apply_gain_ramp(samples, &mut current_scale, target_scale);
             output.push_pcm(samples);
-            if let Some(tx) = first_pcm_tx.take() {
+            if first_pcm {
+                first_pcm = false;
                 let buffer_us = (output.delay_ms().max(20.0) * 1000.0) as u32;
-                let _ = tx.send(buffer_us);
+                let _ = pcm_tx.try_send(buffer_us);
             }
         })?;
         if eof {
