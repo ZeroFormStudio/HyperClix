@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use ffmpeg_next as av;
 use hyperclix_core::AudioHandoffRequest;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use tokio::{
@@ -71,6 +71,7 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
     let mut active: Option<ActivePlayback> = None;
     let paused = Arc::new(AtomicBool::new(false));
     let gain_bp = Arc::new(AtomicU32::new(8_000));
+    let shared_key = Arc::new(Mutex::new(None));
 
     while let Some(req) = rx.recv().await {
         match req {
@@ -90,6 +91,7 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                 }
                 paused.store(false, Ordering::Release);
                 gain_bp.store(volume.min(100) * 100, Ordering::Release);
+                *shared_key.lock().unwrap_or_else(|e| e.into_inner()) = stream_key;
 
                 let (writer, reader) = byte_queue(DEFAULT_QUEUE_BYTES);
                 let queue_closer = reader.closer();
@@ -101,7 +103,7 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                     bind_target,
                     peer_ip,
                     port: rtsp_port,
-                    stream_key,
+                    stream_key: Arc::clone(&shared_key),
                     rtsp_auth_key,
                     fallback_auth_key,
                 };
@@ -139,6 +141,9 @@ async fn run_manager(mut rx: mpsc::Receiver<AudioHandoffRequest>) {
                     rtsp_task,
                     decode_task,
                 });
+            }
+            AudioHandoffRequest::UpdateStreamKey(key) => {
+                *shared_key.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
             }
             AudioHandoffRequest::SetPaused(is_paused) => {
                 paused.store(is_paused, Ordering::Release);

@@ -11,7 +11,12 @@ use hyperclix_proto::messages::audio_handoff::{
     RTSP_CAPABILITIES_BODY, RTSP_LIB_VERSION, RTSP_USER_AGENT, hmac_sha256_hex,
 };
 use rand::RngCore;
-use std::{collections::BTreeMap, net::Ipv4Addr, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::Ipv4Addr,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -27,7 +32,7 @@ pub(super) struct HandoffRtspParams {
     pub bind_target: NetBindTarget,
     pub peer_ip: Ipv4Addr,
     pub port: u16,
-    pub stream_key: Zeroizing<[u8; 16]>,
+    pub stream_key: Arc<Mutex<Option<Zeroizing<[u8; 16]>>>>,
     pub rtsp_auth_key: Zeroizing<String>,
     pub fallback_auth_key: Zeroizing<String>,
 }
@@ -204,7 +209,13 @@ async fn run_once(
     );
 
     let mut state = RtspClientState::new(params.peer_ip);
-    let mut decryptor = AudioTsDecryptor::new(params.stream_key.clone());
+    let initial_key = params
+        .stream_key
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut active_key_present = initial_key.is_some();
+    let mut decryptor = AudioTsDecryptor::new(initial_key);
     let mut rtsp_buf = Vec::with_capacity(16 * 1024);
     let mut multi_buf = Vec::with_capacity(16 * 1024);
     let mut rtsp_chunk = [0u8; 8192];
@@ -255,6 +266,16 @@ async fn run_once(
                     while let Some(item) = parse_stream_item(&mut rtsp_buf)? {
                         match item {
                             StreamItem::Interleaved { channel, payload } => {
+                                if !active_key_present
+                                    && let Some(k) = params
+                                        .stream_key
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone()
+                                {
+                                    decryptor.set_key(k);
+                                    active_key_present = true;
+                                }
                                 if channel == 0
                                     && !push_rtp_packet(&payload, &mut decryptor, writer)
                                 {
@@ -293,6 +314,16 @@ async fn run_once(
                             multi_buf.extend_from_slice(&multi_chunk[..n]);
                             let mut closed = false;
                             while let Some(item) = parse_multi_item(&mut multi_buf) {
+                                if !active_key_present
+                                    && let Some(k) = params
+                                        .stream_key
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .clone()
+                                {
+                                    decryptor.set_key(k);
+                                    active_key_present = true;
+                                }
                                 if !push_rtp_packet(&item, &mut decryptor, writer) {
                                     closed = true;
                                     break;
@@ -522,7 +553,9 @@ async fn handle_rtsp_msg(
                 if let Some((k, v)) = line.split_once(':') {
                     let k = k.trim();
                     let v = v.trim();
-                    if k == "wfd_presentation_URL"
+                    if k == "wfd_type_encryp" || k == "wfd_audio_codecs_v2" {
+                        tracing::info!(field = k, value = v, "audio handoff RTSP selected parameter");
+                    } else if k == "wfd_presentation_URL"
                         && let Some(url) = v.split_whitespace().next()
                         && url.starts_with("rtsp://")
                     {
@@ -706,7 +739,7 @@ mod tests {
                 bind_target: NetBindTarget::default(),
                 peer_ip: Ipv4Addr::LOCALHOST,
                 port,
-                stream_key: Zeroizing::new(*b"0123456789abcdef"),
+                stream_key: Arc::new(Mutex::new(Some(Zeroizing::new(*b"0123456789abcdef")))),
                 rtsp_auth_key: Zeroizing::new(auth_key.into()),
                 fallback_auth_key: Zeroizing::new(String::new()),
             },

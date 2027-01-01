@@ -35,13 +35,13 @@ enum PesPhase {
 /// Decrypts audio PES packets on PID 4352 (`0x1100`) in-place inside 188-byte MPEG-TS packets
 /// so PAT/PMT and timestamps remain intact for FFmpeg demuxing.
 pub(crate) struct AudioTsDecryptor {
-    key: Zeroizing<[u8; 16]>,
+    key: Option<Zeroizing<[u8; 16]>>,
     ts_pending: Vec<u8>,
     phase: PesPhase,
 }
 
 impl AudioTsDecryptor {
-    pub(crate) fn new(key: Zeroizing<[u8; 16]>) -> Self {
+    pub(crate) fn new(key: Option<Zeroizing<[u8; 16]>>) -> Self {
         Self {
             key,
             ts_pending: Vec::new(),
@@ -49,8 +49,17 @@ impl AudioTsDecryptor {
         }
     }
 
+    pub(crate) fn set_key(&mut self, key: Zeroizing<[u8; 16]>) {
+        self.key = Some(key);
+        self.ts_pending.clear();
+        self.phase = PesPhase::Idle;
+    }
+
     /// Feed raw RTP payload bytes containing MPEG-TS packets and return decrypted MPEG-TS bytes.
     pub(crate) fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        if self.key.is_none() {
+            return data.to_vec();
+        }
         let mut out = Vec::with_capacity(data.len() + TS_PACKET_LEN);
         let mut pending = std::mem::take(&mut self.ts_pending);
         feed_ts_packets(&mut pending, data, |pkt| {
@@ -131,7 +140,10 @@ impl AudioTsDecryptor {
             return;
         }
 
-        let key = &*self.key;
+        let Some(key) = self.key.as_deref() else {
+            out.extend_from_slice(&pkt);
+            return;
+        };
         if let PesPhase::Decrypting {
             iv,
             remaining,
@@ -322,7 +334,7 @@ mod tests {
         let ts = packetize_audio_pes(&iv, &encrypted);
         assert_eq!(ts.len(), TS_PACKET_LEN * 2);
 
-        let mut dec = AudioTsDecryptor::new(Zeroizing::new(key));
+        let mut dec = AudioTsDecryptor::new(Some(Zeroizing::new(key)));
         let mut out = Vec::new();
         out.extend_from_slice(&dec.feed(&ts[..TS_PACKET_LEN]));
         out.extend_from_slice(&dec.feed(&ts[TS_PACKET_LEN..]));
@@ -341,7 +353,7 @@ mod tests {
         let ts1 = packetize_audio_pes(&iv1, &encrypt_prefix(&key, &iv1, &plain1, 256));
         let ts2 = packetize_audio_pes(&iv2, &encrypt_prefix(&key, &iv2, &plain2, 256));
 
-        let mut dec = AudioTsDecryptor::new(Zeroizing::new(key));
+        let mut dec = AudioTsDecryptor::new(Some(Zeroizing::new(key)));
         let mut out = dec.feed(&ts1);
         out.extend_from_slice(&dec.feed(&ts2));
         assert_eq!(out.len(), ts1.len() + ts2.len());

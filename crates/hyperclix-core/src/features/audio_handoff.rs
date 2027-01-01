@@ -86,12 +86,13 @@ pub enum AudioHandoffRequest {
         bind_target: NetBindTarget,
         peer_ip: Ipv4Addr,
         rtsp_port: u16,
-        stream_key: Zeroizing<[u8; 16]>,
+        stream_key: Option<Zeroizing<[u8; 16]>>,
         rtsp_auth_key: Zeroizing<String>,
         fallback_auth_key: Zeroizing<String>,
         volume: u32,
         first_pcm_tx: oneshot::Sender<u32>,
     },
+    UpdateStreamKey(Zeroizing<[u8; 16]>),
     SetPaused(bool),
     SetVolume(u32),
     Stop,
@@ -808,6 +809,12 @@ async fn handle_command(
         CMD_SET_MIRROR_KEY => {
             match MirrorKey::parse(payload) {
                 Ok(key) => {
+                    if ctrl.play_state > 0
+                        && let Ok(stream_key) = key.stream_key_bytes()
+                        && let Some(tx) = &inner.media_tx
+                    {
+                        let _ = tx.try_send(AudioHandoffRequest::UpdateStreamKey(stream_key));
+                    }
                     ctrl.mirror_key = Some(key);
                 }
                 Err(err) => {
@@ -829,37 +836,38 @@ async fn handle_command(
                     .unwrap_or_else(|e| e.into_inner())
                     .clone()
             });
-            if let Some(mk) = key {
-                let stream_key = mk.stream_key_bytes()?;
-                let rtsp_auth_key = if !mk.auth_key.is_empty() {
-                    Zeroizing::new(mk.auth_key.clone())
-                } else {
-                    ctrl.auth_key.clone()
-                };
-                let (pcm_tx, pcm_rx) = oneshot::channel();
-                *first_pcm_rx = Some(pcm_rx);
-                if let Some(tx) = &inner.media_tx {
-                    let _ = tx
-                        .send(AudioHandoffRequest::Start {
-                            local_ip: ctrl.local_ip,
-                            bind_target: ctrl.bind_target.clone(),
-                            peer_ip: target.host_ip,
-                            rtsp_port: target.port,
-                            stream_key,
-                            rtsp_auth_key,
-                            fallback_auth_key: ctrl.auth_key.clone(),
-                            volume: inner.volume.load(Ordering::Acquire),
-                            first_pcm_tx: pcm_tx,
-                        })
-                        .await;
-                }
-                update_snapshot(inner, |snap| {
-                    snap.phase = AudioHandoffPhase::Buffering;
-                });
-                tracing::info!(peer = %target.host_ip, port = target.port, "audio handoff stream opening");
-            } else {
-                tracing::warn!("Open received without stream key");
+            let stream_key = key.as_ref().and_then(|mk| mk.stream_key_bytes().ok());
+            let rtsp_auth_key = key
+                .as_ref()
+                .filter(|mk| !mk.auth_key.is_empty())
+                .map(|mk| Zeroizing::new(mk.auth_key.clone()))
+                .unwrap_or_else(|| ctrl.auth_key.clone());
+            let (pcm_tx, pcm_rx) = oneshot::channel();
+            *first_pcm_rx = Some(pcm_rx);
+            if let Some(tx) = &inner.media_tx {
+                let _ = tx
+                    .send(AudioHandoffRequest::Start {
+                        local_ip: ctrl.local_ip,
+                        bind_target: ctrl.bind_target.clone(),
+                        peer_ip: target.host_ip,
+                        rtsp_port: target.port,
+                        stream_key,
+                        rtsp_auth_key,
+                        fallback_auth_key: ctrl.auth_key.clone(),
+                        volume: inner.volume.load(Ordering::Acquire),
+                        first_pcm_tx: pcm_tx,
+                    })
+                    .await;
             }
+            update_snapshot(inner, |snap| {
+                snap.phase = AudioHandoffPhase::Buffering;
+            });
+            tracing::info!(
+                peer = %target.host_ip,
+                port = target.port,
+                encrypted_stream = key.is_some(),
+                "audio handoff stream opening"
+            );
         }
         CMD_PAUSE => {
             ctrl.send_auto(CMD_PAUSE_ACK, seq, &[]).await?;
@@ -1093,7 +1101,7 @@ mod tests {
         };
         assert_eq!(peer_ip, Ipv4Addr::LOCALHOST);
         assert_eq!(rtsp_port, 7236);
-        assert_eq!(&*stream_key, b"aaaabbbbccccdddd");
+        assert_eq!(stream_key.as_deref(), Some(b"aaaabbbbccccdddd"));
         assert_eq!(&*rtsp_auth_key, "1111222233334444");
 
         // Trigger first PCM callback -> receiver sends first-audiopcm + mediaInfoEx + state=3.
