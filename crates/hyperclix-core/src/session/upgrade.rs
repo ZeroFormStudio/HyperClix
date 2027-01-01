@@ -23,6 +23,13 @@ use prost::Message as _;
 use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 
+/// Wi-Fi Direct upgrades cover GO startup, full-band scanning, WPA2 retries, and KCP sync.
+pub(super) const UPGRADE_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(super) fn upgrade_timeout(base: Duration) -> Duration {
+    base.max(UPGRADE_TIMEOUT)
+}
+
 /// Wi-Fi Direct capability flags announced in `PhysicalDevice.wifi_proto`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WifiCapabilities(pub u32);
@@ -270,6 +277,7 @@ impl StagingLink {
         ch: &LogicalChannel,
         opts: &ConnectOptions,
         offer: UpgradeOffer,
+        timeout: Duration,
         tx: mpsc::Sender<UpgradeOutcome>,
     ) -> Result<()> {
         let info = ch
@@ -277,7 +285,7 @@ impl StagingLink {
             .clone()
             .context("received upgrade offer without upgrade context")?;
         let (full, outbound) = (ch.full, ch.outbound);
-        let (lan, timeout) = (opts.lan_adapter_id.clone(), opts.timeout);
+        let lan = opts.lan_adapter_id.clone();
         tokio::spawn(async move {
             let result = join_upgrade_link(&info.station, lan.as_deref(), &offer, timeout)
                 .await

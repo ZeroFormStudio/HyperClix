@@ -67,7 +67,7 @@ pub(super) struct LogicalChannel {
     pub(super) inbound_sdk: Option<InboundSdk>,
     outbound_sdk: Option<ChannelCloser>,
     waiter: Option<LogicalWaiter>,
-    opened: Instant,
+    pub(super) opened: Instant,
 }
 
 impl LogicalChannel {
@@ -141,14 +141,16 @@ pub(super) struct ChannelTable {
     entries: HashMap<u32, LogicalChannel>,
     next_local_slot: u8,
     timeout: Duration,
+    upgrade_timeout: Duration,
 }
 
 impl ChannelTable {
-    pub(super) fn new(timeout: Duration) -> Self {
+    pub(super) fn new(timeout: Duration, upgrade_timeout: Duration) -> Self {
         Self {
             entries: HashMap::new(),
             next_local_slot: 1,
             timeout,
+            upgrade_timeout,
         }
     }
 
@@ -287,7 +289,13 @@ impl ChannelTable {
                 } else if ch.waiter.as_ref().is_some_and(LogicalWaiter::is_closed) {
                     Some((ch.full, "logical channel request cancelled"))
                 } else if (ch.waiter.is_some() || ch.upgrade_ctx.is_some())
-                    && now.duration_since(ch.opened) >= self.timeout
+                    && now.duration_since(ch.opened)
+                        >= if ch.upgrade_ctx.is_some() {
+                            // Leave room for the Wi-Fi Direct helper to return its own timeout error.
+                            self.upgrade_timeout + Duration::from_secs(5)
+                        } else {
+                            self.timeout
+                        }
                 {
                     Some((ch.full, "logical channel request timed out"))
                 } else {
@@ -331,7 +339,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_release_invalidates_the_delivered_cast_channel() -> Result<()> {
-        let mut table = ChannelTable::new(Duration::from_secs(1));
+        let mut table = ChannelTable::new(Duration::from_secs(1), Duration::from_secs(5));
         let (tx, rx) = oneshot::channel();
         let full = table.outbound(
             service::CAST.into(),
@@ -352,7 +360,7 @@ mod tests {
 
     #[tokio::test]
     async fn pending_deadline_does_not_reap_listeners_or_networking() -> Result<()> {
-        let mut table = ChannelTable::new(Duration::from_secs(1));
+        let mut table = ChannelTable::new(Duration::from_secs(1), Duration::from_secs(30));
         let network = table.outbound("network".into(), 1, vec![], None, None, None)?;
         let listener = LogicalChannel::new(
             PhysicalSlot::Primary,
@@ -373,8 +381,21 @@ mod tests {
             None,
             Some(LogicalWaiter::Channel(tx)),
         )?;
-        assert!(table.abandoned(Instant::now()).is_empty());
-        let pending = table.abandoned(Instant::now() + Duration::from_secs(2));
+        let (up_tx, _up_rx) = oneshot::channel();
+        let upgrade = table.outbound(
+            service::NETWORKING.into(),
+            service::TRUST_PAIR,
+            vec![],
+            None,
+            Some(P2pAdapterInfo {
+                station: "wlan0".into(),
+                device_address: "aa:bb:cc:dd:ee:ff".into(),
+            }),
+            Some(LogicalWaiter::Upgrade(up_tx)),
+        )?;
+        let now = Instant::now();
+        assert!(table.abandoned(now).is_empty());
+        let pending = table.abandoned(now + Duration::from_secs(2));
         assert_eq!(pending, [(open, "logical channel request timed out")]);
         for (id, reason) in pending {
             table.fail(id, reason);
@@ -385,6 +406,12 @@ mod tests {
         );
         assert!(table.get(open).is_err());
         assert!(table.get(network).is_ok());
+        assert!(table.get(upgrade).is_ok());
+        assert!(table.abandoned(now + Duration::from_secs(34)).is_empty());
+        assert_eq!(
+            table.abandoned(now + Duration::from_secs(36)),
+            [(upgrade, "logical channel request timed out")]
+        );
         assert_eq!(
             table.by_slot(PhysicalSlot::Primary, 128)?.service,
             "listener"

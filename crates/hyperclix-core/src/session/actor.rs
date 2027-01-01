@@ -10,7 +10,7 @@ use super::{
     logical::{ChannelTable, LogicalChannel, LogicalPhase, LogicalWaiter, PhysicalSlot},
     upgrade::{
         PreparedUpgrade, SecondaryLink, StagingLink, StagingRole, UpgradeOutcome, UpgradeRequest,
-        close_link,
+        close_link, upgrade_timeout,
     },
 };
 use crate::{
@@ -126,7 +126,7 @@ impl SessionActor {
         let (upgrade_tx, upgrade_rx) = mpsc::channel(4);
         Self {
             shared,
-            channels: ChannelTable::new(opts.timeout),
+            channels: ChannelTable::new(opts.timeout, upgrade_timeout(opts.timeout)),
             opts,
             primary,
             secondary: None,
@@ -336,10 +336,15 @@ impl SessionActor {
                     )));
                     return;
                 };
+                tracing::info!(
+                    session = %self.shared.id,
+                    link = %self.primary.kind(),
+                    "starting link upgrade"
+                );
                 self.set_state(SessionState::Upgrading);
                 UpgradeRequest::Outbound(reply).prepare(
                     station.to_owned(),
-                    self.opts.timeout,
+                    self.upgrade_timeout(),
                     None,
                     self.upgrade_tx.clone(),
                 );
@@ -649,11 +654,16 @@ impl SessionActor {
         if outbound {
             let (user_data, upgrade_query) = pending.unwrap_or_default();
             let requested_medium = upgrade_query.as_deref().and_then(upgrade::query_medium);
+            let timeout = if upgrade_query.is_some() {
+                self.upgrade_timeout()
+            } else {
+                self.opts.timeout
+            };
             let request = make_service_request(
                 svc,
                 user_data,
                 trust,
-                self.opts.timeout.as_millis() as u64,
+                timeout.as_millis() as u64,
                 requested_medium,
             );
             self.send_logical(
@@ -751,7 +761,7 @@ impl SessionActor {
                 .and_then(|raw| upgrade::decode_server_query(raw).ok().flatten());
             UpgradeRequest::Inbound { full, user_data }.prepare(
                 station,
-                self.opts.timeout,
+                self.upgrade_timeout(),
                 query,
                 self.upgrade_tx.clone(),
             );
@@ -878,20 +888,20 @@ impl SessionActor {
         let Some(offer) = UpgradeOffer::decode(raw)? else {
             return Ok(());
         };
-        tracing::debug!(
+        let ch = self.channels.get(full)?;
+        let join_timeout = self
+            .upgrade_timeout()
+            .saturating_sub(ch.opened.elapsed())
+            .max(Duration::from_secs(5));
+        tracing::info!(
             session = %self.shared.id,
+            full,
             medium = ?offer.medium,
-            role_pair = ?offer.role_pair,
-            kcp_ip = %offer.wifi.kcp_ip,
-            kcp_port = offer.wifi.kcp_port,
-            "upgrade ServerAvailable offer received"
+            channel = offer.wifi.channel,
+            timeout_ms = join_timeout.as_millis() as u64,
+            "joining peer upgrade group"
         );
-        StagingLink::join(
-            self.channels.get(full)?,
-            &self.opts,
-            offer,
-            self.upgrade_tx.clone(),
-        )
+        StagingLink::join(ch, &self.opts, offer, join_timeout, self.upgrade_tx.clone())
     }
 
     async fn handle_upgrade_outcome(&mut self, out: UpgradeOutcome) {
@@ -915,7 +925,13 @@ impl SessionActor {
                     Err(err) if pending && self.staging.is_none() => {
                         self.fail_upgrade_channel(full, format!("join upgrade group: {err}"));
                     }
-                    Err(_) => {}
+                    Err(err) => {
+                        tracing::debug!(
+                            session = %self.shared.id,
+                            full,
+                            "ignored late upgrade join error: {err:#}"
+                        );
+                    }
                 }
             }
             UpgradeOutcome::Prepared { request, result } => match request {
@@ -1188,6 +1204,10 @@ impl SessionActor {
         Ok(())
     }
 
+    fn upgrade_timeout(&self) -> Duration {
+        upgrade_timeout(self.opts.timeout)
+    }
+
     fn open_outbound(
         &mut self,
         service: String,
@@ -1197,6 +1217,11 @@ impl SessionActor {
         upgrade_ctx: Option<P2pAdapterInfo>,
         waiter: Option<LogicalWaiter>,
     ) -> Result<u32> {
+        let timeout = if upgrade_ctx.is_some() {
+            self.upgrade_timeout()
+        } else {
+            self.opts.timeout
+        };
         let full = self.channels.outbound(
             service.clone(),
             trust,
@@ -1206,7 +1231,7 @@ impl SessionActor {
             waiter,
         )?;
         let sync = LogicalSync {
-            timeout_ms: Some(self.opts.timeout.as_millis() as u64),
+            timeout_ms: Some(timeout.as_millis() as u64),
             trust: Some(trust),
             key_index: None,
             service: Some(service),
