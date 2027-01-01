@@ -803,7 +803,7 @@ impl SessionActor {
     }
 
     fn upgrade_busy(&self) -> bool {
-        self.channels.upgrading()
+        self.channels.upgrading().is_some()
             || self.secondary.is_some()
             || self.staging.is_some()
             || self
@@ -936,7 +936,7 @@ impl SessionActor {
                         self.staging = Some(staging);
                     }
                     Err(err) if pending && self.staging.is_none() => {
-                        self.fail_upgrade_channel(full, format!("join upgrade group: {err}"));
+                        self.fail_upgrade_channel(full, format!("join upgrade group: {err:#}"));
                     }
                     Err(err) => {
                         tracing::debug!(
@@ -998,7 +998,7 @@ impl SessionActor {
                     };
                     if reply.is_closed()
                         || self.primary.kind() == LinkKind::Direct
-                        || self.channels.upgrading()
+                        || self.channels.upgrading().is_some()
                         || self.secondary.is_some()
                         || self.staging.is_some()
                     {
@@ -1049,23 +1049,9 @@ impl SessionActor {
     async fn complete_upgrade_swap(&mut self, peer_slot: u8) -> Result<()> {
         let st = self.staging.take().context("no staging link")?;
         let (full, outbound) = (st.full, st.outbound);
-        if outbound {
+        let physical = if outbound {
             st.activate(&mut self.primary, &mut self.active_lease, &self.shared)?;
-            // The authenticated introduction ACK assigns the peer slot on Direct.
-            let ch = self.channels.get_mut(full)?;
-            if peer_slot != 0 {
-                ch.remote = peer_slot;
-            }
-            ch.physical = PhysicalSlot::Primary;
-            ch.upgrade_ctx = None;
-            ch.phase = LogicalPhase::Active;
-            add_ip_services(&mut self.own_services);
-            // Service updates and replies travel over the upgraded networking channel.
-            if let Some(old) = self.networking_full.replace(full) {
-                self.channels.fail(old, "networking channel replaced");
-            }
-            let result = self.sync_services();
-            self.channels.finish_upgrade(full, result);
+            PhysicalSlot::Primary
         } else {
             // Keep the primary link alive for phone-initiated temporary P2P links (e.g. MiShare)
             // so tearing down P2P after transfer completes never drops the main device session.
@@ -1080,20 +1066,33 @@ impl SessionActor {
                 "activated secondary physical link"
             );
             self.secondary = Some(st.into_secondary());
-            let pending = {
-                let ch = self.channels.get_mut(full)?;
-                if peer_slot != 0 {
-                    ch.remote = peer_slot;
-                }
-                ch.physical = PhysicalSlot::Secondary;
-                ch.upgrade_ctx = None;
-                ch.phase = LogicalPhase::Active;
-                ch.pending_port.take().map(|id| (id, ch.sdk_key.take()))
-            };
+            PhysicalSlot::Secondary
+        };
+        // The introduction ACK assigns a new peer slot only to the upgrading channel.
+        let ch = self.channels.get_mut(full)?;
+        if peer_slot != 0 {
+            ch.remote = peer_slot;
+        }
+        ch.physical = physical;
+        ch.upgrade_ctx = None;
+        ch.phase = LogicalPhase::Active;
+        if outbound {
+            add_ip_services(&mut self.own_services);
+            if let Some(old) = self.networking_full.replace(full) {
+                self.channels.fail(old, "networking channel replaced");
+            }
+            let result = self.sync_services();
+            self.channels.finish_upgrade(full, result);
+        } else {
             self.set_state(SessionState::Ready);
-            if let Some((id, key)) = pending {
-                let key = key.context("missing inbound SDK key")?;
-                self.spawn_inbound_sdk(full, id, &*key).await?;
+        }
+        for id in self.channels.pending_sdk_channels(physical) {
+            let ch = self.channels.get_mut(id)?;
+            let req_id = ch.pending_port.take().context("missing SDK port request")?;
+            let key = ch.sdk_key.take().context("missing inbound SDK key")?;
+            if let Err(err) = self.spawn_inbound_sdk(id, req_id, &*key).await {
+                tracing::warn!(full = id, "deferred SDK listener failed: {err:#}");
+                self.channels.fail(id, &err.to_string());
             }
         }
         Ok(())
@@ -1185,7 +1184,7 @@ impl SessionActor {
 
     async fn spawn_inbound_sdk(&mut self, full: u32, req_id: u64, raw_key: &[u8]) -> Result<()> {
         ensure!(raw_key.len() == 32, "peer SDK key must be 32 bytes");
-        let logical = self.channels.get_mut(full)?;
+        let logical = self.channels.get(full)?;
         // The phone can repeat the embedded request after the link upgrade.
         // The receiver is already waiting on the first listener.
         if let Some(sdk) = &logical.inbound_sdk {
@@ -1195,8 +1194,14 @@ impl SessionActor {
         }
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(raw_key);
-        // Bind only after the new IP link is authenticated.
-        if logical.upgrade_ctx.is_some() {
+        // An outbound upgrade replaces BLE for every primary service, while an
+        // inbound upgrade moves only its own channel to the secondary link.
+        if logical.upgrade_ctx.is_some()
+            || (logical.physical == PhysicalSlot::Primary
+                && self.primary.kind() == LinkKind::Ble
+                && self.channels.upgrading().is_some_and(|ch| ch.outbound))
+        {
+            let logical = self.channels.get_mut(full)?;
             logical.sdk_key = Some(key);
             logical.pending_port = Some(req_id);
             return Ok(());
@@ -1513,6 +1518,9 @@ impl SessionActor {
             tokio::spawn(st.close());
         }
         self.channels.fail(full, &reason);
+        for id in self.channels.pending_sdk_channels(PhysicalSlot::Primary) {
+            self.channels.fail(id, &reason);
+        }
         self.set_state(SessionState::Ready);
     }
 
@@ -1696,7 +1704,27 @@ mod tests {
         let key = [14; 32];
         upgrade.key = Some(Zeroizing::new(key));
         actor.channels.insert(upgrade);
+        // The peer requested a port on a separate service while BLE was still primary.
+        let mut service = LogicalChannel::new(
+            PhysicalSlot::Primary,
+            128,
+            6,
+            3,
+            service::CAST.into(),
+            service::TRUST_PAIR,
+            false,
+        );
+        service.key = Some(Zeroizing::new([12; 32]));
+        service.pending_port = Some(42);
+        service.sdk_key = Some(Zeroizing::new([11; 32]));
+        actor.channels.insert(service);
         actor.complete_upgrade_swap(9).await?;
+        let service = actor.channels.get(3)?;
+        assert!(service.pending_port.is_none());
+        assert_eq!(
+            service.inbound_sdk.as_ref().unwrap().channel.link_kind(),
+            LinkKind::Direct
+        );
         assert!(actor.channels.get(1).is_err());
         assert_eq!(actor.channels.by_slot(PhysicalSlot::Primary, 2)?.full, full);
         actor.primary.flush().await?;

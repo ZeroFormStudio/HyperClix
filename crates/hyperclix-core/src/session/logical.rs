@@ -207,8 +207,16 @@ impl ChannelTable {
         }
     }
 
-    pub(super) fn upgrading(&self) -> bool {
-        self.entries.values().any(|ch| ch.upgrade_ctx.is_some())
+    pub(super) fn upgrading(&self) -> Option<&LogicalChannel> {
+        self.entries.values().find(|ch| ch.upgrade_ctx.is_some())
+    }
+
+    pub(super) fn pending_sdk_channels(&self, physical: PhysicalSlot) -> Vec<u32> {
+        self.entries
+            .values()
+            .filter(|ch| ch.physical == physical && ch.pending_port.is_some())
+            .map(|ch| ch.full)
+            .collect()
     }
 
     pub(super) fn insert(&mut self, ch: LogicalChannel) {

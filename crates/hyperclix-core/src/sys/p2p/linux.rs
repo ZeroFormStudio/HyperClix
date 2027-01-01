@@ -82,7 +82,7 @@ pub(super) async fn join_group(req: P2pJoinRequest) -> Result<P2pLeaseInner> {
             ),
         )
         .await
-        .with_context(|| format!("hyperclix-p2pd join failed (is the {BUS} service installed?)"))?;
+        .context("hyperclix-p2pd join failed")?;
     let local_ip = ip_str.parse().context("invalid IPv4 from hyperclix-p2pd")?;
     Ok(P2pLeaseInner {
         conn,
