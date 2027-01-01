@@ -264,7 +264,14 @@ pub async fn bind_udp_pair(
                     rtp_port,
                 ));
             }
-            Err(err) if err.kind() == io::ErrorKind::AddrInUse => last_err = Some(err),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                last_err = Some(err);
+            }
             Err(err) => return Err(err),
         }
     }
