@@ -2,7 +2,10 @@
 use crate::{
     config::{Config, ThemePreference},
     i18n::Language,
-    sys::{hwaccel::BACKEND_NAME as HW_DECODE_BACKEND_NAME, window::SUPPORTS_FLOATING_HINT},
+    sys::{
+        hwaccel::BACKEND_NAME as HW_DECODE_BACKEND_NAME,
+        window::{SUPPORTS_CONTEXT_MENU, SUPPORTS_FLOATING_HINT},
+    },
     ui::{
         onboarding::device_type_selector,
         store::{AppStore, UiCommand},
@@ -190,6 +193,26 @@ impl Render for SettingsPage {
             .as_ref()
             .and_then(|e| e.autostart.as_ref().ok().copied())
             .unwrap_or(false);
+        let context_menu_status = store
+            .environment
+            .as_ref()
+            .and_then(|e| e.context_menu.clone());
+        let context_menu_enabled = context_menu_status.as_ref().is_some_and(|s| s.is_enabled());
+        let context_menu_hint = match &context_menu_status {
+            Some(s) if !s.dll_available && !s.is_enabled() => {
+                lang.text("settings.contextMenuMissingDll").to_owned()
+            }
+            Some(s) if s.is_windows_11 && s.classic_registered && s.modern_registered => {
+                lang.text("settings.contextMenuActiveBoth").to_owned()
+            }
+            Some(s) if s.is_windows_11 && s.classic_registered && !s.modern_registered => {
+                lang.text("settings.contextMenuClassicOnly").to_owned()
+            }
+            Some(s) if s.classic_registered => {
+                lang.text("settings.contextMenuActiveClassic").to_owned()
+            }
+            _ => lang.text("settings.contextMenuHint").to_owned(),
+        };
         let resolved_dir = cfg
             .received_path()
             .map(|p| p.display().to_string())
@@ -711,6 +734,16 @@ impl Render for SettingsPage {
                         |this, v, cx| this.store.read(cx).send(UiCommand::SetAutostart(v)),
                         cx,
                     ))
+                    .when(SUPPORTS_CONTEXT_MENU, |col| {
+                        col.child(self.toggle_row(
+                            "set-context-menu",
+                            lang.text("settings.contextMenu").to_owned(),
+                            Some(context_menu_hint),
+                            context_menu_enabled,
+                            |this, v, cx| this.store.read(cx).send(UiCommand::SetContextMenu(v)),
+                            cx,
+                        ))
+                    })
                     .child(
                         h_flex()
                             .justify_between()

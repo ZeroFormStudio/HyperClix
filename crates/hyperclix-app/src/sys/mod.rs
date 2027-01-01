@@ -31,6 +31,7 @@ pub mod window;
 pub mod window;
 
 pub(crate) mod audio;
+pub mod context_menu;
 
 #[cfg(target_os = "linux")]
 #[path = "clipboard/linux.rs"]
@@ -60,6 +61,52 @@ pub(crate) fn virtual_camera_notice() -> Option<&'static str> {
         return Some(reason);
     }
     None
+}
+
+/// Synchronize connected-device targets and labels for OS shell context-menu integration.
+pub(crate) async fn sync_context_menu(
+    snapshot: &crate::TraySnapshot,
+    language: crate::i18n::Language,
+) {
+    #[cfg(target_os = "windows")]
+    context_menu::sync_state(snapshot, language).await;
+    #[cfg(not(target_os = "windows"))]
+    let _ = (snapshot, language);
+}
+
+/// Clear active shell context-menu targets on shutdown.
+pub(crate) async fn clear_context_menu(language: crate::i18n::Language) {
+    #[cfg(target_os = "windows")]
+    context_menu::clear_targets(language).await;
+    #[cfg(not(target_os = "windows"))]
+    let _ = language;
+}
+
+/// Query OS shell context-menu registration status (Windows only).
+pub(crate) async fn context_menu_status() -> Option<context_menu::ContextMenuStatus> {
+    #[cfg(target_os = "windows")]
+    {
+        Some(context_menu::status().await)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Enable or disable OS shell context-menu integration (Windows only).
+pub(crate) async fn set_context_menu_enabled(
+    enabled: bool,
+) -> anyhow::Result<context_menu::ToggleOutcome> {
+    #[cfg(target_os = "windows")]
+    {
+        context_menu::set_enabled(enabled).await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        anyhow::bail!("shell context menu integration is not supported on this OS")
+    }
 }
 
 #[cfg(target_os = "linux")]

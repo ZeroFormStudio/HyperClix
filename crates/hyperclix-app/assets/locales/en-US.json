@@ -238,6 +238,12 @@
   "settings.saveSize": "Save size",
   "settings.removeAppSize": "Remove saved size",
   "settings.autostart": "Start HyperClix at login",
+  "settings.contextMenu": "File Explorer Context Menu",
+  "settings.contextMenuHint": "Add a \"Send with HyperClix to\" submenu for files (modern & classic menus)",
+  "settings.contextMenuActiveBoth": "Enabled (Windows 11 modern & classic menus)",
+  "settings.contextMenuActiveClassic": "Enabled (classic context menu)",
+  "settings.contextMenuClassicOnly": "Classic menu enabled; for the Windows 11 modern menu, enable Developer Mode and retry or run context-menu.ps1 as Administrator.",
+  "settings.contextMenuMissingDll": "hyperclix_shell.dll was not found beside the app executable",
   "settings.wizard": "Setup Wizard & Environment Check",
   "settings.rerunWizard": "Re-run Wizard",
 
@@ -349,6 +355,8 @@
   "tray.disconnect": "Disconnect",
   "tray.disconnectAll": "Disconnect All",
   "tray.quit": "Quit HyperClix",
+
+  "contextMenu.sendTo": "Send with HyperClix to",
 
   "notify.sendingTitle": "Sending Files",
   "notify.receivingTitle": "Receiving Files",

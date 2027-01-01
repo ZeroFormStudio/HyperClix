@@ -59,6 +59,7 @@ pub async fn probe_environment(
             .ok()
             .flatten(),
         autostart: config::autostart(None).await,
+        context_menu: sys::context_menu_status().await,
         tray,
         notifications,
     })
@@ -98,6 +99,7 @@ pub struct Environment {
     pub system_clipboard: bool,
     pub hw_decode: Option<String>,
     pub autostart: Result<bool>,
+    pub context_menu: Option<sys::context_menu::ContextMenuStatus>,
     pub tray: bool,
     pub notifications: bool,
 }
@@ -281,6 +283,7 @@ impl AppState {
             .inspect_err(|e| tracing::warn!("notification service unavailable: {e}"))
             .ok();
         let (sink, events) = broadcast::channel(512);
+        sys::sync_context_menu(&TraySnapshot::default(), config.language.resolved()).await;
         tracing::info!("application started");
         Ok(Some(Self {
             config,
@@ -341,9 +344,11 @@ impl AppState {
     }
 
     pub async fn sync_tray(&self) {
+        let snapshot = self.tray_snapshot();
         if let Some(tray) = &self.tray {
-            tray.set_snapshot(self.tray_snapshot()).await;
+            tray.set_snapshot(snapshot.clone()).await;
         }
+        sys::sync_context_menu(&snapshot, self.config.language.resolved()).await;
     }
 
     pub async fn settings(&mut self, next: Config) -> Result<()> {
@@ -355,6 +360,7 @@ impl AppState {
         if let Some(tray) = &self.tray {
             tray.set_language(self.config.language.resolved()).await;
         }
+        sys::sync_context_menu(&self.tray_snapshot(), self.config.language.resolved()).await;
         if prev_dir != self.config.received_dir || prev_flat != self.config.received_flat {
             self.rearm_idle_receivers();
         }
@@ -626,6 +632,7 @@ impl AppState {
 
     pub async fn shutdown(mut self) {
         self.disconnect_all().await;
+        sys::clear_context_menu(self.config.language.resolved()).await;
         if let Some(tray) = self.tray.take() {
             tray.shutdown().await;
         }

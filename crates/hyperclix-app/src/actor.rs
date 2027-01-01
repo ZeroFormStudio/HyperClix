@@ -165,6 +165,7 @@ pub enum AppSignal {
 pub enum UiCommand {
     SaveConfig(Box<Config>),
     SetAutostart(bool),
+    SetContextMenu(bool),
     RefreshEnvironment,
     StartQrLogin {
         region: String,
@@ -441,6 +442,29 @@ pub async fn run_actor(
                             Ok(_) => spawn_env_probe(&app, &signals),
                             Err(err) => {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                            }
+                        }
+                    }
+                    UiCommand::SetContextMenu(enabled) => {
+                        match crate::sys::set_context_menu_enabled(enabled).await {
+                            Ok(outcome) => {
+                                if let Some(warn) = outcome.modern_warning {
+                                    tracing::warn!("context menu modern toggle notice: {warn}");
+                                    let msg = if enabled {
+                                        app.config()
+                                            .language
+                                            .text("settings.contextMenuClassicOnly")
+                                            .to_owned()
+                                    } else {
+                                        warn
+                                    };
+                                    let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, msg));
+                                }
+                                spawn_env_probe(&app, &signals);
+                            }
+                            Err(err) => {
+                                let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                                spawn_env_probe(&app, &signals);
                             }
                         }
                     }
@@ -934,6 +958,14 @@ pub async fn run_actor(
                         if let Ok(path) = app.config().received_path() {
                             let _ = tokio::fs::create_dir_all(&path).await;
                             let _ = notify::open_path(path).await;
+                        }
+                    }
+                    Ok(Some(Lifecycle::SendFiles { session_id, paths })) => {
+                        if let Err(err) = app.transfer(&session_id, Some(paths)) {
+                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                        } else {
+                            let msg = app.config().language.text("app.toast.sentToPhone").to_owned();
+                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
                         }
                     }
                     Ok(Some(Lifecycle::MirrorDesktop(session_id))) => {

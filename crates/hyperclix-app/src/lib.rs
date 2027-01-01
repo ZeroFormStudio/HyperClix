@@ -8,6 +8,7 @@ pub mod sys;
 pub mod ui;
 
 use hyperclix_core::LinkKind;
+use std::path::PathBuf;
 
 /// Lifecycle and system-tray actions delivered to the single application event loop.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -15,6 +16,10 @@ pub enum Lifecycle {
     Open,
     Quit,
     OpenReceivedDir,
+    SendFiles {
+        session_id: String,
+        paths: Vec<PathBuf>,
+    },
     MirrorDesktop(String),
     ToggleClipboard(String, bool),
     ToggleRelay(String, bool),

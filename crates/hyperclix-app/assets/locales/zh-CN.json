@@ -238,6 +238,12 @@
   "settings.saveSize": "保存尺寸",
   "settings.removeAppSize": "移除该应用尺寸记忆",
   "settings.autostart": "登录时启动 HyperClix",
+  "settings.contextMenu": "文件右键菜单（使用 HyperClix 发送到）",
+  "settings.contextMenuHint": "在文件右键菜单中添加「使用 HyperClix 发送到」二级菜单（同时支持新版与经典菜单）",
+  "settings.contextMenuActiveBoth": "已启用（Windows 11 新版菜单 + 经典菜单）",
+  "settings.contextMenuActiveClassic": "已启用（经典右键菜单）",
+  "settings.contextMenuClassicOnly": "经典菜单已启用；如需 Windows 11 新版菜单，请开启系统开发者模式后重试，或以管理员身份运行 context-menu.ps1",
+  "settings.contextMenuMissingDll": "未在程序目录找到 hyperclix_shell.dll，无法注册右键菜单",
   "settings.wizard": "首次启动向导与环境自检",
   "settings.rerunWizard": "重新运行向导",
 
@@ -349,6 +355,8 @@
   "tray.disconnect": "断开连接",
   "tray.disconnectAll": "断开全部设备",
   "tray.quit": "退出 HyperClix",
+
+  "contextMenu.sendTo": "使用 HyperClix 发送到",
 
   "notify.sendingTitle": "正在发送文件",
   "notify.receivingTitle": "正在接收文件",
