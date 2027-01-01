@@ -546,12 +546,26 @@ impl SessionActor {
         } else {
             env.remote
         };
+        let log_auth_reply = |framing: &str| {
+            if let LogicalPhase::Authing(auth) = &ch.phase
+                && matches!(auth.as_ref(), PeerAuth::ClientInit { .. })
+            {
+                tracing::debug!(
+                    session = %self.shared.id,
+                    full,
+                    service = %ch.service,
+                    framing,
+                    "initial peer authentication reply"
+                );
+            }
+        };
         match LogicalBody::decode_inner(&raw)? {
             LogicalBody::Sync(sync) if first_reply => {
                 ch.remote = remote;
                 ch.peer_uid_feature =
                     UidFeatureStatus::check(&self.shared.account.uid, sync.uid_feature.as_deref());
                 if let Some(LogicalBody::Auth(ex)) = sync.embedded_body() {
+                    log_auth_reply("embedded");
                     self.handle_auth_or_fail(full, ex).await?;
                 }
             }
@@ -559,6 +573,7 @@ impl SessionActor {
                 if first_reply {
                     ch.remote = remote;
                 }
+                log_auth_reply("standalone");
                 self.handle_auth_or_fail(full, ex).await?;
             }
             LogicalBody::ServiceRequest {
