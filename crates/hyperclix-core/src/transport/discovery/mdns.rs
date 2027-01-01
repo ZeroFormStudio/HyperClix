@@ -153,31 +153,16 @@ pub(super) async fn publish_audio(
         Ok(msg.to_vec()?)
     };
 
-    let build_lan = |txid: u16, ttl: u32| -> Result<Vec<u8>> {
-        let txt = TXT::try_new([lan_txt_raw.as_bytes().to_vec()].into_iter())?;
-        let mut msg = Message::response(txid, OpCode::Query);
-        msg.metadata.authoritative = true;
-        msg.add_answer(Record::from_rdata(
-            lan_svc.clone(),
+    let build_lan = |txid: u16, ttl: u32| -> Vec<u8> {
+        encode_lan_dns_sd_response(
+            txid,
             ttl,
-            RData::PTR(PTR(lan_inst.clone())),
-        ));
-        msg.add_additional(Record::from_rdata(
-            lan_inst.clone(),
-            ttl,
-            RData::SRV(SRV::new(0, 0, control_port, host.clone())),
-        ));
-        msg.add_additional(Record::from_rdata(
-            lan_inst.clone(),
-            ttl,
-            RData::TXT(txt),
-        ));
-        msg.add_additional(Record::from_rdata(
-            host.clone(),
-            ttl,
-            RData::A(A(adapter.address)),
-        ));
-        Ok(msg.to_vec()?)
+            &identity.instance_name,
+            &identity.device_id,
+            adapter.address,
+            control_port,
+            lan_txt_raw.as_bytes(),
+        )
     };
 
     // Initial 3-round burst across all discovery channels so phones with cold caches see us immediately.
@@ -193,7 +178,7 @@ pub(super) async fn publish_audio(
             .await;
         if let Some(sock) = &lan_sock {
             let _ = sock
-                .send_to(&build_lan(0, 60)?, (GROUP, LAN_DISCOVERY_PORT))
+                .send_to(&build_lan(0, 60), (GROUP, LAN_DISCOVERY_PORT))
                 .await;
         }
         if round < 2 {
@@ -228,7 +213,7 @@ pub(super) async fn publish_audio(
                     .await;
                 if let Some(sock) = &lan_sock {
                     let _ = sock
-                        .send_to(&build_lan(0, 60)?, (GROUP, LAN_DISCOVERY_PORT))
+                        .send_to(&build_lan(0, 60), (GROUP, LAN_DISCOVERY_PORT))
                         .await;
                 }
             }
@@ -280,7 +265,7 @@ pub(super) async fn publish_audio(
                     .iter()
                     .any(|q| [&lan_svc, &lan_inst, &host].contains(&q.name()))
                 {
-                    let pkt = build_lan(query.id, 10)?;
+                    let pkt = build_lan(query.id, 10);
                     let _ = lan_sock.as_ref().unwrap().send_to(&pkt, sender).await;
                     tracing::debug!(%sender, "answered UDP 5355 _miplay_lan discovery query");
                 }
@@ -296,10 +281,93 @@ pub(super) async fn publish_audio(
         .await;
     if let Some(sock) = &lan_sock {
         let _ = sock
-            .send_to(&build_lan(0, 0)?, (GROUP, LAN_DISCOVERY_PORT))
+            .send_to(&build_lan(0, 0), (GROUP, LAN_DISCOVERY_PORT))
             .await;
     }
     Ok(())
+}
+
+/// Encode a compact RFC 1035 / legacy DNS-SD response for `_miplay_lan._tcp.local.`
+/// with deterministic single-hop compression pointers matching peer legacy parsers.
+fn encode_lan_dns_sd_response(
+    txid: u16,
+    ttl: u32,
+    instance_label: &str,
+    host_label: &str,
+    ip: Ipv4Addr,
+    control_port: u16,
+    txt: &[u8],
+) -> Vec<u8> {
+    const CACHE_FLUSH_IN: u16 = 0x8001;
+    let push_label = |out: &mut Vec<u8>, label: &[u8]| {
+        let len = label.len().min(63);
+        out.push(len as u8);
+        out.extend_from_slice(&label[..len]);
+    };
+    let push_ptr = |out: &mut Vec<u8>, off: u16| {
+        out.extend_from_slice(&(0xC000u16 | (off & 0x3FFF)).to_be_bytes());
+    };
+
+    let mut out = Vec::with_capacity(384);
+    out.extend_from_slice(&txid.to_be_bytes());
+    out.extend_from_slice(&0x8400u16.to_be_bytes()); // authoritative response
+    out.extend_from_slice(&0u16.to_be_bytes()); // QDCOUNT = 0
+    out.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT = 1 (PTR)
+    out.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    out.extend_from_slice(&3u16.to_be_bytes()); // ARCOUNT = 3 (SRV, TXT, A)
+
+    // Answer: PTR _miplay_lan._tcp.local. -> <instance_label>._miplay_lan._tcp.local.
+    let svc_off = out.len() as u16;
+    push_label(&mut out, b"_miplay_lan");
+    push_label(&mut out, b"_tcp");
+    push_label(&mut out, b"local");
+    out.push(0);
+    out.extend_from_slice(&12u16.to_be_bytes()); // PTR
+    out.extend_from_slice(&1u16.to_be_bytes()); // IN (shared)
+    out.extend_from_slice(&ttl.to_be_bytes());
+    let inst_bytes = &instance_label.as_bytes()[..instance_label.len().min(63)];
+    out.extend_from_slice(&((1 + inst_bytes.len() + 2) as u16).to_be_bytes());
+    let inst_off = out.len() as u16;
+    push_label(&mut out, inst_bytes);
+    push_ptr(&mut out, svc_off);
+
+    // Additional 1: SRV -> <host_label>.local. : control_port
+    push_ptr(&mut out, inst_off);
+    out.extend_from_slice(&33u16.to_be_bytes()); // SRV
+    out.extend_from_slice(&CACHE_FLUSH_IN.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    let srv_len_pos = out.len();
+    out.extend_from_slice(&0u16.to_be_bytes());
+    let srv_rdata_start = out.len();
+    out.extend_from_slice(&0u16.to_be_bytes()); // priority
+    out.extend_from_slice(&0u16.to_be_bytes()); // weight
+    out.extend_from_slice(&control_port.to_be_bytes());
+    let host_off = out.len() as u16;
+    push_label(&mut out, host_label.as_bytes());
+    push_label(&mut out, b"local");
+    out.push(0);
+    let srv_len = (out.len() - srv_rdata_start) as u16;
+    out[srv_len_pos..srv_len_pos + 2].copy_from_slice(&srv_len.to_be_bytes());
+
+    // Additional 2: TXT appdata=...
+    push_ptr(&mut out, inst_off);
+    out.extend_from_slice(&16u16.to_be_bytes()); // TXT
+    out.extend_from_slice(&CACHE_FLUSH_IN.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    let txt_slice = &txt[..txt.len().min(255)];
+    out.extend_from_slice(&((1 + txt_slice.len()) as u16).to_be_bytes());
+    out.push(txt_slice.len() as u8);
+    out.extend_from_slice(txt_slice);
+
+    // Additional 3: A <host_label>.local. -> ip
+    push_ptr(&mut out, host_off);
+    out.extend_from_slice(&1u16.to_be_bytes()); // A
+    out.extend_from_slice(&CACHE_FLUSH_IN.to_be_bytes());
+    out.extend_from_slice(&ttl.to_be_bytes());
+    out.extend_from_slice(&4u16.to_be_bytes());
+    out.extend_from_slice(&ip.octets());
+
+    out
 }
 
 // PTR, SRV, TXT and A records can arrive in separate responses and in any order.
@@ -587,6 +655,33 @@ mod tests {
         .await??;
         assert_eq!(endpoints.len(), 1);
         assert_eq!(endpoints[0].name, "P");
+        Ok(())
+    }
+
+    #[test]
+    fn lan_dns_sd_response_encodes_valid_ptr_srv_txt_and_a_records() -> Result<()> {
+        let pkt = encode_lan_dns_sd_response(
+            0x1234,
+            60,
+            "ZeroFormPC(4FOiooX0oA)",
+            "3304620C",
+            Ipv4Addr::new(10, 10, 0, 217),
+            8899,
+            br#"appdata={"supportLyra":true,"type":3,"idhash":"NEZP"}"#,
+        );
+        let msg = Message::from_vec(&pkt)?;
+        assert_eq!(msg.id, 0x1234);
+        assert!(msg.metadata.authoritative);
+        assert_eq!(msg.answers.len(), 1);
+        assert_eq!(msg.additionals.len(), 3);
+        assert!(matches!(
+            &msg.additionals[0].data,
+            RData::SRV(srv) if srv.port == 8899
+        ));
+        assert!(matches!(
+            &msg.additionals[2].data,
+            RData::A(a) if a.0 == Ipv4Addr::new(10, 10, 0, 217)
+        ));
         Ok(())
     }
 }

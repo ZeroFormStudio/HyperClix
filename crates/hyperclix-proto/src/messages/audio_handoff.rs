@@ -513,7 +513,7 @@ impl AudioDiscoveryIdentity {
             ("flags", "CgE="),
             ("name", self.display_name.as_str()),
             ("idHash", self.id_hash.as_str()),
-            ("dev", "3"),
+            ("dev", "4"),
             ("sec", "4"),
             ("appsData", "gQAEBIMiww=="),
             ("mac", self.mac_b64.as_str()),
