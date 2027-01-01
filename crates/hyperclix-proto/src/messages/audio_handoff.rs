@@ -393,7 +393,7 @@ pub fn parse_playback_state(payload: &[u8]) -> Option<u8> {
     matches!(state, STATE_PLAYING | STATE_PAUSED).then_some(state)
 }
 
-/// Best-effort media metadata extracted from `0x0012` SetMediaInfo.
+/// Track information shared by the stream and player control connections.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AudioMediaMetadata {
     pub title: String,
@@ -403,35 +403,83 @@ pub struct AudioMediaMetadata {
 }
 
 impl AudioMediaMetadata {
+    /// Ignore unrelated notifications and empty capability probes.
+    pub fn parse(payload: &[u8]) -> Option<Self> {
+        let text = trim_nul_and_space(payload);
+        let meta = if matches!(text.first(), Some(b'{' | b'[')) {
+            let mut meta = Self::default();
+            meta.read_json(&serde_json::from_slice(text).ok()?, 0);
+            meta
+        } else {
+            // Binary values may end in zero bytes, including the duration.
+            Self::parse_tlv(payload)
+        };
+        (!meta.title.is_empty() || !meta.artist.is_empty() || !meta.album.is_empty())
+            .then_some(meta)
+    }
+
     pub fn parse_tlv(payload: &[u8]) -> Self {
         let mut meta = Self::default();
-        let fields = decode_kv_fields(payload);
-        let mut all = Vec::new();
-        for (k, v) in fields {
-            if let KvValue::Nested(inner) = v {
-                all.extend(decode_kv_fields(inner));
-            } else {
-                all.push((k, v));
-            }
-        }
-        for (k, v) in all {
-            match (k, v) {
-                ("mTitle" | "title", KvValue::Str(s)) if !s.is_empty() => meta.title = s.to_owned(),
-                ("mArtist" | "artist", KvValue::Str(s)) if !s.is_empty() => {
-                    meta.artist = s.to_owned()
-                }
-                ("mAlbum" | "album", KvValue::Str(s)) if !s.is_empty() => meta.album = s.to_owned(),
-                ("mDuration" | "duration", KvValue::U64(ms)) => meta.duration_ms = ms,
-                ("mDuration" | "duration", KvValue::U32(ms)) => meta.duration_ms = u64::from(ms),
-                ("mDuration" | "duration", KvValue::Str(s)) => {
-                    if let Ok(ms) = s.parse::<u64>() {
-                        meta.duration_ms = ms;
+        for (key, value) in decode_kv_fields(payload) {
+            match value {
+                KvValue::Nested(inner) => {
+                    for (key, field) in decode_kv_fields(inner) {
+                        meta.read_field(key, field);
                     }
                 }
-                _ => {}
+                KvValue::Str(s) if Self::is_container(key) => {
+                    if let Ok(json) = serde_json::from_str(s) {
+                        meta.read_json(&json, 0);
+                    }
+                }
+                field => meta.read_field(key, field),
             }
         }
         meta
+    }
+
+    fn is_container(key: &str) -> bool {
+        matches!(key, "mediaInfo" | "mediaInfoEx" | "metadata")
+    }
+
+    fn read_json(&mut self, value: &serde_json::Value, depth: u8) {
+        let value = value.get(0).unwrap_or(value);
+        let Some(fields) = value.as_object() else {
+            return;
+        };
+        for (key, value) in fields {
+            // The three envelopes can contain objects or JSON encoded as text.
+            if Self::is_container(key) && depth < 3 {
+                if let Some(s) = value.as_str() {
+                    if let Ok(nested) = serde_json::from_str(s) {
+                        self.read_json(&nested, depth + 1);
+                    }
+                } else {
+                    self.read_json(value, depth + 1);
+                }
+            } else if let Some(s) = value.as_str() {
+                self.read_field(key, KvValue::Str(s));
+            } else if let Some(n) = value.as_u64() {
+                self.read_field(key, KvValue::U64(n));
+            }
+        }
+    }
+
+    fn read_field(&mut self, key: &str, value: KvValue<'_>) {
+        match (key, value) {
+            ("mTitle" | "title" | "songName", KvValue::Str(s)) => self.title = s.trim().to_owned(),
+            ("mArtist" | "artist" | "singer", KvValue::Str(s)) => self.artist = s.trim().to_owned(),
+            ("mAlbum" | "album", KvValue::Str(s)) => self.album = s.trim().to_owned(),
+            ("mDuration" | "duration" | "durationMs" | "duration_ms", v) => {
+                self.duration_ms = match v {
+                    KvValue::U64(ms) => ms,
+                    KvValue::U32(ms) => u64::from(ms),
+                    KvValue::Str(s) => s.parse().unwrap_or_default(),
+                    _ => return,
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -728,6 +776,35 @@ mod tests {
     }
 
     #[test]
+    fn reads_track_json_from_both_control_envelopes() {
+        let track = serde_json::json!({
+            "mTitle": "片段，\"一\"",
+            "mArtist": "合奏",
+            "mAlbum": "现场",
+            "mDuration": "125000",
+            "volume": 0
+        });
+        for body in [
+            track.clone(),
+            serde_json::json!({"mediaInfo": track}),
+            serde_json::json!({"mediaInfoEx": {"metadata": track.to_string()}}),
+        ] {
+            let bytes = format!("{body}\0");
+            let meta = AudioMediaMetadata::parse(bytes.as_bytes()).unwrap();
+            assert_eq!(meta.title, "片段，\"一\"");
+            assert_eq!(meta.artist, "合奏");
+            assert_eq!(meta.album, "现场");
+            assert_eq!(meta.duration_ms, 125_000);
+        }
+        assert!(AudioMediaMetadata::parse(br#"{"state":2}"#).is_none());
+        assert!(AudioMediaMetadata::parse(br#"{"mTitle":"unfinished"#).is_none());
+        assert!(
+            AudioMediaMetadata::parse(&crate::messages::audio_control::EMPTY_MEDIA_INFO_EX_NOTIFY)
+                .is_none()
+        );
+    }
+
+    #[test]
     fn parses_media_metadata_from_tlv() {
         let mut payload = Vec::new();
         for (k, v) in [
@@ -746,7 +823,11 @@ mod tests {
         payload.push(0x09);
         payload.extend_from_slice(&215_000u64.to_be_bytes());
 
-        let meta = AudioMediaMetadata::parse_tlv(&payload);
+        let meta = AudioMediaMetadata::parse(&payload).unwrap();
+        let mut wrapped = b"\x0bmediaInfoEx\x16".to_vec();
+        wrapped.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        wrapped.extend_from_slice(&payload);
+        assert_eq!(AudioMediaMetadata::parse(&wrapped).as_ref(), Some(&meta));
         assert_eq!(
             meta,
             AudioMediaMetadata {

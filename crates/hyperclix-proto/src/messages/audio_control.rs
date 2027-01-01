@@ -9,6 +9,8 @@ pub const MAX_FRAME_PAYLOAD_LEN: usize = 256 * 1024;
 // Control-channel command IDs (big-endian u16 in the 9-byte header).
 pub const CMD_OPEN: u16 = 0x0000;
 pub const CMD_OPEN_ACK: u16 = 0x0001;
+pub const CMD_CLOSE: u16 = 0x0002;
+pub const CMD_CLOSE_ACK: u16 = 0x0003;
 pub const CMD_PAUSE: u16 = 0x0004;
 pub const CMD_PAUSE_ACK: u16 = 0x0005;
 pub const CMD_RESUME: u16 = 0x0006;
@@ -47,6 +49,8 @@ pub const CMD_PLAYER_SET_STATE: u16 = 0x0414;
 pub const CMD_PLAYER_SET_STATE_ACK: u16 = 0x0415;
 pub const CMD_PLAYER_GET_STATE: u16 = 0x0416;
 pub const CMD_PLAYER_GET_STATE_ACK: u16 = 0x0417;
+pub const CMD_PLAYER_SET_MEDIA_INFO: u16 = 0x0418;
+pub const CMD_PLAYER_SET_MEDIA_INFO_ACK: u16 = 0x0419;
 
 pub const CMD_SAFETY_INFO: u16 = 0x1400;
 pub const CMD_SAFETY_INFO_ACK: u16 = 0x1401;

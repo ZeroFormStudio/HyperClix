@@ -10,14 +10,15 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use hyperclix_proto::{
     messages::{
         audio_control::{
-            CMD_AUTH_ACK, CMD_DEVICE_ID, CMD_GET_DEVICE_INFO, CMD_GET_DEVICE_INFO_ACK,
-            CMD_GET_MEDIA_INFO, CMD_GET_MIRROR_MODE, CMD_GET_MIRROR_MODE_ACK, CMD_GET_STATE,
-            CMD_GET_STATE_ACK, CMD_GET_VERSION, CMD_GET_VERSION_ACK, CMD_GET_VOLUME,
-            CMD_GET_VOLUME_ACK, CMD_HEARTBEAT, CMD_HEARTBEAT_ACK, CMD_NOTIFY, CMD_OPEN,
-            CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK, CMD_PLAYER_GET_STATE, CMD_PLAYER_GET_STATE_ACK,
-            CMD_PLAYER_SET_STATE, CMD_PLAYER_SET_STATE_ACK, CMD_RESUME, CMD_RESUME_ACK,
-            CMD_SAFETY_AUTH, CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK,
-            CMD_SET_DEVICE_INFO, CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO,
+            CMD_AUTH_ACK, CMD_CLOSE, CMD_CLOSE_ACK, CMD_DEVICE_ID, CMD_GET_DEVICE_INFO,
+            CMD_GET_DEVICE_INFO_ACK, CMD_GET_MEDIA_INFO, CMD_GET_MIRROR_MODE,
+            CMD_GET_MIRROR_MODE_ACK, CMD_GET_STATE, CMD_GET_STATE_ACK, CMD_GET_VERSION,
+            CMD_GET_VERSION_ACK, CMD_GET_VOLUME, CMD_GET_VOLUME_ACK, CMD_HEARTBEAT,
+            CMD_HEARTBEAT_ACK, CMD_NOTIFY, CMD_OPEN, CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK,
+            CMD_PLAYER_GET_STATE, CMD_PLAYER_GET_STATE_ACK, CMD_PLAYER_SET_MEDIA_INFO,
+            CMD_PLAYER_SET_MEDIA_INFO_ACK, CMD_PLAYER_SET_STATE, CMD_PLAYER_SET_STATE_ACK,
+            CMD_RESUME, CMD_RESUME_ACK, CMD_SAFETY_AUTH, CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO,
+            CMD_SAFETY_INFO_ACK, CMD_SET_DEVICE_INFO, CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO,
             CMD_SET_MEDIA_INFO_ACK, CMD_SET_MEDIA_STATE, CMD_SET_MEDIA_STATE_ACK,
             CMD_SET_MIRROR_KEY, CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE,
             CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION, CMD_SET_POSITION_ACK, CMD_SET_VOLUME,
@@ -946,6 +947,14 @@ async fn handle_command(
                 "audio handoff stream opening"
             );
         }
+        CMD_CLOSE => {
+            ctrl.send_auto(CMD_CLOSE_ACK, seq, &[]).await?;
+            if ctrl.is_active() {
+                ctrl.controls = None;
+                *first_pcm_rx = None;
+                inner.stop_playback();
+            }
+        }
         CMD_PAUSE | CMD_RESUME => {
             let paused = cmd == CMD_PAUSE;
             let ack = if paused {
@@ -965,13 +974,29 @@ async fn handle_command(
                     .await?;
             }
         }
-        CMD_SET_MEDIA_INFO => {
-            let meta = AudioMediaMetadata::parse_tlv(payload);
-            ctrl.send_auto(CMD_SET_MEDIA_INFO_ACK, seq, &[]).await?;
-            if !meta.title.is_empty() || !meta.artist.is_empty() || !meta.album.is_empty() {
+        CMD_SET_MEDIA_INFO | CMD_PLAYER_SET_MEDIA_INFO | CMD_NOTIFY => {
+            match cmd {
+                CMD_SET_MEDIA_INFO => ctrl.send_auto(CMD_SET_MEDIA_INFO_ACK, seq, &[]).await?,
+                CMD_PLAYER_SET_MEDIA_INFO => {
+                    ctrl.send_auto(CMD_PLAYER_SET_MEDIA_INFO_ACK, seq, &[])
+                        .await?
+                }
+                _ => {}
+            }
+            if let Some(meta) = AudioMediaMetadata::parse(payload) {
                 update_snapshot(inner, |snap| {
+                    if meta.title != snap.metadata.title || meta.artist != snap.metadata.artist {
+                        snap.position_ms = 0;
+                    }
                     snap.metadata = meta;
                 });
+            } else if cmd != CMD_NOTIFY {
+                tracing::debug!(
+                    cmd,
+                    seq,
+                    len = payload.len(),
+                    "audio handoff media info has no track fields"
+                );
             }
         }
         CMD_SET_POSITION => {
@@ -993,9 +1018,6 @@ async fn handle_command(
             if let Some(state) = parse_playback_state(payload) {
                 inner.set_paused(state == STATE_PAUSED).await;
             }
-        }
-        CMD_NOTIFY => {
-            tracing::debug!(seq, len = payload.len(), "peer audio NOTIFY received");
         }
         other => {
             tracing::debug!(
@@ -1197,13 +1219,12 @@ mod tests {
         phone.write_all(&query[FRAME_HEADER_LEN + 1..]).await?;
         expect(CMD_GET_VOLUME_ACK, 14, &[0, 0, 0, 0, 42]).await?;
 
-        phone
-            .write_all(&encode_frame(
-                CMD_SET_VOLUME,
-                15,
-                &phone_tx.encrypt(&65u32.to_be_bytes()),
-            ))
-            .await?;
+        let mut send = async |cmd, seq, body: &[u8]| {
+            phone
+                .write_all(&encode_frame(cmd, seq, &phone_tx.encrypt(body)))
+                .await
+        };
+        send(CMD_SET_VOLUME, 15, &65u32.to_be_bytes()).await?;
         expect(CMD_SET_VOLUME_ACK, 15, &[]).await?;
         expect(CMD_NOTIFY, 14, b"\x06volume\x07\0\0\0\x41").await?;
         assert!(matches!(
@@ -1211,6 +1232,34 @@ mod tests {
             Ok(AudioHandoffRequest::SetVolume(65))
         ));
         assert_eq!(controller.current().unwrap().volume, 65);
+
+        let first = br#"{"mTitle":"First","mArtist":"Band","volume":0}"#;
+        send(CMD_SET_MEDIA_INFO, 16, first).await?;
+        expect(CMD_SET_MEDIA_INFO_ACK, 16, &[]).await?;
+        assert_eq!(controller.current().unwrap().metadata.title, "First");
+        assert_eq!(controller.current().unwrap().volume, 65);
+
+        // A player connection can publish the next track without taking over the stream.
+        let mut player = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        assert_eq!(
+            read_control_frame(&mut player).await?.unwrap().command,
+            CMD_DEVICE_ID
+        );
+        let second = br#"{"mediaInfo":{"title":"Second","durationMs":122000}}"#;
+        player
+            .write_all(&encode_frame(CMD_PLAYER_SET_MEDIA_INFO, 1, second))
+            .await?;
+        let ack = read_control_frame(&mut player).await?.unwrap();
+        assert_eq!(
+            (ack.command, ack.sequence),
+            (CMD_PLAYER_SET_MEDIA_INFO_ACK, 1)
+        );
+        drop(player);
+        let snapshot = controller.current().unwrap();
+        assert_eq!(snapshot.phase, AudioHandoffPhase::Playing);
+        assert_eq!(snapshot.metadata.title, "Second");
+        assert!(snapshot.metadata.artist.is_empty());
+        assert_eq!(snapshot.metadata.duration_ms, 122_000);
 
         for (seq, action) in [
             (15, PlaybackAction::Previous),
@@ -1231,7 +1280,24 @@ mod tests {
                 );
             }
         }
-        controller.stop_playback();
+        let notice = br#"{"mediaInfoEx":{"title":"Third"}}"#;
+        send(CMD_NOTIFY, 17, notice).await?;
+        send(CMD_SET_MEDIA_STATE, 18, &3u32.to_be_bytes()).await?;
+        expect(CMD_SET_MEDIA_STATE_ACK, 18, &[]).await?;
+        assert_eq!(controller.current().unwrap().metadata.title, "Third");
+        assert_eq!(
+            controller.current().unwrap().phase,
+            AudioHandoffPhase::Paused
+        );
+        send(CMD_GET_STATE, 19, &[]).await?;
+        expect(CMD_GET_STATE_ACK, 19, &[0, 0, 0, 0, 3]).await?;
+
+        send(CMD_CLOSE, 20, &[]).await?;
+        expect(CMD_CLOSE_ACK, 20, &[]).await?;
+        assert_eq!(
+            controller.current().unwrap().metadata,
+            AudioMediaMetadata::default()
+        );
         assert!(controller.control(PlaybackAction::Pause).is_err());
         controller.stop().await;
         session.close().await

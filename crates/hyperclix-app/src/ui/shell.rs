@@ -7,7 +7,7 @@ use crate::{
         settings::SettingsPage,
         store::{AppStore, CallCmd, ToastKind, UiCommand},
         system::{AboutPage, LogsPage},
-        util::link_badge,
+        util::{format_duration_mmss, link_badge},
         workspace::{AppsPage, CameraPage, ClipboardPage, FilesPage},
     },
 };
@@ -346,7 +346,7 @@ impl MainShell {
                     | AudioHandoffPhase::Playing
                     | AudioHandoffPhase::Paused
             )
-            .then(|| (s.summary.session_id.clone(), s.name(), h.clone()))
+            .then(|| (s.summary.session_id.clone(), s.name(), h))
         })?;
 
         let phase_text = match handoff.phase {
@@ -355,18 +355,28 @@ impl MainShell {
             AudioHandoffPhase::Paused => lang.text("audioHandoff.paused"),
             _ => return None,
         };
-        let label = if !handoff.metadata.title.is_empty() {
-            if !handoff.metadata.artist.is_empty() {
-                format!(
-                    "{phase_text} · {} — {}",
-                    handoff.metadata.title, handoff.metadata.artist
-                )
-            } else {
-                format!("{phase_text} · {}", handoff.metadata.title)
-            }
+        let meta = &handoff.metadata;
+        let track = [meta.title.as_str(), &meta.artist, &meta.album]
+            .into_iter()
+            .filter(|field| !field.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let source = lang.format("calling.fromDevice", &[("device", &device_name)]);
+        let (label, detail) = if track.is_empty() {
+            (phase_text.to_owned(), source)
         } else {
-            phase_text.to_owned()
+            (track, format!("{phase_text} · {source}"))
         };
+        let duration = (meta.duration_ms > 0).then(|| {
+            let total = format_duration_mmss(meta.duration_ms / 1000);
+            if handoff.position_ms == 0 {
+                total
+            } else {
+                let elapsed =
+                    format_duration_mmss(handoff.position_ms.min(meta.duration_ms) / 1000);
+                format!("{elapsed} / {total}")
+            }
+        });
 
         let vol = handoff.volume;
         let control = |key: &'static str, icon: IconName, action: PlaybackAction| {
@@ -406,21 +416,37 @@ impl MainShell {
                 .border_color(theme.border)
                 .child(
                     h_flex()
+                        .flex_1()
                         .gap_2()
                         .items_center()
                         .min_w_0()
                         .child(
-                            Icon::new(IconName::Volume2)
-                                .size_4()
+                            Icon::new(IconName::Music)
+                                .size_5()
                                 .text_color(theme.primary),
                         )
-                        .child(div().text_sm().font_semibold().truncate().child(label))
                         .child(
-                            div().text_xs().text_color(theme.muted_foreground).child(
-                                lang.format("calling.fromDevice", &[("device", &device_name)]),
-                            ),
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().text_sm().font_semibold().truncate().child(label))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .truncate()
+                                        .child(detail),
+                                ),
                         ),
                 )
+                .when_some(duration, |row, duration| {
+                    row.child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(duration),
+                    )
+                })
                 .child(
                     h_flex()
                         .flex_shrink_0()
