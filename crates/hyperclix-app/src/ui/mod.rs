@@ -88,7 +88,7 @@ pub fn run(start_in_background: bool) -> Result<()> {
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
     let (sig_tx, sig_rx) = async_channel::unbounded::<AppSignal>();
-    let actor_join = runtime.spawn(run_actor(app_state, cmd_rx, sig_tx));
+    let actor_join = runtime.spawn(run_actor(app_state, cmd_rx, cmd_tx.clone(), sig_tx));
 
     let cmd_tx_quit = cmd_tx.clone();
     gpui_platform::application()

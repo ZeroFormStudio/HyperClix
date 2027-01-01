@@ -5,7 +5,7 @@ use crate::{
         canvas::DeviceCanvas,
         onboarding::{EulaModal, QrLoginModal, SetupWizard, WizardClosed},
         settings::SettingsPage,
-        store::{AppStore, CallCmd, ToastKind, UiCommand},
+        store::{AppStore, CallCmd, SessionView, ToastKind, UiCommand},
         system::{AboutPage, LogsPage},
         util::{format_duration_mmss, link_badge},
         workspace::{AppsPage, CameraPage, ClipboardPage, FilesPage},
@@ -338,16 +338,9 @@ impl MainShell {
         let theme = cx.theme();
         let store = self.store.read(cx);
         let lang = store.lang();
-        let (sid, device_name, handoff) = store.sessions.iter().find_map(|s| {
-            let h = s.audio_handoff.as_ref()?;
-            matches!(
-                h.phase,
-                AudioHandoffPhase::Buffering
-                    | AudioHandoffPhase::Playing
-                    | AudioHandoffPhase::Paused
-            )
-            .then(|| (s.summary.session_id.clone(), s.name(), h))
-        })?;
+        let (session, handoff) = SessionView::active_handoff(&store.sessions)?;
+        let sid = session.summary.session_id.clone();
+        let device_name = session.name();
 
         let phase_text = match handoff.phase {
             AudioHandoffPhase::Buffering => lang.text("audioHandoff.buffering"),

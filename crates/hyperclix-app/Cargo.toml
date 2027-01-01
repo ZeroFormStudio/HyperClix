@@ -72,6 +72,7 @@ windows = { workspace = true, features = [
     "Foundation",
     "Foundation_Collections",
     "Management_Deployment",
+    "Media_Playback",
     "UI_Notifications",
     "Win32_Foundation",
     "Win32_Globalization",

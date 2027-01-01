@@ -8,14 +8,15 @@ use crate::{
         AppState, Environment, Event, Peer, TransferRecord, device_display_name, probe_environment,
         short_time_label,
     },
+    sys::media_controls::MediaControls,
 };
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyperclix_core::{
-    AccountSummary, AppOptions, AudioHandoffSnapshot, BleDevice, CallSnapshot, CameraOptions,
-    ClipboardContent, CoreEvent, LanEndpoint, LinkKind, PhoneApp, QrLogin, RefreshedProfile,
-    RelayApp, RelayContent, SessionState, SessionSummary, TransferDirection, TransferEvent, paths,
-    transport::discovery,
+    AccountSummary, AppOptions, AudioHandoffPhase, AudioHandoffSnapshot, BleDevice, CallSnapshot,
+    CameraOptions, ClipboardContent, CoreEvent, LanEndpoint, LinkKind, PhoneApp, QrLogin,
+    RefreshedProfile, RelayApp, RelayContent, SessionState, SessionSummary, TransferDirection,
+    TransferEvent, paths, transport::discovery,
 };
 use hyperclix_proto::messages::audio_control::PlaybackAction;
 use std::{path::PathBuf, sync::Arc, time::Duration};
@@ -71,6 +72,20 @@ pub struct SessionView {
 }
 
 impl SessionView {
+    /// The desktop media session and the GPUI banner must control the same phone.
+    pub fn active_handoff(sessions: &[Self]) -> Option<(&Self, &AudioHandoffSnapshot)> {
+        sessions.iter().find_map(|session| {
+            let handoff = session.audio_handoff.as_ref()?;
+            matches!(
+                handoff.phase,
+                AudioHandoffPhase::Buffering
+                    | AudioHandoffPhase::Playing
+                    | AudioHandoffPhase::Paused
+            )
+            .then_some((session, handoff))
+        })
+    }
+
     pub fn name(&self) -> String {
         device_display_name(&self.summary)
     }
@@ -338,8 +353,10 @@ enum InternalEvent {
 pub async fn run_actor(
     mut app: AppState,
     mut cmds: mpsc::UnboundedReceiver<UiCommand>,
+    cmd_tx: mpsc::UnboundedSender<UiCommand>,
     signals: async_channel::Sender<AppSignal>,
 ) {
+    let mut media_controls = MediaControls::new(cmd_tx);
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mut qr_task: Option<JoinHandle<()>> = None;
     let mut next_clip_id = 1u64;
@@ -357,8 +374,14 @@ pub async fn run_actor(
         spawn_startup_discovery(&app, int_tx.clone());
     }
 
-    let emit = |app: &AppState| {
-        let _ = signals.try_send(AppSignal::Snapshot(Box::new(build_snapshot(app))));
+    let mut emit = async |app: &AppState| {
+        let snapshot = build_snapshot(app);
+        let current = SessionView::active_handoff(&snapshot.sessions)
+            .map(|(session, handoff)| (session.summary.session_id.as_str(), handoff));
+        if let Err(err) = media_controls.sync(current).await {
+            tracing::warn!("system media controls update failed: {err:#}");
+        }
+        let _ = signals.try_send(AppSignal::Snapshot(Box::new(snapshot)));
     };
 
     loop {
@@ -375,7 +398,7 @@ pub async fn run_actor(
                                     .and_then(|a| a.nickname.clone())
                                     .or_else(|| acc.as_ref().map(|a| a.user_id.clone()))
                                     .unwrap_or_default();
-                                emit(&app);
+                                emit(&app).await;
                                 if let Some(acc) = acc {
                                     spawn_profile_fetch(acc, int_tx.clone(), signals.clone());
                                 }
@@ -392,7 +415,7 @@ pub async fn run_actor(
                     }
                     InternalEvent::ProfileLoaded { user_id, profile } => {
                         app.set_account_profile(&user_id, profile.nickname, profile.avatar_path);
-                        emit(&app);
+                        emit(&app).await;
                         if let Some(bytes) = profile.avatar_bytes {
                             let _ = signals.try_send(AppSignal::AccountAvatar { user_id, bytes });
                         }
@@ -411,7 +434,7 @@ pub async fn run_actor(
                                 match app.connect(peer).await {
                                     Ok(_) => {
                                         let _ = signals.try_send(AppSignal::Connecting(None));
-                                        emit(&app);
+                                        emit(&app).await;
                                     }
                                     Err(err) => {
                                         let _ = signals.try_send(AppSignal::Connecting(None));
@@ -430,7 +453,7 @@ pub async fn run_actor(
                             let _ = signals
                                 .try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                 }
             }
@@ -445,12 +468,12 @@ pub async fn run_actor(
                     UiCommand::SaveConfig(next) => {
                         match app.settings(*next).await {
                             Ok(()) => {
-                                emit(&app);
+                                emit(&app).await;
                                 spawn_env_probe(&app, &signals);
                             }
                             Err(err) => {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
-                                emit(&app);
+                                emit(&app).await;
                             }
                         }
                     }
@@ -524,7 +547,7 @@ pub async fn run_actor(
                     UiCommand::RefreshCertificate => {
                         match app.refresh_certificate().await {
                             Ok(()) => {
-                                emit(&app);
+                                emit(&app).await;
                                 if let Some(acc) = app.account() {
                                     spawn_profile_fetch(acc, int_tx.clone(), signals.clone());
                                 }
@@ -539,7 +562,7 @@ pub async fn run_actor(
                     UiCommand::RemoveAccount => {
                         match app.remove_account().await {
                             Ok(()) => {
-                                emit(&app);
+                                emit(&app).await;
                                 let msg = app.config().language.text("app.toast.accountRemoved").to_owned();
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
                             }
@@ -569,16 +592,16 @@ pub async fn run_actor(
                         match res {
                             Some(Ok(session_id)) => {
                                 remember_connected_device(&mut app, &session_id, ble_address, device_type, name).await;
-                                emit(&app);
+                                emit(&app).await;
                             }
                             Some(Err(err)) => {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
-                                emit(&app);
+                                emit(&app).await;
                             }
                             None => {
                                 let msg = app.config().language.text("app.toast.connectCancelled").to_owned();
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
-                                emit(&app);
+                                emit(&app).await;
                             }
                         }
                     }
@@ -587,7 +610,7 @@ pub async fn run_actor(
                         let (lan, ble) = run_discovery_once(&app).await;
                         if let Some(peer) = match_saved_peer(&saved, &lan, &ble, app.config()) {
                             match app.connect(peer).await {
-                                Ok(_) => emit(&app),
+                                Ok(_) => emit(&app).await,
                                 Err(err) => {
                                     let msg = app.config().language.format(
                                         "app.toast.reconnectFailed",
@@ -623,14 +646,14 @@ pub async fn run_actor(
                         Err(err) => {
                             let _ = signals
                                 .try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
-                            emit(&app);
+                            emit(&app).await;
                         }
                     },
                     UiCommand::Disconnect(session_id) => {
                         if let Err(err) = app.disconnect(&session_id).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::FetchApps(session_id) => {
                         match app.fetch_apps(&session_id).await {
@@ -708,12 +731,12 @@ pub async fn run_actor(
                         } else {
                             let msg = app.config().language.text("app.toast.sentToPhone").to_owned();
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
-                            emit(&app);
+                            emit(&app).await;
                         }
                     }
                     UiCommand::CancelTransfer { session_id, task_id } => {
                         app.cancel_transfer(&session_id, &task_id);
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::OpenReceivedDir => {
                         if let Ok(path) = app.config().received_path() {
@@ -753,7 +776,7 @@ pub async fn run_actor(
                         if let Err(err) = app.set_clipboard(&session_id, enabled).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::PublishClipboard { session_id, text } => {
                         let content = ClipboardContent {
@@ -804,7 +827,7 @@ pub async fn run_actor(
                         if let Err(err) = app.set_relay(&session_id, enabled).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::OpenRelay { session_id } => {
                         let title = app
@@ -843,13 +866,13 @@ pub async fn run_actor(
                         if let Err(err) = app.set_calling(&session_id, enabled).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::SetAudioHandoff { session_id, enabled } => {
                         if let Err(err) = app.set_audio_handoff(&session_id, enabled).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
-                        emit(&app);
+                        emit(&app).await;
                     }
                     UiCommand::ControlAudioHandoff { session_id, action } => {
                         if let Ok(conn) = app.connection(&session_id)
@@ -896,7 +919,7 @@ pub async fn run_actor(
                                 device_name,
                                 call: ctrl.current(),
                             });
-                            emit(&app);
+                            emit(&app).await;
                         }
                     }
                     UiCommand::SaveAppWindowSize { package, size } => {
@@ -904,7 +927,7 @@ pub async fn run_actor(
                         next.app_window_sizes
                             .insert(package, WindowSize::normalized(size.width, size.height));
                         if app.settings(next).await.is_ok() {
-                            emit(&app);
+                            emit(&app).await;
                         }
                     }
                     UiCommand::CheckUpdates => {
@@ -1070,11 +1093,14 @@ pub async fn run_actor(
                     let _ = signals.try_send(AppSignal::Toast(ToastKind::Success, msg));
                 }
 
-                emit(&app);
+                emit(&app).await;
             }
         }
     }
 
+    if let Err(err) = media_controls.sync(None).await {
+        tracing::warn!("system media controls shutdown failed: {err:#}");
+    }
     app.shutdown().await;
 }
 

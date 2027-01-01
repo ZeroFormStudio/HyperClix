@@ -32,6 +32,7 @@ pub mod window;
 
 pub(crate) mod audio;
 pub mod context_menu;
+pub(crate) mod media_controls;
 
 #[cfg(target_os = "linux")]
 #[path = "clipboard/linux.rs"]

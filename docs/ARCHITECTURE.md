@@ -115,6 +115,7 @@ crates/hyperclix-app/
     ├── media/              # [Media Layer] In-process WFD, FFmpeg decode, audio and camera
     │   ├── mod.rs          # Media session coordinator wiring Session streams <-> Player / Call / FrameSink
     │   ├── wfd/            # RTSP negotiation, RTP/MPEG-TS demux, camera TS/PES decryption, bounded queue
+    │   ├── handoff/        # Phone audio stream, decoder lifetime and playback gain
     │   ├── player/         # FFmpeg decode, VA-API + SW fallback, direct GPU frame output, 48 kHz audio
     │   └── call/           # Bidirectional 16 kHz PCM/MPEG-TS + AES-128-ECB call audio
     ├── sys/                # OS desktop & media backends (`linux.rs` verified, `windows.rs` active milestone)
@@ -124,6 +125,7 @@ crates/hyperclix-app/
     │   ├── clipboard/      # [App] Wayland wl-clipboard-rs (Linux) / Win32 clipboard + CF_HDROP (Windows)
     │   ├── notify/         # [App] zbus Notifications + FileManager1 (Linux) / WinRT Toast + Explorer (Windows)
     │   ├── audio/          # [Media] PipeWire 48k playback + 16k duplex (Linux) / WASAPI (Windows)
+    │   ├── media_controls/ # [App] MPRIS (Linux) / System Media Transport Controls (Windows)
     │   ├── hwaccel/        # [Media] VA-API (Linux) / D3D11VA (Windows)
     │   └── vcam/           # [Media] PipeWire Video/Source (Linux) / Win11 MFCreateVirtualCamera (Windows)
     └── ui/                 # [UI Layer] Pure-Rust GPUI views & native GPU viewer windows
@@ -179,6 +181,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 - **Media Hot Path (Zero IPC, Zero WebSocket)**: `media::wfd` writes compressed bytes straight into an in-process bounded queue read by `media::player` (FFmpeg VA-API/SW decode -> shared latest-frame buffer -> direct GPUI GPU texture rendering in `ui/viewer.rs`). Zero `DuplexStream`, zero local socket, zero localhost WebSocket, zero WebGL2.
 - **Input Hot Path (Zero RPC)**: GPUI viewer window mouse/touch/scroll/key/drag-drop events call the active `Session` directly in memory.
 - **Thread isolation** keeps GPUI on the main thread and Tokio on its worker pool. PipeWire and Windows COM media devices use dedicated native threads.
+- **Audio handoff** uses the same active session for the GPUI banner and system media controls. Both send commands through the application actor. Pausing keeps controls available. Ending the media stream clears the track and releases the system player even if the phone keeps its control connection open.
 - **Clipboard Echo Suppression (~30 LOC)**:
   1. OS fast-path: Linux Wayland attaches a fixed per-process random token in custom MIME `application/x-hyperclix-origin`.
   2. Clipboard-manager guard (survives KDE Klipper / CopyQ stripping custom MIME): store a single `last_remote_hash: [u8; 32]` (SHA-256 of canonical written payload) and skip matching local change events.
@@ -203,6 +206,7 @@ Each session owns one [HardwareService](../crates/hyperclix-core/src/features/ha
 | **Clipboard** | — | `wl-clipboard-rs` (pure Wayland) | Win32 `AddClipboardFormatListener` + `CF_HDROP` |
 | **Notify & Reveal File** | — | `zbus` Notifications + `FileManager1` | WinRT Toast + `SHOpenFolderAndSelectItems` |
 | **Audio (48k Play + 16k Duplex)** | — | `pipewire` (zero ALSA) | WASAPI (dedicated COM/MTA thread) |
+| **Phone media controls** | — | `zbus` MPRIS player with stream volume | WinRT SMTC on a dedicated MTA thread, stream volume in GPUI |
 | **Video HW Decode** | `ffmpeg-next` | VA-API (`/dev/dri/renderD*`) | D3D11VA |
 | **Virtual Camera** | — | `pipewire` `Video/Source` | Win11 `MFCreateVirtualCamera` |
 
