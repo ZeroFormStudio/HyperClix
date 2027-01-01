@@ -1,0 +1,98 @@
+name: hyperclix
+arch: ${PKG_ARCH}
+platform: linux
+version: ${PKG_VERSION}
+version_schema: semver
+release: "1"
+section: net
+priority: optional
+maintainer: HyperClix Maintainers <noreply@users.noreply.github.com>
+description: Native Linux desktop companion for phone screen mirroring and file sync
+homepage: https://github.com/ZeroFormStudio/HyperClix
+license: MIT
+
+rpm:
+  summary: Native Linux desktop companion for phone screen mirroring and file sync
+  compression: zstd
+
+archlinux:
+  packager: HyperClix Maintainers <noreply@users.noreply.github.com>
+
+contents:
+  - src: target/release/hyperclix-app
+    dst: /usr/bin/hyperclix
+    file_info:
+      mode: 0755
+  - src: target/release/hyperclix-p2pd
+    dst: /usr/libexec/hyperclix-p2pd
+    file_info:
+      mode: 0755
+  - src: packaging/p2pd/hyperclix-p2pd.service
+    dst: /usr/lib/systemd/system/hyperclix-p2pd.service
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/hyperclix-p2p.sysusers.conf
+    dst: /usr/lib/sysusers.d/hyperclix-p2p.conf
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/90-hyperclix-unmanaged.conf
+    dst: /usr/lib/NetworkManager/conf.d/90-hyperclix-unmanaged.conf
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/xyz.zeroform.HyperClix.P2P.conf
+    dst: /usr/share/dbus-1/system.d/xyz.zeroform.HyperClix.P2P.conf
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/xyz.zeroform.HyperClix.P2P.service
+    dst: /usr/share/dbus-1/system-services/xyz.zeroform.HyperClix.P2P.service
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/xyz.zeroform.hyperclix.policy
+    dst: /usr/share/polkit-1/actions/xyz.zeroform.hyperclix.policy
+    file_info:
+      mode: 0644
+  - src: packaging/p2pd/50-xyz.zeroform.hyperclix.rules
+    dst: /usr/share/polkit-1/rules.d/50-xyz.zeroform.hyperclix.rules
+    file_info:
+      mode: 0644
+  - src: crates/hyperclix-app/assets/icons/icon.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/io.hyperclix.App.svg
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.39)
+      - libpipewire-0.3-0 (>= 0.3.49)
+      - libxcb1
+      - libxkbcommon0
+      - libxkbcommon-x11-0
+      - libva2
+      - libva-drm2
+    recommends:
+      - wpasupplicant
+      - iw
+  rpm:
+    depends:
+      - libc.so.6(GLIBC_2.39)(64bit)
+      - libpipewire-0.3.so.0()(64bit)
+      - libxcb.so.1()(64bit)
+      - libxkbcommon.so.0()(64bit)
+      - libxkbcommon-x11.so.0()(64bit)
+      - libva.so.2()(64bit)
+      - libva-drm.so.2()(64bit)
+    recommends:
+      - wpa_supplicant
+      - iw
+  archlinux:
+    depends:
+      - glibc
+      - libpipewire
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - libva
+    recommends:
+      - "wpa_supplicant: Wi-Fi Direct peer-to-peer connection support"
+      - "iw: Wi-Fi Direct interface capability probing"

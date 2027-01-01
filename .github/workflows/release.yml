@@ -11,6 +11,7 @@ permissions:
 env:
   FFMPEG_VERSION: "7.1.1"
   FFMPEG_PREFIX: "/tmp/ffmpeg-static"
+  NFPM_VERSION: "2.49.2"
 
 jobs:
   build-linux:
@@ -21,10 +22,12 @@ jobs:
         include:
           - arch: x86_64
             deb_arch: amd64
+            nfpm_arch: x86_64
             runner: ubuntu-24.04
             extra_apt: nasm
           - arch: aarch64
             deb_arch: arm64
+            nfpm_arch: arm64
             runner: ubuntu-24.04-arm
             extra_apt: ""
     runs-on: ${{ matrix.runner }}
@@ -92,14 +95,20 @@ jobs:
             exit 1
           fi
 
-      - name: Package .deb and .tar.gz
+      - name: Install nFPM
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_Linux_${{ matrix.nfpm_arch }}.tar.gz" \
+            | sudo tar -xz -C /usr/local/bin nfpm
+          nfpm --version
+
+      - name: Package .deb, .rpm, .pkg.tar.zst, and .tar.gz
         run: |
           set -euo pipefail
           RAW_VER="${GITHUB_REF_NAME#v}"
           if [ -z "$RAW_VER" ] || [ "$RAW_VER" = "main" ]; then
             RAW_VER="$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)"
           fi
-          DEB_VER="${RAW_VER//-/\~}"
           mkdir -p dist
 
           STAGE="dist/hyperclix-${RAW_VER}-linux-${{ matrix.arch }}"
@@ -111,46 +120,13 @@ jobs:
           tar -C dist -czf "dist/hyperclix-${RAW_VER}-linux-${{ matrix.arch }}.tar.gz" "hyperclix-${RAW_VER}-linux-${{ matrix.arch }}"
           rm -rf "${STAGE}"
 
-          DEB="dist/deb"
-          mkdir -p "${DEB}/DEBIAN" \
-            "${DEB}/usr/bin" \
-            "${DEB}/usr/libexec" \
-            "${DEB}/usr/lib/systemd/system" \
-            "${DEB}/usr/lib/sysusers.d" \
-            "${DEB}/usr/lib/NetworkManager/conf.d" \
-            "${DEB}/usr/share/dbus-1/system.d" \
-            "${DEB}/usr/share/dbus-1/system-services" \
-            "${DEB}/usr/share/polkit-1/actions" \
-            "${DEB}/usr/share/polkit-1/rules.d" \
-            "${DEB}/usr/share/icons/hicolor/scalable/apps"
-          install -m 0755 target/release/hyperclix-app "${DEB}/usr/bin/hyperclix"
-          install -m 0755 target/release/hyperclix-p2pd "${DEB}/usr/libexec/hyperclix-p2pd"
-          install -m 0644 packaging/p2pd/hyperclix-p2pd.service "${DEB}/usr/lib/systemd/system/"
-          install -m 0644 packaging/p2pd/hyperclix-p2p.sysusers.conf "${DEB}/usr/lib/sysusers.d/hyperclix-p2p.conf"
-          install -m 0644 packaging/p2pd/90-hyperclix-unmanaged.conf "${DEB}/usr/lib/NetworkManager/conf.d/"
-          install -m 0644 packaging/p2pd/xyz.zeroform.HyperClix.P2P.conf "${DEB}/usr/share/dbus-1/system.d/"
-          install -m 0644 packaging/p2pd/xyz.zeroform.HyperClix.P2P.service "${DEB}/usr/share/dbus-1/system-services/"
-          install -m 0644 packaging/p2pd/xyz.zeroform.hyperclix.policy "${DEB}/usr/share/polkit-1/actions/"
-          install -m 0644 packaging/p2pd/50-xyz.zeroform.hyperclix.rules "${DEB}/usr/share/polkit-1/rules.d/"
-          install -m 0644 crates/hyperclix-app/assets/icons/icon.svg "${DEB}/usr/share/icons/hicolor/scalable/apps/io.hyperclix.App.svg"
+          export PKG_ARCH="${{ matrix.deb_arch }}"
+          export PKG_VERSION="${RAW_VER}"
+          nfpm package --config packaging/nfpm.yaml --packager deb --target dist/
+          nfpm package --config packaging/nfpm.yaml --packager rpm --target dist/
+          nfpm package --config packaging/nfpm.yaml --packager archlinux --target dist/
 
-          cat > "${DEB}/DEBIAN/control" <<EOF
-          Package: hyperclix
-          Version: ${DEB_VER}
-          Section: net
-          Priority: optional
-          Architecture: ${{ matrix.deb_arch }}
-          Maintainer: HyperClix Maintainers <noreply@users.noreply.github.com>
-          Depends: libc6 (>= 2.39), libpipewire-0.3-0 (>= 0.3.49), libxcb1, libxkbcommon0, libxkbcommon-x11-0, libva2, libva-drm2
-          Recommends: wpasupplicant, iw
-          Description: Native Linux desktop companion for phone screen mirroring and file sync
-           Single-process pure-Rust GPUI desktop application with statically linked minimal
-           LGPL FFmpeg decoding for Ubuntu 24.04+ and Deepin 25+.
-          EOF
-
-          dpkg-deb --build --root-owner-group "${DEB}" "dist/hyperclix_${DEB_VER}_${{ matrix.deb_arch }}.deb"
-          rm -rf "${DEB}"
-          (cd dist && sha256sum -- *.deb *.tar.gz > "SHA256SUMS.linux-${{ matrix.arch }}")
+          (cd dist && sha256sum -- *.deb *.rpm *.pkg.tar.zst *.tar.gz > "SHA256SUMS.linux-${{ matrix.arch }}")
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -422,7 +398,7 @@ jobs:
           set -euo pipefail
           cd release-assets
           rm -f SHA256SUMS SHA256SUMS.*
-          sha256sum -- *.deb *.tar.gz *.zip > SHA256SUMS
+          sha256sum -- *.deb *.rpm *.pkg.tar.zst *.tar.gz *.zip > SHA256SUMS
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
