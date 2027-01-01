@@ -1,5 +1,5 @@
 //! Wire primitives, SafetyData v1 crypto, and capability definitions for phone-to-PC audio handoff.
-use super::audio_control::{KvValue, decode_kv_fields};
+use super::audio_control::{KvValue, STATE_PAUSED, STATE_PLAYING, decode_kv_fields};
 use aes::{
     Aes128,
     cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit},
@@ -373,6 +373,26 @@ impl OpenTarget {
     }
 }
 
+fn json_number(value: &serde_json::Value) -> Option<u64> {
+    value.as_u64().or_else(|| value.as_str()?.parse().ok())
+}
+
+/// State snapshots use a scalar on the stream connection or JSON on the player connection.
+pub fn parse_playback_state(payload: &[u8]) -> Option<u8> {
+    let state = match payload {
+        [state] | [0, state] | [0, 0, 0, state] | [0, 0, 0, 0, state] => *state,
+        _ => {
+            let json: serde_json::Value =
+                serde_json::from_slice(trim_nul_and_space(payload)).ok()?;
+            let state = ["setState", "state", "mediaState", "playState"]
+                .iter()
+                .find_map(|key| json_number(&json[key]))?;
+            u8::try_from(state).ok()?
+        }
+    };
+    matches!(state, STATE_PLAYING | STATE_PAUSED).then_some(state)
+}
+
 /// Best-effort media metadata extracted from `0x0012` SetMediaInfo.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AudioMediaMetadata {
@@ -694,6 +714,17 @@ mod tests {
                 mirror_mode: 1,
             }
         );
+    }
+
+    #[test]
+    fn parses_player_state_without_treating_idle_as_pause() {
+        assert_eq!(parse_playback_state(&[0, 0, 0, 2]), Some(STATE_PLAYING));
+        assert_eq!(
+            parse_playback_state(br#"{"setState":"3"}"#),
+            Some(STATE_PAUSED)
+        );
+        assert_eq!(parse_playback_state(br#"{"state":0}"#), None);
+        assert_eq!(parse_playback_state(&[0xff, 3]), None);
     }
 
     #[test]

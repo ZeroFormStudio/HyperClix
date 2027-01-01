@@ -6,6 +6,7 @@ use crate::{
     transport::discovery,
 };
 use anyhow::{Context, Result, ensure};
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use hyperclix_proto::{
     messages::{
         audio_control::{
@@ -13,21 +14,24 @@ use hyperclix_proto::{
             CMD_GET_MEDIA_INFO, CMD_GET_MIRROR_MODE, CMD_GET_MIRROR_MODE_ACK, CMD_GET_STATE,
             CMD_GET_STATE_ACK, CMD_GET_VERSION, CMD_GET_VERSION_ACK, CMD_GET_VOLUME,
             CMD_GET_VOLUME_ACK, CMD_HEARTBEAT, CMD_HEARTBEAT_ACK, CMD_NOTIFY, CMD_OPEN,
-            CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK, CMD_RESUME, CMD_RESUME_ACK, CMD_SAFETY_AUTH,
-            CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK, CMD_SET_DEVICE_INFO,
-            CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO, CMD_SET_MEDIA_INFO_ACK,
-            CMD_SET_MEDIA_STATE, CMD_SET_MEDIA_STATE_ACK, CMD_SET_MIRROR_KEY,
-            CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE, CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION,
-            CMD_SET_POSITION_ACK, CMD_SET_VOLUME, CMD_SET_VOLUME_ACK, ControlFrame,
-            EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN, encode_device_info_ack,
-            encode_first_audio_pcm_notify, encode_frame, encode_kv_u8, encode_kv_u32,
+            CMD_OPEN_ACK, CMD_PAUSE, CMD_PAUSE_ACK, CMD_PLAYER_GET_STATE, CMD_PLAYER_GET_STATE_ACK,
+            CMD_PLAYER_SET_STATE, CMD_PLAYER_SET_STATE_ACK, CMD_RESUME, CMD_RESUME_ACK,
+            CMD_SAFETY_AUTH, CMD_SAFETY_AUTH_ACK, CMD_SAFETY_INFO, CMD_SAFETY_INFO_ACK,
+            CMD_SET_DEVICE_INFO, CMD_SET_DEVICE_INFO_ACK, CMD_SET_MEDIA_INFO,
+            CMD_SET_MEDIA_INFO_ACK, CMD_SET_MEDIA_STATE, CMD_SET_MEDIA_STATE_ACK,
+            CMD_SET_MIRROR_KEY, CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE,
+            CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION, CMD_SET_POSITION_ACK, CMD_SET_VOLUME,
+            CMD_SET_VOLUME_ACK, ControlFrame, EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN,
+            MOBILE_AUDIO_MODE, PlaybackAction, STATE_IDLE, STATE_PAUSED, STATE_PLAYING,
+            encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame, encode_kv_u8,
+            scalar_ack,
         },
         audio_handoff::{
             AudioDiscoveryIdentity, AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget,
             RECEIVER_VERSION, SafetyCipher, build_safety_selection_json, decode_safety_envelope,
             derive_control_auth_key, derive_receiver_device_id, encode_safety_auth_ack_json,
             encode_safety_auth_json, encode_safety_envelope, hmac_sha256_hex, is_safety_frame,
-            parse_safety_auth_ack, parse_safety_auth_msg,
+            parse_playback_state, parse_safety_auth_ack, parse_safety_auth_msg,
         },
     },
     service,
@@ -36,14 +40,14 @@ use rand::RngCore;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::{
-        Arc, Mutex as StdMutex, Weak,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::{Arc, Mutex as StdMutex, Weak},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    net::{
+        TcpStream,
+        tcp::{OwnedReadHalf, OwnedWriteHalf},
+    },
     sync::{broadcast, mpsc, oneshot, watch},
     task::JoinHandle,
 };
@@ -56,6 +60,16 @@ pub enum AudioHandoffPhase {
     Buffering,
     Playing,
     Paused,
+}
+
+impl AudioHandoffPhase {
+    fn wire_state(self) -> u8 {
+        match self {
+            Self::Standby | Self::Connected => STATE_IDLE,
+            Self::Buffering | Self::Playing => STATE_PLAYING,
+            Self::Paused => STATE_PAUSED,
+        }
+    }
 }
 
 /// Live UI-facing audio handoff status snapshot (zero DTO mirror).
@@ -259,7 +273,7 @@ struct ControllerInner {
     device_id: String,
     state: watch::Sender<Option<AudioHandoffSnapshot>>,
     media_tx: Option<mpsc::Sender<AudioHandoffRequest>>,
-    volume: AtomicU32,
+    controls: StdMutex<Option<mpsc::Sender<PlaybackAction>>>,
     mdns_stop: watch::Sender<bool>,
     prefetched_key: StdMutex<Option<MirrorKey>>,
     _registration: StdMutex<Option<RegistrationGuard>>,
@@ -316,7 +330,7 @@ impl AudioHandoffController {
             device_id,
             state,
             media_tx,
-            volume: AtomicU32::new(initial.volume),
+            controls: StdMutex::new(None),
             mdns_stop,
             prefetched_key: StdMutex::new(None),
             _registration: StdMutex::new(Some(registration)),
@@ -379,27 +393,21 @@ impl AudioHandoffController {
         self.inner.state.borrow().clone()
     }
 
-    /// Adjust local receiver playback volume (0..=100).
-    pub fn set_volume(&self, percent: u32) {
-        let clamped = percent.min(100);
-        self.inner.volume.store(clamped, Ordering::Release);
-        if let Some(tx) = &self.inner.media_tx {
-            let _ = tx.try_send(AudioHandoffRequest::SetVolume(clamped));
-        }
-        update_snapshot(&self.inner, |snap| {
-            snap.volume = clamped;
-        });
+    /// Queue a receiver notification on the connection that opened the stream.
+    pub fn control(&self, action: PlaybackAction) -> Result<()> {
+        self.inner
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .context("no active audio handoff stream")?
+            .try_send(action)
+            .context("queue audio handoff control")
     }
 
     /// Stop the current audio playback stream while keeping the receiver listening.
     pub fn stop_playback(&self) {
-        if let Some(tx) = &self.inner.media_tx {
-            let _ = tx.try_send(AudioHandoffRequest::Stop);
-        }
-        update_snapshot(&self.inner, |snap| {
-            snap.phase = AudioHandoffPhase::Standby;
-            snap.position_ms = 0;
-        });
+        self.inner.stop_playback();
     }
 
     pub async fn stop(&self) {
@@ -433,6 +441,57 @@ impl AudioHandoffController {
             .update_summary(|s| s.audio_handoff_enabled = false);
         let (app, name) = service::parts(service::SMARTPLAY);
         let _ = self.inner.session.set_service(app, name, None).await;
+    }
+}
+
+impl ControllerInner {
+    fn phase(&self) -> AudioHandoffPhase {
+        self.state
+            .borrow()
+            .as_ref()
+            .map_or(AudioHandoffPhase::Standby, |s| s.phase)
+    }
+
+    fn volume(&self) -> u32 {
+        self.state.borrow().as_ref().map_or(0, |s| s.volume)
+    }
+
+    fn stop_playback(&self) {
+        self.controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = &self.media_tx {
+            let _ = tx.try_send(AudioHandoffRequest::Stop);
+        }
+        update_snapshot(self, |snap| {
+            snap.phase = AudioHandoffPhase::Standby;
+            snap.position_ms = 0;
+            snap.metadata = AudioMediaMetadata::default();
+        });
+    }
+
+    async fn set_volume(&self, volume: u32) {
+        if let Some(tx) = &self.media_tx {
+            let _ = tx.send(AudioHandoffRequest::SetVolume(volume)).await;
+        }
+        update_snapshot(self, |snap| snap.volume = volume);
+    }
+
+    async fn set_paused(&self, paused: bool) {
+        let phase = if paused {
+            AudioHandoffPhase::Paused
+        } else {
+            AudioHandoffPhase::Playing
+        };
+        let current = self.phase();
+        if current.wire_state() == STATE_IDLE || current == phase {
+            return;
+        }
+        if let Some(tx) = &self.media_tx {
+            let _ = tx.send(AudioHandoffRequest::SetPaused(paused)).await;
+        }
+        update_snapshot(self, |snap| snap.phase = phase);
     }
 }
 
@@ -488,44 +547,55 @@ async fn accept_smartplay_channels(session: Session, weak: Weak<ControllerInner>
 }
 
 async fn run_control_dispatch(
-    mut rx: mpsc::Receiver<(TcpStream, SocketAddr)>,
+    mut rx: mpsc::Receiver<IncomingControl>,
     local_ip: Ipv4Addr,
     bind_target: NetBindTarget,
     weak: Weak<ControllerInner>,
 ) {
-    let mut active: Option<JoinHandle<()>> = None;
-    while let Some((socket, peer_addr)) = rx.recv().await {
-        if let Some(prev) = active.take() {
-            prev.abort();
-            let _ = prev.await;
-        }
+    // A phone may use a separate connection for track updates. Only OPEN takes
+    // ownership of playback. Dropping the dispatcher closes all its connections.
+    let mut connections = FuturesUnordered::new();
+    loop {
+        let (socket, peer_addr) = tokio::select! {
+            next = rx.recv() => match next {
+                Some(next) => next,
+                None => break,
+            },
+            Some(()) = connections.next() => continue,
+        };
         let Some(inner) = weak.upgrade() else {
             break;
         };
-        let target = bind_target.clone();
-        active = Some(tokio::spawn(async move {
-            if let Err(err) =
-                serve_control_connection(socket, peer_addr, local_ip, target, Arc::clone(&inner))
-                    .await
-            {
+        let (IpAddr::V4(peer_ip), Ok(local_addr)) = (peer_addr.ip(), socket.local_addr()) else {
+            continue;
+        };
+        let _ = socket.set_nodelay(true);
+        let (reader, writer) = socket.into_split();
+        let mut ctrl = ControlSession::new(
+            writer,
+            local_ip,
+            local_addr.port(),
+            peer_ip,
+            peer_addr.port(),
+            bind_target.clone(),
+        );
+        connections.push(async move {
+            tracing::info!(%peer_addr, local_port = local_addr.port(), "audio handoff control connected");
+            if inner.phase() == AudioHandoffPhase::Standby {
+                update_snapshot(&inner, |snap| snap.phase = AudioHandoffPhase::Connected);
+            }
+            if let Err(err) = serve_control_connection(&mut ctrl, reader, &inner).await {
                 tracing::info!(%peer_addr, "audio handoff control session ended: {err:#}");
             }
-            if let Some(tx) = &inner.media_tx {
-                let _ = tx.send(AudioHandoffRequest::Stop).await;
+            if ctrl.is_active() {
+                inner.stop_playback();
             }
-            update_snapshot(&inner, |snap| {
-                snap.phase = AudioHandoffPhase::Standby;
-                snap.position_ms = 0;
-            });
-        }));
-    }
-    if let Some(prev) = active {
-        prev.abort();
+        });
     }
 }
 
 struct ControlSession {
-    socket: TcpStream,
+    writer: OwnedWriteHalf,
     local_ip: Ipv4Addr,
     bind_target: NetBindTarget,
     auth_key: Zeroizing<String>,
@@ -536,12 +606,12 @@ struct ControlSession {
     pending_auth_ack: Option<(String, u16)>,
     notify_seq: u16,
     mirror_key: Option<MirrorKey>,
-    play_state: u8,
+    controls: Option<mpsc::Receiver<PlaybackAction>>,
 }
 
 impl ControlSession {
     fn new(
-        socket: TcpStream,
+        writer: OwnedWriteHalf,
         local_ip: Ipv4Addr,
         local_port: u16,
         peer_ip: Ipv4Addr,
@@ -552,7 +622,7 @@ impl ControlSession {
         let mut rnd = [0u8; 16];
         rand::thread_rng().fill_bytes(&mut rnd);
         Self {
-            socket,
+            writer,
             local_ip,
             bind_target,
             auth_key,
@@ -563,14 +633,12 @@ impl ControlSession {
             pending_auth_ack: None,
             notify_seq: 8,
             mirror_key: None,
-            play_state: 0,
+            controls: None,
         }
     }
 
-    fn next_notify_seq(&mut self) -> u16 {
-        let seq = self.notify_seq;
-        self.notify_seq = self.notify_seq.wrapping_add(1).max(8);
-        seq
+    fn is_active(&self) -> bool {
+        self.controls.as_ref().is_some_and(|rx| !rx.is_closed())
     }
 
     fn init_ciphers(&mut self) {
@@ -583,7 +651,7 @@ impl ControlSession {
 
     async fn send_plain(&mut self, cmd: u16, seq: u16, payload: &[u8]) -> Result<()> {
         let wire = encode_frame(cmd, seq, payload);
-        self.socket.write_all(&wire).await?;
+        self.writer.write_all(&wire).await?;
         Ok(())
     }
 
@@ -604,21 +672,29 @@ impl ControlSession {
         }
     }
 
-    async fn send_empty_media_info(&mut self) -> Result<()> {
-        let seq = self.next_notify_seq();
-        self.send_auto(CMD_NOTIFY, seq, &EMPTY_MEDIA_INFO_EX_NOTIFY)
-            .await
+    async fn notify(&mut self, body: &[u8]) -> Result<()> {
+        let seq = self.notify_seq;
+        self.notify_seq = self.notify_seq.wrapping_add(1).max(8);
+        self.send_auto(CMD_NOTIFY, seq, body).await
     }
 
-    async fn send_state_notify(&mut self, state: u8) -> Result<()> {
-        self.play_state = state;
-        let seq = self.next_notify_seq();
-        let body = encode_kv_u8("state", state);
-        self.send_auto(CMD_NOTIFY, seq, &body).await
+    async fn send_control(
+        &mut self,
+        inner: &ControllerInner,
+        action: PlaybackAction,
+    ) -> Result<()> {
+        self.notify(&action.notification_payload()).await?;
+        match action {
+            PlaybackAction::Volume(percent) => inner.set_volume(percent.min(100)).await,
+            PlaybackAction::Pause => inner.set_paused(true).await,
+            PlaybackAction::Resume => inner.set_paused(false).await,
+            PlaybackAction::Previous | PlaybackAction::Next | PlaybackAction::Seek(_) => {}
+        }
+        Ok(())
     }
 }
 
-async fn read_control_frame(socket: &mut TcpStream) -> Result<Option<ControlFrame>> {
+async fn read_control_frame(socket: &mut (impl AsyncRead + Unpin)) -> Result<Option<ControlFrame>> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     match socket.read_exact(&mut header).await {
         Ok(_) => {}
@@ -647,30 +723,10 @@ async fn read_control_frame(socket: &mut TcpStream) -> Result<Option<ControlFram
 }
 
 async fn serve_control_connection(
-    socket: TcpStream,
-    peer_addr: SocketAddr,
-    local_ip: Ipv4Addr,
-    bind_target: NetBindTarget,
-    inner: Arc<ControllerInner>,
+    ctrl: &mut ControlSession,
+    mut reader: OwnedReadHalf,
+    inner: &ControllerInner,
 ) -> Result<()> {
-    let _ = socket.set_nodelay(true);
-    let local_addr = socket.local_addr()?;
-    let IpAddr::V4(peer_ip) = peer_addr.ip() else {
-        return Ok(());
-    };
-    let mut ctrl = ControlSession::new(
-        socket,
-        local_ip,
-        local_addr.port(),
-        peer_ip,
-        peer_addr.port(),
-        bind_target,
-    );
-    tracing::info!(%peer_addr, local_port = local_addr.port(), "audio handoff control connected");
-    update_snapshot(&inner, |snap| {
-        snap.phase = AudioHandoffPhase::Connected;
-    });
-
     // Step 0: send 14-digit receiver device ID immediately after accept.
     ctrl.send_plain(CMD_DEVICE_ID, 4, inner.device_id.as_bytes())
         .await?;
@@ -678,24 +734,28 @@ async fn serve_control_connection(
     let mut first_pcm_rx: Option<oneshot::Receiver<u32>> = None;
 
     loop {
-        let maybe_frame = tokio::select! {
-            biased;
-            res = async { first_pcm_rx.as_mut().unwrap().await }, if first_pcm_rx.is_some() => {
-                first_pcm_rx = None;
-                if let Ok(buffer_us) = res {
-                    let seq = ctrl.next_notify_seq();
-                    let body = encode_first_audio_pcm_notify(buffer_us);
-                    ctrl.send_auto(CMD_NOTIFY, seq, &body).await?;
-                    ctrl.send_empty_media_info().await?;
-                    ctrl.send_state_notify(3).await?;
-                    update_snapshot(&inner, |snap| {
-                        snap.phase = AudioHandoffPhase::Playing;
-                    });
-                    tracing::info!(buffer_us, "audio handoff first PCM reported");
+        // Keep read_exact alive across outgoing notifications, even mid-header or mid-payload.
+        let mut read = std::pin::pin!(read_control_frame(&mut reader));
+        let maybe_frame = loop {
+            tokio::select! {
+                action = async { ctrl.controls.as_mut().unwrap().recv().await }, if ctrl.controls.is_some() => {
+                    let Some(action) = action else { return Ok(()) };
+                    ctrl.send_control(inner, action).await?;
                 }
-                continue;
+                res = async { first_pcm_rx.as_mut().unwrap().await }, if first_pcm_rx.is_some() => {
+                    first_pcm_rx = None;
+                    if let Ok(buffer_us) = res && ctrl.is_active() {
+                        ctrl.notify(&encode_first_audio_pcm_notify(buffer_us)).await?;
+                        ctrl.notify(&EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+                        if inner.phase() == AudioHandoffPhase::Buffering {
+                            update_snapshot(inner, |snap| snap.phase = AudioHandoffPhase::Playing);
+                        }
+                        ctrl.notify(&encode_kv_u8("state", inner.phase().wire_state())).await?;
+                        tracing::info!(buffer_us, "audio handoff first PCM reported");
+                    }
+                }
+                frame = &mut read => break frame?,
             }
-            frame = read_control_frame(&mut ctrl.socket) => frame?,
         };
         let Some(frame) = maybe_frame else {
             break;
@@ -713,8 +773,8 @@ async fn serve_control_connection(
         };
 
         handle_command(
-            &mut ctrl,
-            &inner,
+            ctrl,
+            inner,
             frame.command,
             frame.sequence,
             &payload,
@@ -745,7 +805,7 @@ async fn handle_command(
                 .await?;
             ctrl.send_plain(CMD_NOTIFY, 6, &EMPTY_MEDIA_INFO_EX_NOTIFY)
                 .await?;
-            ctrl.send_plain(CMD_NOTIFY, 7, &encode_kv_u8("state", 0))
+            ctrl.send_plain(CMD_NOTIFY, 7, &encode_kv_u8("state", STATE_IDLE))
                 .await?;
         }
         CMD_SAFETY_INFO => {
@@ -784,7 +844,7 @@ async fn handle_command(
                     .await?;
             }
             ctrl.encrypted = true;
-            ctrl.send_empty_media_info().await?;
+            ctrl.notify(&EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
             tracing::info!("audio handoff mutual SafetyAuth complete");
         }
         CMD_GET_DEVICE_INFO => {
@@ -796,21 +856,24 @@ async fn handle_command(
             ctrl.send_auto(CMD_SET_DEVICE_INFO_ACK, seq, &[]).await?;
         }
         CMD_GET_MIRROR_MODE => {
-            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &[0, 0, 0, 0, 2])
+            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &scalar_ack(MOBILE_AUDIO_MODE))
                 .await?;
         }
         CMD_GET_VOLUME => {
-            let vol = inner.volume.load(Ordering::Acquire);
-            let mut body = [0u8; 5];
-            body[1..5].copy_from_slice(&vol.to_be_bytes());
-            ctrl.send_auto(CMD_GET_VOLUME_ACK, seq, &body).await?;
+            ctrl.send_auto(CMD_GET_VOLUME_ACK, seq, &scalar_ack(inner.volume()))
+                .await?;
         }
         CMD_GET_MEDIA_INFO => {
-            ctrl.send_empty_media_info().await?;
+            ctrl.notify(&EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
         }
-        CMD_GET_STATE => {
-            ctrl.send_auto(CMD_GET_STATE_ACK, seq, &[0, ctrl.play_state])
-                .await?;
+        CMD_GET_STATE | CMD_PLAYER_GET_STATE => {
+            let ack = if cmd == CMD_GET_STATE {
+                CMD_GET_STATE_ACK
+            } else {
+                CMD_PLAYER_GET_STATE_ACK
+            };
+            let state = inner.phase().wire_state();
+            ctrl.send_auto(ack, seq, &scalar_ack(state.into())).await?;
         }
         CMD_HEARTBEAT => {
             ctrl.send_auto(CMD_HEARTBEAT_ACK, seq, &[]).await?;
@@ -821,7 +884,7 @@ async fn handle_command(
         CMD_SET_MIRROR_KEY => {
             match MirrorKey::parse(payload) {
                 Ok(key) => {
-                    if ctrl.play_state > 0
+                    if ctrl.is_active()
                         && let Ok(stream_key) = key.stream_key_bytes()
                         && let Some(tx) = &inner.media_tx
                     {
@@ -838,8 +901,10 @@ async fn handle_command(
         CMD_OPEN => {
             let target = OpenTarget::parse(payload)?;
             ctrl.send_auto(CMD_OPEN_ACK, seq, &[0, 0, 0, 0, 0]).await?;
-            ctrl.send_empty_media_info().await?;
-            ctrl.play_state = 1;
+            ctrl.notify(&EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+            let (tx, rx) = mpsc::channel(16);
+            *inner.controls.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
+            ctrl.controls = Some(rx);
 
             let key = ctrl.mirror_key.clone().or_else(|| {
                 inner
@@ -866,7 +931,7 @@ async fn handle_command(
                         stream_key,
                         rtsp_auth_key,
                         fallback_auth_key: ctrl.auth_key.clone(),
-                        volume: inner.volume.load(Ordering::Acquire),
+                        volume: inner.volume(),
                         first_pcm_tx: pcm_tx,
                     })
                     .await;
@@ -881,45 +946,23 @@ async fn handle_command(
                 "audio handoff stream opening"
             );
         }
-        CMD_PAUSE => {
-            ctrl.send_auto(CMD_PAUSE_ACK, seq, &[]).await?;
-            if let Some(tx) = &inner.media_tx {
-                let _ = tx.send(AudioHandoffRequest::SetPaused(true)).await;
-            }
-            ctrl.send_state_notify(2).await?;
-            update_snapshot(inner, |snap| {
-                snap.phase = AudioHandoffPhase::Paused;
-            });
-        }
-        CMD_RESUME => {
-            ctrl.send_auto(CMD_RESUME_ACK, seq, &[]).await?;
-            if let Some(tx) = &inner.media_tx {
-                let _ = tx.send(AudioHandoffRequest::SetPaused(false)).await;
-            }
-            ctrl.send_state_notify(3).await?;
-            update_snapshot(inner, |snap| {
-                snap.phase = AudioHandoffPhase::Playing;
-            });
+        CMD_PAUSE | CMD_RESUME => {
+            let paused = cmd == CMD_PAUSE;
+            let ack = if paused {
+                CMD_PAUSE_ACK
+            } else {
+                CMD_RESUME_ACK
+            };
+            ctrl.send_auto(ack, seq, &[]).await?;
+            inner.set_paused(paused).await;
+            ctrl.notify(&encode_kv_u8("state", inner.phase().wire_state()))
+                .await?;
         }
         CMD_SET_VOLUME => {
-            if payload.len() >= 4 {
-                let vol =
-                    u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]).min(100);
-                inner.volume.store(vol, Ordering::Release);
-                let mut body = [0u8; 5];
-                body[1..5].copy_from_slice(&vol.to_be_bytes());
-                ctrl.send_auto(CMD_SET_VOLUME_ACK, seq, &body).await?;
-                let nseq = ctrl.next_notify_seq();
-                ctrl.send_auto(CMD_NOTIFY, nseq, &encode_kv_u32("volume", vol))
+            ctrl.send_auto(CMD_SET_VOLUME_ACK, seq, &[]).await?;
+            if let Some(bytes) = payload.first_chunk() {
+                ctrl.send_control(inner, PlaybackAction::Volume(u32::from_be_bytes(*bytes)))
                     .await?;
-                if let Some(tx) = &inner.media_tx {
-                    let _ = tx.send(AudioHandoffRequest::SetVolume(vol)).await;
-                }
-                update_snapshot(inner, |snap| {
-                    snap.volume = vol;
-                });
-            } else {
-                ctrl.send_auto(CMD_SET_VOLUME_ACK, seq, &[0]).await?;
             }
         }
         CMD_SET_MEDIA_INFO => {
@@ -940,8 +983,16 @@ async fn handle_command(
             }
             ctrl.send_auto(CMD_SET_POSITION_ACK, seq, &[]).await?;
         }
-        CMD_SET_MEDIA_STATE => {
-            ctrl.send_auto(CMD_SET_MEDIA_STATE_ACK, seq, &[]).await?;
+        CMD_SET_MEDIA_STATE | CMD_PLAYER_SET_STATE => {
+            let ack = if cmd == CMD_SET_MEDIA_STATE {
+                CMD_SET_MEDIA_STATE_ACK
+            } else {
+                CMD_PLAYER_SET_STATE_ACK
+            };
+            ctrl.send_auto(ack, seq, &[]).await?;
+            if let Some(state) = parse_playback_state(payload) {
+                inner.set_paused(state == STATE_PAUSED).await;
+            }
         }
         CMD_NOTIFY => {
             tracing::debug!(seq, len = payload.len(), "peer audio NOTIFY received");
@@ -964,11 +1015,10 @@ async fn handle_command(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperclix_proto::messages::audio_control;
     use std::time::Duration;
 
     #[tokio::test]
-    async fn full_control_handshake_and_open_dispatches_media_start() -> Result<()> {
+    async fn encrypted_handoff_exchanges_playback_controls_and_volume() -> Result<()> {
         let (session, _peer) = crate::session::tests::ready_lan_pair().await;
         let hub = AudioHandoffHub::with_port(0);
         let (media_tx, mut media_rx) = mpsc::channel(8);
@@ -1067,34 +1117,43 @@ mod tests {
             parse_safety_auth_ack(recv_ack_json)?,
             hmac_sha256_hex(auth_key.as_bytes(), phone_auth_msg.as_bytes())
         );
-        let empty_mi = read_control_frame(&mut phone).await?.unwrap();
-        assert_eq!(empty_mi.command, CMD_NOTIFY);
-        assert_eq!(
-            phone_rx.decrypt(&empty_mi.payload)?,
-            EMPTY_MEDIA_INFO_EX_NOTIFY
-        );
+        let (mut incoming, mut phone) = phone.into_split();
+        let mut expect = async |command: u16, seq: u16, body: &[u8]| -> Result<()> {
+            let frame =
+                tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut incoming))
+                    .await??
+                    .context("receiver closed control channel")?;
+            assert_eq!((frame.command, frame.sequence), (command, seq));
+            assert_eq!(phone_rx.decrypt(&frame.payload)?, body);
+            Ok(())
+        };
+        expect(CMD_NOTIFY, 8, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        assert!(controller.control(PlaybackAction::Next).is_err());
+        phone
+            .write_all(&encode_frame(
+                CMD_GET_MIRROR_MODE,
+                11,
+                &phone_tx.encrypt(&[]),
+            ))
+            .await?;
+        expect(CMD_GET_MIRROR_MODE_ACK, 11, &[0, 0, 0, 0, 1]).await?;
 
         // 6: SetMirrorKey + Open -> media layer receives AudioHandoffRequest::Start
         let mk = br#"{"wlan0ip":"127.0.0.1","authKey":"1111222233334444","streamKey":"aaaabbbbccccdddd","streamIV":"0000111122223333"}"#;
         phone
-            .write_all(&encode_frame(CMD_SET_MIRROR_KEY, 11, &phone_tx.encrypt(mk)))
+            .write_all(&encode_frame(CMD_SET_MIRROR_KEY, 12, &phone_tx.encrypt(mk)))
             .await?;
-        let mk_ack = read_control_frame(&mut phone).await?.unwrap();
-        assert_eq!(mk_ack.command, CMD_SET_MIRROR_KEY_ACK);
-        let _ = phone_rx.decrypt(&mk_ack.payload)?;
+        expect(CMD_SET_MIRROR_KEY_ACK, 12, &[0]).await?;
 
         phone
             .write_all(&encode_frame(
                 CMD_OPEN,
-                12,
+                13,
                 &phone_tx.encrypt(b"wfd://127.0.0.1:7236?mirrorMode=1\0"),
             ))
             .await?;
-        let open_ack = read_control_frame(&mut phone).await?.unwrap();
-        assert_eq!(open_ack.command, CMD_OPEN_ACK);
-        let _ = phone_rx.decrypt(&open_ack.payload)?;
-        let post_open_mi = read_control_frame(&mut phone).await?.unwrap();
-        let _ = phone_rx.decrypt(&post_open_mi.payload)?;
+        expect(CMD_OPEN_ACK, 13, &[0; 5]).await?;
+        expect(CMD_NOTIFY, 9, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
 
         let req = tokio::time::timeout(Duration::from_secs(2), media_rx.recv())
             .await?
@@ -1115,26 +1174,65 @@ mod tests {
         assert_eq!(stream_key.as_deref(), Some(b"aaaabbbbccccdddd"));
         assert_eq!(&*rtsp_auth_key, "1111222233334444");
 
-        // Trigger first PCM callback -> receiver sends first-audiopcm + mediaInfoEx + state=3.
+        // First PCM, receiver controls and volume echoes share one notification sequence.
         let _ = first_pcm_tx.send(31_750);
-        let mut saw_first_pcm = false;
-        for _ in 0..3 {
-            let f = read_control_frame(&mut phone).await?.unwrap();
-            assert_eq!(f.command, CMD_NOTIFY);
-            let p = phone_rx.decrypt(&f.payload)?;
-            if audio_control::decode_kv_fields(&p)
-                .iter()
-                .any(|(k, v)| *k == "first-audiopcm" && *v == audio_control::KvValue::U32(31_750))
-            {
-                saw_first_pcm = true;
-            }
-        }
-        assert!(saw_first_pcm);
+        expect(CMD_NOTIFY, 10, &encode_first_audio_pcm_notify(31_750)).await?;
+        expect(CMD_NOTIFY, 11, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        expect(CMD_NOTIFY, 12, b"\x05state\x03\x02").await?;
         assert_eq!(
             controller.current().unwrap().phase,
             AudioHandoffPhase::Playing
         );
 
+        // Interleave a local action with a partially received encrypted query.
+        let query = encode_frame(CMD_GET_VOLUME, 14, &phone_tx.encrypt(&[]));
+        phone.write_all(&query[..FRAME_HEADER_LEN + 1]).await?;
+        tokio::task::yield_now().await;
+        controller.control(PlaybackAction::Volume(42))?;
+        expect(CMD_NOTIFY, 13, b"\x06volume\x07\0\0\0\x2a").await?;
+        assert!(matches!(
+            media_rx.try_recv(),
+            Ok(AudioHandoffRequest::SetVolume(42))
+        ));
+        phone.write_all(&query[FRAME_HEADER_LEN + 1..]).await?;
+        expect(CMD_GET_VOLUME_ACK, 14, &[0, 0, 0, 0, 42]).await?;
+
+        phone
+            .write_all(&encode_frame(
+                CMD_SET_VOLUME,
+                15,
+                &phone_tx.encrypt(&65u32.to_be_bytes()),
+            ))
+            .await?;
+        expect(CMD_SET_VOLUME_ACK, 15, &[]).await?;
+        expect(CMD_NOTIFY, 14, b"\x06volume\x07\0\0\0\x41").await?;
+        assert!(matches!(
+            media_rx.try_recv(),
+            Ok(AudioHandoffRequest::SetVolume(65))
+        ));
+        assert_eq!(controller.current().unwrap().volume, 65);
+
+        for (seq, action) in [
+            (15, PlaybackAction::Previous),
+            (16, PlaybackAction::Next),
+            (17, PlaybackAction::Pause),
+            (18, PlaybackAction::Resume),
+        ] {
+            controller.control(action)?;
+            expect(CMD_NOTIFY, seq, &action.notification_payload()).await?;
+            if matches!(action, PlaybackAction::Pause | PlaybackAction::Resume) {
+                let paused = action == PlaybackAction::Pause;
+                assert!(
+                    matches!(media_rx.try_recv(), Ok(AudioHandoffRequest::SetPaused(p)) if p == paused)
+                );
+                assert_eq!(
+                    controller.current().unwrap().phase == AudioHandoffPhase::Paused,
+                    paused
+                );
+            }
+        }
+        controller.stop_playback();
+        assert!(controller.control(PlaybackAction::Pause).is_err());
         controller.stop().await;
         session.close().await
     }

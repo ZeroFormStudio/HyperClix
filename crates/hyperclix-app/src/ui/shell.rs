@@ -27,6 +27,7 @@ use gpui_component::{
 };
 use gpui_kit_assets::IconName;
 use hyperclix_core::{AudioHandoffPhase, CallPhase};
+use hyperclix_proto::messages::audio_control::PlaybackAction;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
@@ -368,9 +369,29 @@ impl MainShell {
         };
 
         let vol = handoff.volume;
-        let sid_down = sid.clone();
-        let sid_up = sid.clone();
-        let sid_stop = sid;
+        let control = |key: &'static str, icon: IconName, action: PlaybackAction| {
+            let session_id = sid.clone();
+            Button::new(key)
+                .icon(icon)
+                .tooltip(lang.text(key).to_owned())
+                .outline()
+                .small()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.store.read(cx).send(UiCommand::ControlAudioHandoff {
+                        session_id: session_id.clone(),
+                        action,
+                    });
+                }))
+        };
+        let toggle = if handoff.phase == AudioHandoffPhase::Paused {
+            control(
+                "audioHandoff.resume",
+                IconName::Play,
+                PlaybackAction::Resume,
+            )
+        } else {
+            control("audioHandoff.pause", IconName::Pause, PlaybackAction::Pause)
+        };
 
         Some(
             h_flex()
@@ -402,20 +423,25 @@ impl MainShell {
                 )
                 .child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap_1p5()
                         .items_center()
-                        .child(
-                            Button::new("banner-audio-vol-down")
-                                .label("-")
-                                .outline()
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.read(cx).send(UiCommand::SetAudioHandoffVolume {
-                                        session_id: sid_down.clone(),
-                                        volume: vol.saturating_sub(10),
-                                    });
-                                })),
-                        )
+                        .child(control(
+                            "audioHandoff.previous",
+                            IconName::SkipBack,
+                            PlaybackAction::Previous,
+                        ))
+                        .child(toggle)
+                        .child(control(
+                            "audioHandoff.next",
+                            IconName::SkipForward,
+                            PlaybackAction::Next,
+                        ))
+                        .child(control(
+                            "audioHandoff.volumeDown",
+                            IconName::Minus,
+                            PlaybackAction::Volume(vol.saturating_sub(10)),
+                        ))
                         .child(
                             div()
                                 .text_xs()
@@ -423,28 +449,21 @@ impl MainShell {
                                 .text_center()
                                 .child(format!("{vol}%")),
                         )
-                        .child(
-                            Button::new("banner-audio-vol-up")
-                                .label("+")
-                                .outline()
-                                .xsmall()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.read(cx).send(UiCommand::SetAudioHandoffVolume {
-                                        session_id: sid_up.clone(),
-                                        volume: (vol + 10).min(100),
-                                    });
-                                })),
-                        )
+                        .child(control(
+                            "audioHandoff.volumeUp",
+                            IconName::Plus,
+                            PlaybackAction::Volume((vol + 10).min(100)),
+                        ))
                         .child(
                             Button::new("banner-audio-stop")
                                 .label(lang.text("audioHandoff.stop").to_owned())
                                 .outline()
-                                .xsmall()
+                                .small()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.store
                                         .read(cx)
                                         .send(UiCommand::StopAudioHandoffPlayback {
-                                            session_id: sid_stop.clone(),
+                                            session_id: sid.clone(),
                                         });
                                 })),
                         ),

@@ -17,6 +17,7 @@ use hyperclix_core::{
     RelayApp, RelayContent, SessionState, SessionSummary, TransferDirection, TransferEvent, paths,
     transport::discovery,
 };
+use hyperclix_proto::messages::audio_control::PlaybackAction;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     sync::{Notify, mpsc},
@@ -244,9 +245,9 @@ pub enum UiCommand {
         session_id: String,
         enabled: bool,
     },
-    SetAudioHandoffVolume {
+    ControlAudioHandoff {
         session_id: String,
-        volume: u32,
+        action: PlaybackAction,
     },
     StopAudioHandoffPlayback {
         session_id: String,
@@ -850,12 +851,12 @@ pub async fn run_actor(
                         }
                         emit(&app);
                     }
-                    UiCommand::SetAudioHandoffVolume { session_id, volume } => {
+                    UiCommand::ControlAudioHandoff { session_id, action } => {
                         if let Ok(conn) = app.connection(&session_id)
                             && let Ok(ctrl) = conn.audio_handoff()
+                            && let Err(err) = ctrl.control(action)
                         {
-                            ctrl.set_volume(volume);
-                            emit(&app);
+                            tracing::warn!("audio handoff control failed: {err:#}");
                         }
                     }
                     UiCommand::StopAudioHandoffPlayback { session_id } => {
@@ -863,7 +864,6 @@ pub async fn run_actor(
                             && let Ok(ctrl) = conn.audio_handoff()
                         {
                             ctrl.stop_playback();
-                            emit(&app);
                         }
                     }
                     UiCommand::CallAction { session_id, action } => {

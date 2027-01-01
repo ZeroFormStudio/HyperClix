@@ -43,11 +43,20 @@ pub const CMD_SET_MEDIA_STATE: u16 = 0x005E;
 pub const CMD_SET_MEDIA_STATE_ACK: u16 = 0x005F;
 pub const CMD_SET_MIRROR_KEY: u16 = 0x006C;
 pub const CMD_SET_MIRROR_KEY_ACK: u16 = 0x006D;
+pub const CMD_PLAYER_SET_STATE: u16 = 0x0414;
+pub const CMD_PLAYER_SET_STATE_ACK: u16 = 0x0415;
+pub const CMD_PLAYER_GET_STATE: u16 = 0x0416;
+pub const CMD_PLAYER_GET_STATE_ACK: u16 = 0x0417;
 
 pub const CMD_SAFETY_INFO: u16 = 0x1400;
 pub const CMD_SAFETY_INFO_ACK: u16 = 0x1401;
 pub const CMD_SAFETY_AUTH: u16 = 0x1402;
 pub const CMD_SAFETY_AUTH_ACK: u16 = 0x1403;
+
+pub const MOBILE_AUDIO_MODE: u32 = 1;
+pub const STATE_IDLE: u8 = 0;
+pub const STATE_PLAYING: u8 = 2;
+pub const STATE_PAUSED: u8 = 3;
 
 // Key-value TLV value type tags.
 pub const KV_BOOL: u8 = 0x00;
@@ -232,6 +241,13 @@ pub fn encode_kv_u64(key: &str, value: u64) -> Vec<u8> {
     out
 }
 
+/// Successful scalar query replies carry one status byte and a big-endian value.
+pub fn scalar_ack(value: u32) -> [u8; 5] {
+    let mut body = [0; 5];
+    body[1..].copy_from_slice(&value.to_be_bytes());
+    body
+}
+
 /// Nested empty `mediaInfoEx` NOTIFY payload (29 bytes).
 pub const EMPTY_MEDIA_INFO_EX_NOTIFY: [u8; 29] = [
     0x0B,
@@ -271,7 +287,7 @@ pub fn encode_device_info_ack(device_id: &str, model: &str, rom_version: &str) -
         ("alonePlayCapacity", "0"),
         ("canAlonePlayCtrl", "0"),
         ("canHeadsetCtrl", "0"),
-        ("canRevCtrl", "0"),
+        ("canRevCtrl", "1"),
         ("channel", "0"),
         ("deviceId", device_id),
         ("deviceType", "3"),
@@ -305,32 +321,32 @@ pub enum PlaybackAction {
     Resume,
     Previous,
     Next,
+    Volume(u32),
     /// Raw position in the source's wire units.
     Seek(u64),
 }
 
 impl PlaybackAction {
-    /// Encode a logical frame before session protection. The sender must have
-    /// negotiated a controllable source before using these notifications.
-    pub fn encode_notification(self, sequence: u16) -> Vec<u8> {
+    /// Encode the NOTIFY body. The active connection owns sequencing and encryption.
+    pub fn notification_payload(self) -> Vec<u8> {
         let key = match self {
             Self::Pause => "key-pause",
             Self::Resume => "key-resume",
             Self::Previous => "key-prev",
             Self::Next => "key-next",
-            Self::Seek(_) => "key-seek",
+            Self::Seek(position) => return encode_kv_u64("key-seek", position),
+            Self::Volume(percent) => return encode_kv_u32("volume", percent.min(100)),
         };
-        let mut payload = Vec::with_capacity(2 + key.len() + 8);
+        let mut payload = Vec::with_capacity(key.len() + 3);
         payload.put_u8(key.len() as u8);
         payload.put_slice(key.as_bytes());
-        if let Self::Seek(position) = self {
-            payload.put_u8(KV_U64);
-            payload.put_u64(position);
-        } else {
-            payload.put_u8(KV_BOOL);
-            payload.put_u8(1);
-        }
-        encode_frame(CMD_NOTIFY, sequence, &payload)
+        payload.put_u8(KV_BOOL);
+        payload.put_u8(1);
+        payload
+    }
+
+    pub fn encode_notification(self, sequence: u16) -> Vec<u8> {
+        encode_frame(CMD_NOTIFY, sequence, &self.notification_payload())
     }
 }
 
@@ -360,6 +376,15 @@ mod tests {
             Seek(0x0102_0304_0506_0708).encode_notification(7),
             b"$\0\x22\0\x07\0\0\0\x12\x08key-seek\x09\x01\x02\x03\x04\x05\x06\x07\x08"
         );
+    }
+
+    #[test]
+    fn receiver_volume_uses_the_route_volume_notification() {
+        assert_eq!(
+            Volume(130).notification_payload(),
+            b"\x06volume\x07\0\0\0\x64"
+        );
+        assert_eq!(Volume(0).notification_payload(), b"\x06volume\x07\0\0\0\0");
     }
 
     #[test]
@@ -398,6 +423,7 @@ mod tests {
         let fields = decode_kv_fields(&dev[3..]);
         assert!(fields.contains(&("deviceId", KvValue::Str("01234567890123"))));
         assert!(fields.contains(&("deviceType", KvValue::Str("3"))));
+        assert!(fields.contains(&("canRevCtrl", KvValue::Str("1"))));
         assert!(fields.contains(&("support", KvValue::Str("audio"))));
     }
 }

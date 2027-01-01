@@ -401,5 +401,11 @@
   "audioHandoff.buffering": "Buffering Audio",
   "audioHandoff.playing": "Playing Audio",
   "audioHandoff.paused": "Audio Paused",
+  "audioHandoff.previous": "Previous track",
+  "audioHandoff.pause": "Pause",
+  "audioHandoff.resume": "Resume",
+  "audioHandoff.next": "Next track",
+  "audioHandoff.volumeDown": "Decrease volume by 10%",
+  "audioHandoff.volumeUp": "Increase volume by 10%",
   "audioHandoff.stop": "Stop"
 }

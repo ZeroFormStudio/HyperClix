@@ -401,5 +401,11 @@
   "audioHandoff.buffering": "音频缓冲中",
   "audioHandoff.playing": "正在播放音频",
   "audioHandoff.paused": "音频已暂停",
+  "audioHandoff.previous": "上一首",
+  "audioHandoff.pause": "暂停",
+  "audioHandoff.resume": "继续播放",
+  "audioHandoff.next": "下一首",
+  "audioHandoff.volumeDown": "降低音量 10%",
+  "audioHandoff.volumeUp": "提高音量 10%",
   "audioHandoff.stop": "停止"
 }
