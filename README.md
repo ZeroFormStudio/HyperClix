@@ -90,31 +90,53 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and module 
 ## Requirements
 
 - **Phone** — A Xiaomi / Redmi / POCO phone supporting **Xiaomi HyperConnect** (tested through HyperOS 3 / 4). Available features vary by model, OS version, and account region.
-- **Linux** — Wayland and PipeWire are recommended (Ubuntu 24.04+ / Deepin 25+ or newer distributions).
+- **Linux (`x86_64` / `aarch64`)** — Wayland and PipeWire are recommended (Ubuntu 24.04+ / Deepin 25+, Fedora / RHEL, Arch Linux, or newer distributions).
   - **Bluetooth discovery**: BlueZ (`bluetoothd`).
   - **Concurrent Wi-Fi Direct**: `iw`, `wpa_supplicant`, and the `hyperclix-p2pd` system service on a wireless adapter/driver supporting concurrent managed interfaces.
   - **Automatic clipboard sync**: A Wayland compositor with data-control support (`ext-data-control-v1` / `zwlr-data-control-v1`). On X11 or other unsupported desktops, manual text sending and copying from session history remain available.
   - **Hardware decoding (recommended)**: VA-API driver (`libva2`, `libva-drm2`, and Intel/AMD Mesa VA-API); falls back to CPU decoding automatically.
-- **Windows 10/11** — Uses built-in WinRT Bluetooth, WinRT Wi-Fi Direct, Win32 clipboard, and Direct3D 11 (`D3D11VA`). Wi-Fi Direct requires a compatible wireless adapter and driver (disable Windows Mobile Hotspot if active).
+- **Windows 10/11 (`x86_64` / `aarch64`)** — Uses built-in WinRT Bluetooth, WinRT Wi-Fi Direct, Win32 clipboard, and Direct3D 11 (`D3D11VA`). Wi-Fi Direct requires a compatible wireless adapter and driver (disable Windows Mobile Hotspot if active).
 
 ---
 
 ## Install and Run
 
-### Prebuilt Packages (Linux x86_64)
+### Prebuilt Packages
 
-Check [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases) for **v2** packages. The [release workflow](.github/workflows/release.yml) currently builds Linux `x86_64` `.deb` and `.tar.gz` bundles with minimal LGPL FFmpeg linked statically. Windows prebuilt installers are not yet published — build from source below.
+Check [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases) for **v2** packages. The [release workflow](.github/workflows/release.yml) builds native **`x86_64`** and **`aarch64`** artifacts for both Linux (static minimal LGPL FFmpeg) and Windows (shared LGPL FFmpeg):
 
-**Debian / Ubuntu 24.04+ / Deepin 25+ (`.deb`, recommended)**
+| OS | Architectures | Format | Target distributions / notes |
+| :--- | :--- | :--- | :--- |
+| **Linux** | `x86_64` (`amd64`), `aarch64` (`arm64`) | `.deb` | Debian / Ubuntu 24.04+ / Deepin 25+ |
+| **Linux** | `x86_64`, `aarch64` | `.rpm` | Fedora / RHEL / openSUSE (`dnf` / `zypper`) |
+| **Linux** | `x86_64`, `aarch64` | `.pkg.tar.zst` | Arch Linux / Manjaro / EndeavourOS / CachyOS (`pacman`) |
+| **Linux** | `x86_64`, `aarch64` | `.tar.gz` | Portable tarball (manual `hyperclix-p2pd` setup if needed) |
+| **Windows 10/11** | `x86_64`, `aarch64` | `.zip` | Portable bundle with `hyperclix.exe`, LGPL FFmpeg DLLs, and Explorer context menu package |
+
+All Linux system packages (`.deb`, `.rpm`, `.pkg.tar.zst`) install the desktop binary, icon, and `hyperclix-p2pd` systemd/D-Bus/Polkit/NetworkManager files automatically.
+
+**Debian / Ubuntu 24.04+ / Deepin 25+ (`.deb`)**
 
 ```sh
-sudo apt install ./hyperclix_*_amd64.deb
+sudo apt install ./hyperclix_*_amd64.deb   # or _arm64.deb
 hyperclix
 ```
 
-The `.deb` package installs the desktop binary, icon, and `hyperclix-p2pd` systemd/D-Bus/Polkit/NetworkManager files automatically.
+**Fedora / RHEL / openSUSE (`.rpm`)**
 
-**Portable tarball (`.tar.gz`)**
+```sh
+sudo dnf install ./hyperclix-*.x86_64.rpm   # or .aarch64.rpm
+hyperclix
+```
+
+**Arch Linux / Manjaro / EndeavourOS / CachyOS (`.pkg.tar.zst`)**
+
+```sh
+sudo pacman -U ./hyperclix-*-x86_64.pkg.tar.zst   # or -aarch64.pkg.tar.zst
+hyperclix
+```
+
+**Linux portable tarball (`.tar.gz`)**
 
 Extract the archive and run:
 
@@ -123,6 +145,10 @@ Extract the archive and run:
 ```
 
 Pass `--background` to start directly in the system tray. LAN and BLE connections work without installing any system service; for concurrent Wi-Fi Direct on Linux, install `hyperclix-p2pd` as shown below.
+
+**Windows 10/11 portable bundle (`.zip`)**
+
+Extract the archive matching your architecture (`windows-x86_64` or `windows-aarch64`) and run `hyperclix.exe`. To register the optional Explorer "Send to" context menu, run the included `context-menu.ps1` script in PowerShell.
 
 ### Build from Source
 

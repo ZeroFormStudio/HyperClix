@@ -90,31 +90,53 @@ HyperClix v2 采用 4 个 crate 组成的纯 Rust Workspace，彻底移除 WebVi
 ## 环境要求
 
 - **手机**：支持并开启**小米澎湃互联**的 Xiaomi / Redmi / POCO 机型（已适配至 HyperOS 3 / 4）。具体功能可用性取决于机型、系统版本与账号地区。
-- **Linux**：推荐使用 Wayland 与 PipeWire（Ubuntu 24.04+ / Deepin 25+ 或更新发行版）。
+- **Linux（`x86_64` / `aarch64`）**：推荐使用 Wayland 与 PipeWire（Ubuntu 24.04+ / Deepin 25+、Fedora / RHEL、Arch Linux 或更新发行版）。
   - **蓝牙发现**：BlueZ（`bluetoothd`）。
   - **并发 Wi-Fi Direct**：需 `iw`、`wpa_supplicant`、`hyperclix-p2pd` 系统服务，以及支持多路 managed 并发的无线网卡与驱动。
   - **剪贴板自动同步**：需合成器支持 Wayland 数据控制协议（`ext-data-control-v1` / `zwlr-data-control-v1`）；在 X11 等不支持的环境下仍可手动发送文本并从会话记录复制。
   - **硬件视频解码（推荐）**：VA-API 驱动（`libva2`、`libva-drm2` 及 Intel / AMD Mesa VA-API），不可用时自动回退至 CPU 软件解码。
-- **Windows 10/11**：使用系统自带的 WinRT 蓝牙、WinRT Wi-Fi Direct、Win32 剪贴板与 Direct3D 11（`D3D11VA`）。Wi-Fi Direct 需要兼容的无线网卡与驱动（若开启了系统移动热点请先关闭）。
+- **Windows 10/11（`x86_64` / `aarch64`）**：使用系统自带的 WinRT 蓝牙、WinRT Wi-Fi Direct、Win32 剪贴板与 Direct3D 11（`D3D11VA`）。Wi-Fi Direct 需要兼容的无线网卡与驱动（若开启了系统移动热点请先关闭）。
 
 ---
 
 ## 安装与运行
 
-### 预编译包（Linux x86_64）
+### 预编译包
 
-前往 [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases) 下载 **v2** 版本。[发布流程](.github/workflows/release.yml)目前提供 Linux `x86_64` 的 `.deb` 与 `.tar.gz` 两种格式，均已静态链接最小化 LGPL FFmpeg。Windows 暂未发布预编译安装包，请按下方说明从源码构建。
+前往 [GitHub Releases](https://github.com/ZeroFormStudio/HyperClix/releases) 下载 **v2** 版本。[发布流程](.github/workflows/release.yml)提供 Linux（静态链接最小化 LGPL FFmpeg）与 Windows（随包附带 LGPL 共享版 FFmpeg）的 **`x86_64`** 与 **`aarch64`** 原生预编译包：
 
-**Debian / Ubuntu 24.04+ / Deepin 25+（推荐使用 `.deb`）**
+| 操作系统 | 支持架构 | 安装包格式 | 适用发行版 / 说明 |
+| :--- | :--- | :--- | :--- |
+| **Linux** | `x86_64`（`amd64`）、`aarch64`（`arm64`） | `.deb` | Debian / Ubuntu 24.04+ / Deepin 25+ |
+| **Linux** | `x86_64`、`aarch64` | `.rpm` | Fedora / RHEL / openSUSE（`dnf` / `zypper`） |
+| **Linux** | `x86_64`、`aarch64` | `.pkg.tar.zst` | Arch Linux / Manjaro / EndeavourOS / CachyOS（`pacman`） |
+| **Linux** | `x86_64`、`aarch64` | `.tar.gz` | 便携压缩包（如需并发直连可手动安装 `hyperclix-p2pd`） |
+| **Windows 10/11** | `x86_64`、`aarch64` | `.zip` | 便携包，含 `hyperclix.exe`、LGPL FFmpeg DLL 与资源管理器右键菜单包 |
+
+所有 Linux 系统包（`.deb`、`.rpm`、`.pkg.tar.zst`）都会自动部署主程序、图标以及 `hyperclix-p2pd` 所需的 systemd / D-Bus / Polkit / NetworkManager 配置。
+
+**Debian / Ubuntu 24.04+ / Deepin 25+（`.deb`）**
 
 ```sh
-sudo apt install ./hyperclix_*_amd64.deb
+sudo apt install ./hyperclix_*_amd64.deb   # 或 _arm64.deb
 hyperclix
 ```
 
-`.deb` 安装包会自动部署主程序、图标以及 `hyperclix-p2pd` 所需的 systemd / D-Bus / Polkit / NetworkManager 配置。
+**Fedora / RHEL / openSUSE（`.rpm`）**
 
-**便携压缩包（`.tar.gz`）**
+```sh
+sudo dnf install ./hyperclix-*.x86_64.rpm   # 或 .aarch64.rpm
+hyperclix
+```
+
+**Arch Linux / Manjaro / EndeavourOS / CachyOS（`.pkg.tar.zst`）**
+
+```sh
+sudo pacman -U ./hyperclix-*-x86_64.pkg.tar.zst   # 或 -aarch64.pkg.tar.zst
+hyperclix
+```
+
+**Linux 便携压缩包（`.tar.gz`）**
 
 解压后在目录内运行：
 
@@ -123,6 +145,10 @@ hyperclix
 ```
 
 传入 `--background` 可直接驻留系统托盘静默启动。局域网与蓝牙连接无需安装额外服务；若需在 Linux 上使用并发 Wi-Fi Direct，请参考下方步骤安装 `hyperclix-p2pd` 系统服务。
+
+**Windows 10/11 便携包（`.zip`）**
+
+解压对应架构的压缩包（`windows-x86_64` 或 `windows-aarch64`）并运行 `hyperclix.exe`。如需启用资源管理器右键「发送到」菜单，可在 PowerShell 中运行包内的 `context-menu.ps1` 脚本。
 
 ### 从源码构建
 
