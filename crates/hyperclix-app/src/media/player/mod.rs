@@ -1,5 +1,5 @@
 //! In-process FFmpeg MediaPlayer reading directly from WFD's bounded byte queue into a latest-frame slot.
-mod audio;
+pub(crate) mod audio;
 mod decode;
 
 use crate::media::{

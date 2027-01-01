@@ -12,9 +12,10 @@ use crate::{
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyperclix_core::{
-    AccountSummary, AppOptions, BleDevice, CallSnapshot, CameraOptions, ClipboardContent,
-    CoreEvent, LanEndpoint, LinkKind, PhoneApp, QrLogin, RefreshedProfile, RelayApp, RelayContent,
-    SessionState, SessionSummary, TransferDirection, TransferEvent, paths, transport::discovery,
+    AccountSummary, AppOptions, AudioHandoffSnapshot, BleDevice, CallSnapshot, CameraOptions,
+    ClipboardContent, CoreEvent, LanEndpoint, LinkKind, PhoneApp, QrLogin, RefreshedProfile,
+    RelayApp, RelayContent, SessionState, SessionSummary, TransferDirection, TransferEvent, paths,
+    transport::discovery,
 };
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -59,9 +60,11 @@ pub struct SessionView {
     pub clipboard_enabled: bool,
     pub relay_enabled: bool,
     pub calling_enabled: bool,
+    pub audio_handoff_enabled: bool,
     pub relay_app: Option<RelayApp>,
     pub relay_content: Option<RelayContent>,
     pub call: Option<CallSnapshot>,
+    pub audio_handoff: Option<AudioHandoffSnapshot>,
     pub apps: Vec<PhoneApp>,
     pub transfers: Vec<ActiveTransfer>,
 }
@@ -237,6 +240,17 @@ pub enum UiCommand {
         session_id: String,
         enabled: bool,
     },
+    SetAudioHandoff {
+        session_id: String,
+        enabled: bool,
+    },
+    SetAudioHandoffVolume {
+        session_id: String,
+        volume: u32,
+    },
+    StopAudioHandoffPlayback {
+        session_id: String,
+    },
     CallAction {
         session_id: String,
         action: CallCmd,
@@ -287,9 +301,11 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
                 clipboard_enabled: c.clipboard_enabled(),
                 relay_enabled: c.relay_enabled(),
                 calling_enabled: c.calling_enabled(),
+                audio_handoff_enabled: c.audio_handoff_enabled(),
                 relay_app: c.relay_app(),
                 relay_content: c.relay_content(),
                 call: c.call_snapshot(),
+                audio_handoff: c.audio_handoff_snapshot(),
                 apps: c.apps.clone(),
                 transfers,
             }
@@ -827,6 +843,28 @@ pub async fn run_actor(
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
                         emit(&app);
+                    }
+                    UiCommand::SetAudioHandoff { session_id, enabled } => {
+                        if let Err(err) = app.set_audio_handoff(&session_id, enabled).await {
+                            let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
+                        }
+                        emit(&app);
+                    }
+                    UiCommand::SetAudioHandoffVolume { session_id, volume } => {
+                        if let Ok(conn) = app.connection(&session_id)
+                            && let Ok(ctrl) = conn.audio_handoff()
+                        {
+                            ctrl.set_volume(volume);
+                            emit(&app);
+                        }
+                    }
+                    UiCommand::StopAudioHandoffPlayback { session_id } => {
+                        if let Ok(conn) = app.connection(&session_id)
+                            && let Ok(ctrl) = conn.audio_handoff()
+                        {
+                            ctrl.stop_playback();
+                            emit(&app);
+                        }
                     }
                     UiCommand::CallAction { session_id, action } => {
                         if let Ok(conn) = app.connection(&session_id)

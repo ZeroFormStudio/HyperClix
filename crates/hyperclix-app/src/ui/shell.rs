@@ -26,7 +26,7 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use hyperclix_core::CallPhase;
+use hyperclix_core::{AudioHandoffPhase, CallPhase};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavPage {
@@ -332,6 +332,130 @@ impl MainShell {
                 .into_any_element(),
         )
     }
+
+    fn render_audio_handoff_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let theme = cx.theme();
+        let store = self.store.read(cx);
+        let lang = store.lang();
+        let (sid, device_name, handoff) = store.sessions.iter().find_map(|s| {
+            let h = s.audio_handoff.as_ref()?;
+            matches!(
+                h.phase,
+                AudioHandoffPhase::Buffering
+                    | AudioHandoffPhase::Playing
+                    | AudioHandoffPhase::Paused
+            )
+            .then(|| (s.summary.session_id.clone(), s.name(), h.clone()))
+        })?;
+
+        let phase_text = match handoff.phase {
+            AudioHandoffPhase::Buffering => lang.text("audioHandoff.buffering"),
+            AudioHandoffPhase::Playing => lang.text("audioHandoff.playing"),
+            AudioHandoffPhase::Paused => lang.text("audioHandoff.paused"),
+            _ => return None,
+        };
+        let label = if !handoff.metadata.title.is_empty() {
+            if !handoff.metadata.artist.is_empty() {
+                format!(
+                    "{phase_text} · {} — {}",
+                    handoff.metadata.title, handoff.metadata.artist
+                )
+            } else {
+                format!("{phase_text} · {}", handoff.metadata.title)
+            }
+        } else {
+            phase_text.to_owned()
+        };
+
+        let vol = handoff.volume;
+        let sid_down = sid.clone();
+        let sid_up = sid.clone();
+        let sid_stop = sid;
+
+        Some(
+            h_flex()
+                .w_full()
+                .px_4()
+                .py_2()
+                .gap_3()
+                .items_center()
+                .justify_between()
+                .bg(theme.accent.opacity(0.6))
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .min_w_0()
+                        .child(
+                            Icon::new(IconName::Volume2)
+                                .size_4()
+                                .text_color(theme.primary),
+                        )
+                        .child(div().text_sm().font_semibold().truncate().child(label))
+                        .child(
+                            div().text_xs().text_color(theme.muted_foreground).child(
+                                lang.format("calling.fromDevice", &[("device", &device_name)]),
+                            ),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .child(
+                            Button::new("banner-audio-vol-down")
+                                .label("-")
+                                .outline()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.read(cx).send(
+                                        UiCommand::SetAudioHandoffVolume {
+                                            session_id: sid_down.clone(),
+                                            volume: vol.saturating_sub(10),
+                                        },
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .w(px(34.))
+                                .text_center()
+                                .child(format!("{vol}%")),
+                        )
+                        .child(
+                            Button::new("banner-audio-vol-up")
+                                .label("+")
+                                .outline()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.read(cx).send(
+                                        UiCommand::SetAudioHandoffVolume {
+                                            session_id: sid_up.clone(),
+                                            volume: (vol + 10).min(100),
+                                        },
+                                    );
+                                })),
+                        )
+                        .child(
+                            Button::new("banner-audio-stop")
+                                .label(lang.text("audioHandoff.stop").to_owned())
+                                .outline()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.read(cx).send(
+                                        UiCommand::StopAudioHandoffPlayback {
+                                            session_id: sid_stop.clone(),
+                                        },
+                                    );
+                                })),
+                        ),
+                )
+                .into_any_element(),
+        )
+    }
 }
 
 pub fn apply_theme(pref: ThemePreference, window: Option<&mut Window>, cx: &mut gpui::App) {
@@ -418,8 +542,11 @@ impl Render for MainShell {
                         ),
                 ),
             )
-            // Synced active voice call top banner
+            // Synced active voice call & audio handoff top banners
             .when_some(self.render_call_banner(cx), |col, banner| col.child(banner))
+            .when_some(self.render_audio_handoff_banner(cx), |col, banner| {
+                col.child(banner)
+            })
             // Main body: left sidebar + active page
             .child(
                 h_flex()

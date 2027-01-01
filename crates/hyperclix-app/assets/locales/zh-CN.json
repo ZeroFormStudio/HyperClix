@@ -393,5 +393,13 @@
   "calling.autoEnableTitle": "自动开启跨设备通话",
   "calling.autoEnableDesc": "通过局域网在电脑上接听与流转手机通话（需在手机端开启通信共享 / 跨设备通话）",
   "calling.enabled": "通话已就绪",
-  "calling.disabled": "通话已关闭"
+  "calling.disabled": "通话已关闭",
+
+  "audioHandoff.title": "音频流转",
+  "audioHandoff.autoEnableTitle": "自动开启音频流转",
+  "audioHandoff.autoEnableDesc": "通过局域网接收手机投送的媒体音频并在电脑播放",
+  "audioHandoff.buffering": "音频缓冲中",
+  "audioHandoff.playing": "正在播放音频",
+  "audioHandoff.paused": "音频已暂停",
+  "audioHandoff.stop": "停止"
 }

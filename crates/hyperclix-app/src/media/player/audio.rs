@@ -27,10 +27,11 @@ enum AudioDecoder {
         stream: PcmStream,
         samples: Vec<f32>,
     },
-    Ffmpeg(AvAudio),
+    Ffmpeg(FfmpegAudioDecoder),
 }
 
-struct AvAudio {
+/// Reusable FFmpeg audio decoder + 48 kHz stereo packed f32 resampler shared by mirror & handoff.
+pub(crate) struct FfmpegAudioDecoder {
     decoder: av::codec::decoder::Audio,
     frame: av::frame::Audio,
     resampler: Option<(
@@ -38,6 +39,99 @@ struct AvAudio {
         av::software::resampling::Context,
     )>,
     first_frame_logged: bool,
+}
+
+impl FfmpegAudioDecoder {
+    pub(crate) fn open(stream: &av::Stream<'_>) -> Result<Self> {
+        let decoder = av::codec::context::Context::from_parameters(stream.parameters())?
+            .decoder()
+            .audio()?;
+        Ok(Self {
+            decoder,
+            frame: av::frame::Audio::empty(),
+            resampler: None,
+            first_frame_logged: false,
+        })
+    }
+
+    pub(crate) fn decode_packet(
+        &mut self,
+        packet: Option<&av::Packet>,
+        mut on_samples: impl FnMut(&mut [f32]),
+    ) -> Result<()> {
+        loop {
+            let accepted = match send_decoder_packet(&mut self.decoder, packet) {
+                Ok(accepted) => accepted,
+                Err(av::Error::InvalidData) if packet.is_some() => true,
+                Err(err) => return Err(err.into()),
+            };
+            let mut received = 0;
+            loop {
+                match self.decoder.receive_frame(&mut self.frame) {
+                    Ok(()) => received += 1,
+                    Err(av::Error::Eof) => break,
+                    Err(av::Error::Other { errno }) if errno == av::util::error::EAGAIN => break,
+                    Err(av::Error::InvalidData) => {
+                        received += 1;
+                        continue;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+                self.resample_and_emit(&mut on_samples)?;
+            }
+            if accepted {
+                return Ok(());
+            }
+            ensure!(received > 0, "audio decoder returned EAGAIN without output");
+        }
+    }
+
+    fn resample_and_emit(&mut self, on_samples: &mut impl FnMut(&mut [f32])) -> Result<()> {
+        let layout = if self.frame.channel_layout().is_empty() {
+            av::ChannelLayout::default(i32::from(self.frame.channels()).max(1))
+        } else {
+            self.frame.channel_layout()
+        };
+        let input_rate = self.frame.rate().max(1);
+        let spec = (self.frame.format(), layout, input_rate);
+        if !self.first_frame_logged {
+            self.first_frame_logged = true;
+            tracing::info!(
+                format = ?spec.0,
+                channels = self.frame.channels(),
+                rate = input_rate,
+                samples = self.frame.samples(),
+                "first decoded audio frame"
+            );
+        }
+        if self.resampler.as_ref().is_none_or(|(s, _)| *s != spec) {
+            self.resampler = Some((
+                spec,
+                av::software::resampling::Context::get(
+                    spec.0,
+                    spec.1,
+                    spec.2,
+                    PACKED_F32,
+                    av::ChannelLayout::STEREO,
+                    MEDIA_AUDIO_RATE,
+                )?,
+            ));
+        }
+        let out_capacity = ((self.frame.samples() as u64)
+            .saturating_mul(u64::from(MEDIA_AUDIO_RATE))
+            .div_ceil(u64::from(input_rate)) as usize)
+            .saturating_add(64);
+        let mut pcm = av::frame::Audio::new(PACKED_F32, out_capacity, av::ChannelLayout::STEREO);
+        self.resampler
+            .as_mut()
+            .unwrap()
+            .1
+            .run(&self.frame, &mut pcm)?;
+        if pcm.samples() > 0 {
+            on_samples(pcm.plane_mut::<f32>(0));
+        }
+        Ok(())
+    }
 }
 
 struct AudioSink {
@@ -79,18 +173,8 @@ impl AudioTrack {
                 },
             )
         } else if let Some(stream) = input.streams().best(av::media::Type::Audio) {
-            let decoder = av::codec::context::Context::from_parameters(stream.parameters())?
-                .decoder()
-                .audio()?;
-            (
-                stream,
-                AudioDecoder::Ffmpeg(AvAudio {
-                    decoder,
-                    frame: av::frame::Audio::empty(),
-                    resampler: None,
-                    first_frame_logged: false,
-                }),
-            )
+            let decoder = FfmpegAudioDecoder::open(&stream)?;
+            (stream, AudioDecoder::Ffmpeg(decoder))
         } else {
             return Ok(None);
         };
@@ -121,7 +205,7 @@ impl AudioTrack {
             tracing::debug!(prev, pts, "mirror audio PTS jump");
         }
         match &mut self.decoder {
-            AudioDecoder::Ffmpeg(av) => av.decode_packet(packet, &mut self.sink),
+            AudioDecoder::Ffmpeg(av) => av.decode_packet(packet, |samples| self.sink.push(samples)),
             AudioDecoder::Lpcm { stream, samples } => {
                 if let Some(data) = packet.and_then(av::Packet::data) {
                     stream.feed(data, |format, bytes| {
@@ -161,83 +245,6 @@ fn decode_lpcm(format: PcmFormat, bytes: &[u8], samples: &mut Vec<f32>) -> Resul
     Ok(())
 }
 
-impl AvAudio {
-    fn decode_packet(&mut self, packet: Option<&av::Packet>, sink: &mut AudioSink) -> Result<()> {
-        loop {
-            let accepted = match send_decoder_packet(&mut self.decoder, packet) {
-                Ok(accepted) => accepted,
-                Err(av::Error::InvalidData) if packet.is_some() => true,
-                Err(err) => return Err(err.into()),
-            };
-            let mut received = 0;
-            loop {
-                match self.decoder.receive_frame(&mut self.frame) {
-                    Ok(()) => received += 1,
-                    Err(av::Error::Eof) => break,
-                    Err(av::Error::Other { errno }) if errno == av::util::error::EAGAIN => break,
-                    Err(av::Error::InvalidData) => {
-                        received += 1;
-                        continue;
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-                self.push_decoded_frame(sink)?;
-            }
-            if accepted {
-                return Ok(());
-            }
-            ensure!(received > 0, "audio decoder returned EAGAIN without output");
-        }
-    }
-
-    fn push_decoded_frame(&mut self, sink: &mut AudioSink) -> Result<()> {
-        let layout = if self.frame.channel_layout().is_empty() {
-            av::ChannelLayout::default(i32::from(self.frame.channels()).max(1))
-        } else {
-            self.frame.channel_layout()
-        };
-        let input_rate = self.frame.rate().max(1);
-        let spec = (self.frame.format(), layout, input_rate);
-        if !self.first_frame_logged {
-            self.first_frame_logged = true;
-            tracing::info!(
-                format = ?spec.0,
-                channels = self.frame.channels(),
-                rate = input_rate,
-                samples = self.frame.samples(),
-                "first decoded mirror audio frame"
-            );
-        }
-        if self.resampler.as_ref().is_none_or(|(s, _)| *s != spec) {
-            self.resampler = Some((
-                spec,
-                av::software::resampling::Context::get(
-                    spec.0,
-                    spec.1,
-                    spec.2,
-                    PACKED_F32,
-                    av::ChannelLayout::STEREO,
-                    MEDIA_AUDIO_RATE,
-                )?,
-            ));
-        }
-        let out_capacity = ((self.frame.samples() as u64)
-            .saturating_mul(u64::from(MEDIA_AUDIO_RATE))
-            .div_ceil(u64::from(input_rate)) as usize)
-            .saturating_add(64);
-        let mut pcm = av::frame::Audio::new(PACKED_F32, out_capacity, av::ChannelLayout::STEREO);
-        self.resampler
-            .as_mut()
-            .unwrap()
-            .1
-            .run(&self.frame, &mut pcm)?;
-        if pcm.samples() > 0 {
-            sink.push(pcm.plane_mut::<f32>(0));
-        }
-        Ok(())
-    }
-}
-
 impl AudioSink {
     fn push(&mut self, samples: &mut [f32]) {
         if samples.is_empty() {
@@ -263,7 +270,7 @@ impl AudioSink {
 }
 
 /// Perceptual quadratic volume taper: 100% -> 1.0, 50% -> 0.25 (-12 dB), 0% -> silence.
-fn gain_basis_to_scale(gain_basis_points: u32, muted: bool) -> f32 {
+pub(crate) fn gain_basis_to_scale(gain_basis_points: u32, muted: bool) -> f32 {
     if muted {
         return 0.0;
     }
@@ -271,7 +278,7 @@ fn gain_basis_to_scale(gain_basis_points: u32, muted: bool) -> f32 {
     normalized * normalized
 }
 
-fn apply_gain_ramp(samples: &mut [f32], current_scale: &mut f32, target_scale: f32) {
+pub(crate) fn apply_gain_ramp(samples: &mut [f32], current_scale: &mut f32, target_scale: f32) {
     let delta = target_scale - *current_scale;
     let ramp_frames = if delta == 0.0 {
         0

@@ -393,5 +393,13 @@
   "calling.autoEnableTitle": "Auto-enable Cross-Device Calling",
   "calling.autoEnableDesc": "Answer and hand off phone calls from this PC over LAN (enable Call Relay on your phone)",
   "calling.enabled": "Calling Ready",
-  "calling.disabled": "Calling Off"
+  "calling.disabled": "Calling Off",
+
+  "audioHandoff.title": "Audio Handoff",
+  "audioHandoff.autoEnableTitle": "Auto-enable Audio Handoff",
+  "audioHandoff.autoEnableDesc": "Receive media audio streamed from your phone over LAN",
+  "audioHandoff.buffering": "Buffering Audio",
+  "audioHandoff.playing": "Playing Audio",
+  "audioHandoff.paused": "Audio Paused",
+  "audioHandoff.stop": "Stop"
 }

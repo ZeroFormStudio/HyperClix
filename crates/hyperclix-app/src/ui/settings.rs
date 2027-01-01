@@ -591,6 +591,14 @@ impl Render for SettingsPage {
                         cx,
                     ))
                     .child(self.toggle_row(
+                        "set-auto-audio-handoff",
+                        lang.text("audioHandoff.autoEnableTitle").to_owned(),
+                        Some(lang.text("audioHandoff.autoEnableDesc").to_owned()),
+                        cfg.auto_audio_handoff,
+                        |this, v, cx| this.mutate_config(cx, |c| c.auto_audio_handoff = v),
+                        cx,
+                    ))
+                    .child(self.toggle_row(
                         "set-auto-mirror",
                         lang.text("settings.autoMirror").to_owned(),
                         None,

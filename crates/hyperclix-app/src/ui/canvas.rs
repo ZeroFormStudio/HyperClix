@@ -392,6 +392,7 @@ impl DeviceCanvas {
         let menu_clip_on = session.clipboard_enabled;
         let menu_relay_on = session.relay_enabled;
         let menu_call_on = session.calling_enabled;
+        let menu_audio_on = session.audio_handoff_enabled;
 
         let orb_group = SharedString::from(format!("orb-conn-grp-{sid}"));
         v_flex()
@@ -579,6 +580,20 @@ impl DeviceCanvas {
                                     store_call.read(cx).send(UiCommand::SetCalling {
                                         session_id: sid_call.clone(),
                                         enabled: !menu_call_on,
+                                    });
+                                }),
+                        );
+
+                        let store_audio = menu_store.clone();
+                        let sid_audio = menu_sid.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(lang.text("audioHandoff.title").to_owned())
+                                .checked(menu_audio_on)
+                                .disabled(!ip_link)
+                                .on_click(move |_, _, cx| {
+                                    store_audio.read(cx).send(UiCommand::SetAudioHandoff {
+                                        session_id: sid_audio.clone(),
+                                        enabled: !menu_audio_on,
                                     });
                                 }),
                         );
@@ -1104,10 +1119,12 @@ impl DeviceCanvas {
         let sid_files_pick = sid.clone();
         let sid_files_drop = sid.clone();
         let sid_clip = sid.clone();
-        let sid_call = sid;
+        let sid_call = sid.clone();
+        let sid_audio = sid;
         let relay_on = session.relay_enabled;
         let clip_on = session.clipboard_enabled;
         let call_on = session.calling_enabled;
+        let audio_on = session.audio_handoff_enabled;
 
         v_flex()
             .w_full()
@@ -1490,6 +1507,36 @@ impl DeviceCanvas {
                                                     session_id: sid_call.clone(),
                                                     enabled: *checked,
                                                 });
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .items_center()
+                                            .child(Icon::new(IconName::Volume2).size_3p5())
+                                            .child(
+                                                div().text_xs().font_medium().child(
+                                                    lang.text("audioHandoff.title").to_owned(),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        Switch::new("dock-audio-handoff-switch")
+                                            .small()
+                                            .checked(audio_on)
+                                            .disabled(!ip_link)
+                                            .on_click(cx.listener(move |this, checked, _, cx| {
+                                                this.store.read(cx).send(
+                                                    UiCommand::SetAudioHandoff {
+                                                        session_id: sid_audio.clone(),
+                                                        enabled: *checked,
+                                                    },
+                                                );
                                             })),
                                     ),
                             ),
@@ -2191,6 +2238,7 @@ mod tests {
                 link_kind: LinkKind::Lan,
                 bind_target: None,
                 local_ip: None,
+                local_port: None,
                 peer_ip: ip,
                 peer_port: Some(34886),
                 ble_address: ble.map(str::to_owned),
@@ -2202,15 +2250,18 @@ mod tests {
                 clipboard_enabled: false,
                 relay_enabled: false,
                 calling_enabled: false,
+                audio_handoff_enabled: false,
                 supports_calling: false,
             },
             connected: true,
             clipboard_enabled: false,
             relay_enabled: false,
             calling_enabled: false,
+            audio_handoff_enabled: false,
             relay_app: None,
             relay_content: None,
             call: None,
+            audio_handoff: None,
             apps: Vec::new(),
             transfers: Vec::new(),
         }

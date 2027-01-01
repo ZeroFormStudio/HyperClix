@@ -1,10 +1,12 @@
 //! In-process media coordinator wiring Core `Screen`, `CameraPreview`, and `CallController`
 //! streams directly to WFD receive, FFmpeg decode, OS audio/vcam, and GPUI-ready frames.
 pub mod call;
+pub mod handoff;
 pub mod player;
 pub mod wfd;
 
 pub use call::CallAudio;
+pub use handoff::AudioHandoff;
 pub use player::{DEFAULT_GAIN_BP, GAIN_MAX_BP};
 
 use self::{

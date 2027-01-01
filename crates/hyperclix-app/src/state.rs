@@ -4,17 +4,18 @@ use crate::{
     clipboard::ClipboardBridge,
     config::{self, Config},
     logs::{LogHub, LogReader},
-    media::{CallAudio, MediaSession, PlaybackOptions},
+    media::{AudioHandoff, CallAudio, MediaSession, PlaybackOptions},
     notify::{self, Notifications},
     sys::{self, instance::Instance, tray::TrayHandle},
 };
 use anyhow::{Context, Result, ensure};
 use hyperclix_core::{
-    Account, AccountSummary, AppOptions, BleDevice, CallController, CallSnapshot, CameraOptions,
-    CameraPreview, Clipboard, ClipboardContent, CoreEvent, LanEndpoint, LinkKind, MiShare,
-    PhoneApp, PhoneControl, RelayApp, RelayContent, RelayMonitor, Screen, Session, SessionState,
-    SessionSummary, TransferDirection, TransferEvent, TransferTask, WifiConcurrencyInfo,
-    features::apps, net, paths, probe_wifi_concurrency,
+    Account, AccountSummary, AppOptions, AudioHandoffController, AudioHandoffHub,
+    AudioHandoffSnapshot, BleDevice, CallController, CallSnapshot, CameraOptions, CameraPreview,
+    Clipboard, ClipboardContent, CoreEvent, LanEndpoint, LinkKind, MiShare, PhoneApp, PhoneControl,
+    RelayApp, RelayContent, RelayMonitor, Screen, Session, SessionState, SessionSummary,
+    TransferDirection, TransferEvent, TransferTask, WifiConcurrencyInfo, features::apps, net,
+    paths, probe_wifi_concurrency,
 };
 use std::{collections::HashMap, path::PathBuf, sync::Arc};
 use tokio::sync::{broadcast, mpsc};
@@ -117,6 +118,8 @@ pub struct Connection {
     relay: Option<RelayMonitor>,
     calling: Option<CallController>,
     call_audio: Option<CallAudio>,
+    audio_handoff: Option<AudioHandoffController>,
+    audio_handoff_media: Option<AudioHandoff>,
     pub media: HashMap<String, MediaSession>,
     pub apps: Vec<PhoneApp>,
     pub mirror_request: Option<(u64, bool)>,
@@ -136,6 +139,8 @@ impl Connection {
             relay: None,
             calling: None,
             call_audio: None,
+            audio_handoff: None,
+            audio_handoff_media: None,
             media: HashMap::new(),
             apps: vec![],
             mirror_request: None,
@@ -181,6 +186,20 @@ impl Connection {
 
     pub fn calling_enabled(&self) -> bool {
         self.calling.is_some()
+    }
+
+    pub fn audio_handoff_enabled(&self) -> bool {
+        self.audio_handoff.is_some()
+    }
+
+    pub fn audio_handoff(&self) -> Result<&AudioHandoffController> {
+        self.audio_handoff
+            .as_ref()
+            .context("audio handoff disabled")
+    }
+
+    pub fn audio_handoff_snapshot(&self) -> Option<AudioHandoffSnapshot> {
+        self.audio_handoff.as_ref()?.current()
     }
 
     pub fn call_snapshot(&self) -> Option<CallSnapshot> {
@@ -248,6 +267,7 @@ pub struct AppState {
     sink: broadcast::Sender<CoreEvent>,
     events: broadcast::Receiver<CoreEvent>,
     clipboard: ClipboardBridge,
+    audio_handoff_hub: AudioHandoffHub,
     notifications: Option<Notifications>,
     tray: Option<TrayHandle>,
     lifecycle: mpsc::UnboundedReceiver<Lifecycle>,
@@ -294,6 +314,7 @@ impl AppState {
             sink,
             events,
             clipboard: ClipboardBridge::default(),
+            audio_handoff_hub: AudioHandoffHub::default(),
             notifications,
             tray,
             lifecycle,
@@ -559,6 +580,11 @@ impl AppState {
         {
             tracing::warn!("calling start failed: {e}");
         }
+        if self.config.auto_audio_handoff
+            && let Err(e) = self.set_audio_handoff(id, true).await
+        {
+            tracing::warn!("audio handoff start failed: {e}");
+        }
     }
 
     pub async fn set_ringing(&self, id: &str, enabled: bool) -> Result<()> {
@@ -612,6 +638,12 @@ impl AppState {
             }
             if let Some(mut audio) = conn.call_audio {
                 audio.stop();
+            }
+            if let Some(controller) = conn.audio_handoff {
+                controller.stop().await;
+            }
+            if let Some(mut media) = conn.audio_handoff_media {
+                media.stop();
             }
             if let Some(n) = &mut self.notifications {
                 let _ = n.call(self.config.language, id, None).await;
@@ -806,6 +838,33 @@ impl AppState {
             }
         }
         self.sync_tray().await;
+        Ok(())
+    }
+
+    pub async fn set_audio_handoff(&mut self, id: &str, on: bool) -> Result<()> {
+        let local_name = self.config.connect_options().name;
+        let hub = self.audio_handoff_hub.clone();
+        let c = self.connection_mut(id)?;
+        if on && c.audio_handoff.is_none() {
+            let (mut media, media_tx) = AudioHandoff::start();
+            match AudioHandoffController::start(c.session()?, &hub, Some(media_tx), local_name)
+                .await
+            {
+                Ok(controller) => {
+                    c.audio_handoff = Some(controller);
+                    c.audio_handoff_media = Some(media);
+                }
+                Err(err) => {
+                    media.stop();
+                    return Err(err);
+                }
+            }
+        } else if !on && let Some(ctrl) = c.audio_handoff.take() {
+            ctrl.stop().await;
+            if let Some(mut media) = c.audio_handoff_media.take() {
+                media.stop();
+            }
+        }
         Ok(())
     }
 
@@ -1105,14 +1164,22 @@ impl AppState {
                     && let Ok(session) = connection.session()
                     && session.summary().state == SessionState::Ready
                 {
+                    let restart_audio = connection.audio_handoff_enabled();
+                    if restart_audio {
+                        let _ = self.set_audio_handoff(&session_id, false).await;
+                    }
                     self.start_ip_features(&session_id).await;
+                    if restart_audio && !self.config.auto_audio_handoff {
+                        let _ = self.set_audio_handoff(&session_id, true).await;
+                    }
                 }
                 self.sync_tray().await;
             }
             // RelayMonitor already holds the app/content snapshots. Networking data goes to Core engines.
             CoreEvent::RelayAppChanged { .. }
             | CoreEvent::RelayContentReceived { .. }
-            | CoreEvent::NetworkingData { .. } => {}
+            | CoreEvent::NetworkingData { .. }
+            | CoreEvent::AudioHandoffUpdated { .. } => {}
         }
         Ok(())
     }
