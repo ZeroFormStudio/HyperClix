@@ -5,33 +5,29 @@
 //! bypassing `wpa_supplicant`'s forced switch of `__p2pcl` back to `managed` (`-EBUSY`).
 use crate::net::parse_mac;
 use anyhow::{Context, Result, bail};
+use netlink_packet_core::{
+    DecodeError, DefaultNla, Emitable, NLM_F_ACK, NLM_F_DUMP, NLM_F_REQUEST, NLMSG_ALIGNTO,
+    NetlinkDeserializable, NetlinkHeader, NetlinkMessage, NetlinkPayload, NetlinkSerializable,
+    NlasIterator, parse_u16, parse_u32,
+};
+use netlink_sys::{Socket, SocketAddr, protocols::NETLINK_GENERIC};
 use std::{
     collections::BTreeMap,
     io,
-    mem::size_of,
-    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    os::fd::AsRawFd,
     path::Path,
     process::Command,
     time::{Duration, Instant},
 };
 
-const GENL_ID_CTRL: u16 = 0x10;
+const GENL_ID_CTRL: u16 = 16;
 const CTRL_CMD_GETFAMILY: u8 = 3;
 const CTRL_ATTR_FAMILY_ID: u16 = 1;
 const CTRL_ATTR_FAMILY_NAME: u16 = 2;
 const CTRL_ATTR_MCAST_GROUPS: u16 = 7;
 const CTRL_ATTR_MCAST_GRP_NAME: u16 = 1;
 const CTRL_ATTR_MCAST_GRP_ID: u16 = 2;
-
-const NLM_F_REQUEST: u16 = 0x01;
-const NLM_F_ACK: u16 = 0x04;
-const NLM_F_DUMP: u16 = 0x300;
-const NLMSG_ERROR: u16 = 0x02;
-const NLMSG_DONE: u16 = 0x03;
 const NLA_F_NESTED: u16 = 1 << 15;
-
-const SOL_NETLINK: libc::c_int = 270;
-const NETLINK_ADD_MEMBERSHIP: libc::c_int = 1;
 
 // Verified against <linux/nl80211.h>.
 const NL80211_CMD_GET_WIPHY: u8 = 1;
@@ -77,7 +73,6 @@ const NL80211_IFACE_COMB_MAXNUM: u16 = 2;
 const NL80211_KEYTYPE_GROUP: u32 = 0;
 const NL80211_KEYTYPE_PAIRWISE: u32 = 1;
 const NL80211_KEY_DEFAULT_TYPE_MULTICAST: u16 = 2;
-
 const NL80211_AUTHTYPE_OPEN_SYSTEM: u32 = 0;
 const NL80211_WPA_VERSION_2: u32 = 2;
 const WLAN_CIPHER_SUITE_CCMP: u32 = 0x000f_ac04;
@@ -86,100 +81,65 @@ const ETH_P_PAE: u16 = 0x888e;
 
 /// Standard WPA2-PSK (RSN CCMP/CCMP) Information Element (22 bytes).
 pub(crate) const RSN_IE_WPA2_CCMP: [u8; 22] = [
-    0x30, 20, // EID=RSN, len=20
-    0x01, 0x00, // version=1
-    0x00, 0x0f, 0xac, 0x04, // group cipher: CCMP-128
-    0x01, 0x00, // pairwise count=1
-    0x00, 0x0f, 0xac, 0x04, // pairwise cipher: CCMP-128
-    0x01, 0x00, // AKM count=1
-    0x00, 0x0f, 0xac, 0x02, // AKM: PSK
-    0x00, 0x00, // RSN capabilities
+    0x30, 20, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00,
+    0x00, 0x0f, 0xac, 0x02, 0x00, 0x00,
 ];
 
-#[derive(Default)]
-struct NlBuf(Vec<u8>);
+#[derive(Debug)]
+struct GenlMsg {
+    family: u16,
+    cmd: u8,
+    attrs: Vec<u8>,
+}
 
-impl NlBuf {
-    fn new_genl(msg_type: u16, flags: u16, seq: u32, cmd: u8) -> Self {
-        let mut b = Self(Vec::with_capacity(256));
-        b.0.extend_from_slice(&0u32.to_ne_bytes()); // nlmsg_len placeholder
-        b.0.extend_from_slice(&msg_type.to_ne_bytes());
-        b.0.extend_from_slice(&flags.to_ne_bytes());
-        b.0.extend_from_slice(&seq.to_ne_bytes());
-        b.0.extend_from_slice(&0u32.to_ne_bytes()); // pid
-        b.0.push(cmd);
-        b.0.push(0); // version
-        b.0.extend_from_slice(&0u16.to_ne_bytes()); // reserved
-        b
+impl NetlinkSerializable for GenlMsg {
+    fn message_type(&self) -> u16 {
+        self.family
     }
-
-    fn finish(&mut self) -> &[u8] {
-        let len = self.0.len() as u32;
-        self.0[0..4].copy_from_slice(&len.to_ne_bytes());
-        &self.0
+    fn buffer_len(&self) -> usize {
+        4 + self.attrs.len()
     }
-
-    fn align4(&mut self) {
-        while !self.0.len().is_multiple_of(4) {
-            self.0.push(0);
-        }
-    }
-
-    fn put_attr(&mut self, attr_type: u16, data: &[u8]) {
-        let len = (4 + data.len()) as u16;
-        self.0.extend_from_slice(&len.to_ne_bytes());
-        self.0.extend_from_slice(&attr_type.to_ne_bytes());
-        self.0.extend_from_slice(data);
-        self.align4();
-    }
-
-    fn put_flag(&mut self, attr_type: u16) {
-        self.put_attr(attr_type, &[]);
-    }
-
-    fn put_u8(&mut self, attr_type: u16, v: u8) {
-        self.put_attr(attr_type, &[v]);
-    }
-
-    fn put_u16(&mut self, attr_type: u16, v: u16) {
-        self.put_attr(attr_type, &v.to_ne_bytes());
-    }
-
-    fn put_u32(&mut self, attr_type: u16, v: u32) {
-        self.put_attr(attr_type, &v.to_ne_bytes());
-    }
-
-    fn start_nest(&mut self, attr_type: u16) -> usize {
-        let pos = self.0.len();
-        self.0.extend_from_slice(&0u16.to_ne_bytes());
-        self.0
-            .extend_from_slice(&(attr_type | NLA_F_NESTED).to_ne_bytes());
-        pos
-    }
-
-    fn end_nest(&mut self, pos: usize) {
-        let len = (self.0.len() - pos) as u16;
-        self.0[pos..pos + 2].copy_from_slice(&len.to_ne_bytes());
+    fn serialize(&self, buf: &mut [u8]) {
+        buf[..4].copy_from_slice(&[self.cmd, 0, 0, 0]);
+        buf[4..].copy_from_slice(&self.attrs);
     }
 }
 
-fn iter_attrs(buf: &[u8]) -> Vec<(u16, &[u8])> {
-    let mut out = Vec::new();
-    let mut off = 0;
-    while off + 4 <= buf.len() {
-        let len = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
-        let typ = u16::from_ne_bytes([buf[off + 2], buf[off + 3]]) & 0x3fff;
-        if len < 4 || off + len > buf.len() {
-            break;
+impl NetlinkDeserializable for GenlMsg {
+    type Error = DecodeError;
+    fn deserialize(h: &NetlinkHeader, p: &[u8]) -> std::result::Result<Self, DecodeError> {
+        if p.len() < 4 {
+            return Err(DecodeError::from("truncated genl header"));
         }
-        out.push((typ, &buf[off + 4..off + len]));
-        off += (len + 3) & !3;
+        Ok(Self {
+            family: h.message_type,
+            cmd: p[0],
+            attrs: p[4..].to_vec(),
+        })
     }
-    out
+}
+
+fn emit_nlas(nlas: &[DefaultNla]) -> Vec<u8> {
+    let mut buf = vec![0u8; nlas.buffer_len()];
+    nlas.emit(&mut buf);
+    buf
+}
+
+fn nla_u8(kind: u16, v: u8) -> DefaultNla {
+    DefaultNla::new(kind, vec![v])
+}
+fn nla_u16(kind: u16, v: u16) -> DefaultNla {
+    DefaultNla::new(kind, v.to_ne_bytes().to_vec())
+}
+fn nla_u32(kind: u16, v: u32) -> DefaultNla {
+    DefaultNla::new(kind, v.to_ne_bytes().to_vec())
+}
+fn nla_flag(kind: u16) -> DefaultNla {
+    DefaultNla::new(kind, Vec::new())
 }
 
 pub(crate) struct Nl80211 {
-    fd: OwnedFd,
+    sock: Socket,
     family_id: u16,
     mlme_mcast: Option<u32>,
     seq: u32,
@@ -187,259 +147,210 @@ pub(crate) struct Nl80211 {
 
 impl Nl80211 {
     pub(crate) fn open() -> Result<Self> {
-        let raw_fd = unsafe {
-            libc::socket(
-                libc::AF_NETLINK,
-                libc::SOCK_RAW | libc::SOCK_CLOEXEC,
-                libc::NETLINK_GENERIC,
-            )
-        };
-        if raw_fd < 0 {
-            bail!("socket(AF_NETLINK) failed: {}", io::Error::last_os_error());
-        }
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
-        addr.nl_family = libc::AF_NETLINK as u16;
-        let rc = unsafe {
-            libc::bind(
-                fd.as_raw_fd(),
-                (&addr as *const libc::sockaddr_nl).cast(),
-                size_of::<libc::sockaddr_nl>() as libc::socklen_t,
-            )
-        };
-        if rc != 0 {
-            bail!("bind(AF_NETLINK) failed: {}", io::Error::last_os_error());
-        }
-        let mut nl = Self {
-            fd,
-            family_id: 0,
-            mlme_mcast: None,
-            seq: 1,
-        };
-        nl.set_recv_timeout(Duration::from_millis(500))?;
-        nl.resolve_family()?;
-        Ok(nl)
-    }
-
-    fn set_recv_timeout(&self, timeout: Duration) -> Result<()> {
+        let mut sock = Socket::new(NETLINK_GENERIC).context("open NETLINK_GENERIC")?;
+        sock.bind_auto().context("bind NETLINK_GENERIC")?;
+        sock.connect(&SocketAddr::new(0, 0))
+            .context("connect NETLINK_GENERIC")?;
         let tv = libc::timeval {
-            tv_sec: timeout.as_secs() as libc::time_t,
-            tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+            tv_sec: 0,
+            tv_usec: 500_000,
         };
         let rc = unsafe {
             libc::setsockopt(
-                self.fd.as_raw_fd(),
+                sock.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_RCVTIMEO,
                 (&tv as *const libc::timeval).cast(),
-                size_of::<libc::timeval>() as libc::socklen_t,
+                std::mem::size_of::<libc::timeval>() as libc::socklen_t,
             )
         };
         if rc != 0 {
             bail!("SO_RCVTIMEO failed: {}", io::Error::last_os_error());
         }
-        Ok(())
-    }
-
-    fn add_membership(&self, group_id: u32) -> Result<()> {
-        let rc = unsafe {
-            libc::setsockopt(
-                self.fd.as_raw_fd(),
-                SOL_NETLINK,
-                NETLINK_ADD_MEMBERSHIP,
-                (&group_id as *const u32).cast(),
-                size_of::<u32>() as libc::socklen_t,
-            )
+        let mut nl = Self {
+            sock,
+            family_id: 0,
+            mlme_mcast: None,
+            seq: 1,
         };
-        if rc != 0 {
-            bail!(
-                "NETLINK_ADD_MEMBERSHIP({group_id}) failed: {}",
-                io::Error::last_os_error()
-            );
-        }
-        Ok(())
+        nl.resolve_family()?;
+        Ok(nl)
     }
 
-    fn next_seq(&mut self) -> u32 {
-        let s = self.seq;
+    fn send(&mut self, flags: u16, family: u16, cmd: u8, attrs: &[DefaultNla]) -> Result<u32> {
+        let seq = self.seq;
         self.seq = self.seq.wrapping_add(1).max(1);
-        s
+        let mut hdr = NetlinkHeader::default();
+        hdr.flags = flags;
+        hdr.sequence_number = seq;
+        let mut req = NetlinkMessage::new(
+            hdr,
+            NetlinkPayload::InnerMessage(GenlMsg {
+                family,
+                cmd,
+                attrs: emit_nlas(attrs),
+            }),
+        );
+        req.finalize();
+        let mut tx = vec![0u8; req.buffer_len()];
+        req.serialize(&mut tx);
+        self.sock.send(&tx, 0).context("netlink send")?;
+        Ok(seq)
     }
 
-    fn send_raw(&self, msg: &[u8]) -> Result<()> {
-        let n = unsafe { libc::send(self.fd.as_raw_fd(), msg.as_ptr().cast(), msg.len(), 0) };
-        if n < 0 || n as usize != msg.len() {
-            bail!("netlink send failed: {}", io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn recv_one(&self, buf: &mut [u8]) -> io::Result<Option<usize>> {
-        let n = unsafe { libc::recv(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if matches!(
-                err.kind(),
-                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) {
-                return Ok(None);
-            }
-            return Err(err);
-        }
-        Ok(Some(n as usize))
-    }
-
-    fn send_and_ack(&mut self, msg: &mut NlBuf, expected_seq: u32) -> Result<()> {
-        self.send_raw(msg.finish())?;
-        let mut buf = vec![0u8; 8192];
-        let deadline = Instant::now() + Duration::from_secs(4);
+    fn recv_until(
+        &self,
+        deadline: Instant,
+        mut on_msg: impl FnMut(NetlinkMessage<GenlMsg>) -> Result<bool>,
+    ) -> Result<bool> {
         while Instant::now() < deadline {
-            let Some(n) = self.recv_one(&mut buf)? else {
-                continue;
+            let rx = match self.sock.recv_from_full() {
+                Ok((rx, _)) => rx,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
             };
             let mut off = 0;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-                let seq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
-                if len < 16 || off + len > n {
+            while off < rx.len() {
+                let msg = NetlinkMessage::<GenlMsg>::deserialize(&rx[off..])
+                    .map_err(|e| anyhow::anyhow!("netlink decode: {e}"))?;
+                let step = (msg.header.length as usize).next_multiple_of(NLMSG_ALIGNTO as usize);
+                if step == 0 {
                     break;
                 }
-                if typ == NLMSG_ERROR && seq == expected_seq && len >= 20 {
-                    let err_code = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap());
-                    if err_code == 0 {
-                        return Ok(());
-                    }
-                    bail!(
-                        "nl80211 error {}: {}",
-                        err_code,
-                        io::Error::from_raw_os_error(-err_code)
-                    );
+                off += step;
+                if on_msg(msg)? {
+                    return Ok(true);
                 }
-                off += (len + 3) & !3;
             }
         }
-        bail!("timed out waiting for nl80211 ACK")
+        Ok(false)
+    }
+
+    fn send_and_ack(&mut self, cmd: u8, attrs: &[DefaultNla]) -> Result<()> {
+        let seq = self.send(NLM_F_REQUEST | NLM_F_ACK, self.family_id, cmd, attrs)?;
+        let done = self.recv_until(Instant::now() + Duration::from_secs(4), |msg| {
+            if msg.header.sequence_number == seq
+                && let NetlinkPayload::Error(err) = msg.payload
+            {
+                return match err.code {
+                    None => Ok(true),
+                    Some(c) => bail!(
+                        "nl80211 error {}: {}",
+                        c.get(),
+                        io::Error::from_raw_os_error(-c.get())
+                    ),
+                };
+            }
+            Ok(false)
+        })?;
+        if !done {
+            bail!("timed out waiting for nl80211 ACK");
+        }
+        Ok(())
     }
 
     fn resolve_family(&mut self) -> Result<()> {
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(GENL_ID_CTRL, NLM_F_REQUEST, seq, CTRL_CMD_GETFAMILY);
-        m.put_attr(CTRL_ATTR_FAMILY_NAME, b"nl80211\0");
-        self.send_raw(m.finish())?;
-
-        let mut buf = vec![0u8; 16384];
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while Instant::now() < deadline {
-            let Some(n) = self.recv_one(&mut buf)? else {
-                continue;
-            };
-            let mut off = 0;
-            while off + 20 <= n {
-                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-                if len < 20 || off + len > n {
-                    break;
-                }
-                if typ == GENL_ID_CTRL {
-                    for (attr, data) in iter_attrs(&buf[off + 20..off + len]) {
-                        if attr == CTRL_ATTR_FAMILY_ID && data.len() == 2 {
-                            self.family_id = u16::from_ne_bytes([data[0], data[1]]);
-                        } else if attr == CTRL_ATTR_MCAST_GROUPS {
-                            for (_, grp) in iter_attrs(data) {
-                                let mut gname = None;
-                                let mut gid = None;
-                                for (ga, gd) in iter_attrs(grp) {
-                                    if ga == CTRL_ATTR_MCAST_GRP_NAME {
-                                        gname = Some(
-                                            String::from_utf8_lossy(gd.trim_ascii_end())
-                                                .trim_end_matches('\0')
-                                                .to_owned(),
-                                        );
-                                    } else if ga == CTRL_ATTR_MCAST_GRP_ID && gd.len() == 4 {
-                                        gid = Some(u32::from_ne_bytes(gd.try_into().unwrap()));
-                                    }
+        let seq = self.send(
+            NLM_F_REQUEST,
+            GENL_ID_CTRL,
+            CTRL_CMD_GETFAMILY,
+            &[DefaultNla::new(
+                CTRL_ATTR_FAMILY_NAME,
+                b"nl80211\0".to_vec(),
+            )],
+        )?;
+        let (mut fam, mut mlme) = (0u16, None);
+        self.recv_until(Instant::now() + Duration::from_secs(2), |msg| {
+            if msg.header.sequence_number != seq {
+                return Ok(false);
+            }
+            if let NetlinkPayload::InnerMessage(g) = msg.payload
+                && g.family == GENL_ID_CTRL
+            {
+                for nla in NlasIterator::new(&g.attrs).flatten() {
+                    if nla.kind() == CTRL_ATTR_FAMILY_ID {
+                        fam = parse_u16(nla.value()).unwrap_or(fam);
+                    } else if nla.kind() == CTRL_ATTR_MCAST_GROUPS {
+                        for grp in NlasIterator::new(nla.value()).flatten() {
+                            let (mut name, mut gid) = (None, None);
+                            for f in NlasIterator::new(grp.value()).flatten() {
+                                if f.kind() == CTRL_ATTR_MCAST_GRP_NAME {
+                                    name = Some(
+                                        String::from_utf8_lossy(f.value())
+                                            .trim_end_matches('\0')
+                                            .to_owned(),
+                                    );
+                                } else if f.kind() == CTRL_ATTR_MCAST_GRP_ID {
+                                    gid = parse_u32(f.value()).ok();
                                 }
-                                if gname.as_deref() == Some("mlme") {
-                                    self.mlme_mcast = gid;
-                                }
+                            }
+                            if name.as_deref() == Some("mlme") {
+                                mlme = gid;
                             }
                         }
                     }
                 }
-                off += (len + 3) & !3;
+                return Ok(fam != 0);
             }
-            if self.family_id != 0 {
-                return Ok(());
-            }
+            Ok(false)
+        })?;
+        if fam == 0 {
+            bail!("failed resolving nl80211 generic netlink family ID");
         }
-        bail!("failed resolving nl80211 generic netlink family ID")
+        self.family_id = fam;
+        self.mlme_mcast = mlme;
+        Ok(())
     }
 
     fn query_wiphy_concurrency(&mut self) -> Result<BTreeMap<u32, (u32, bool)>> {
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(
-            self.family_id,
+        let seq = self.send(
             NLM_F_REQUEST | NLM_F_DUMP,
-            seq,
+            self.family_id,
             NL80211_CMD_GET_WIPHY,
-        );
-        m.put_flag(NL80211_ATTR_SPLIT_WIPHY_DUMP);
-        self.send_raw(m.finish())?;
-
+            &[nla_flag(NL80211_ATTR_SPLIT_WIPHY_DUMP)],
+        )?;
         let mut results: BTreeMap<u32, (u32, bool)> = BTreeMap::new();
-        let mut buf = vec![0u8; 65536];
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while Instant::now() < deadline {
-            let Some(n) = self.recv_one(&mut buf)? else {
-                continue;
-            };
-            let mut off = 0;
-            let mut done = false;
-            while off + 16 <= n {
-                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-                let msg_seq = u32::from_ne_bytes(buf[off + 8..off + 12].try_into().unwrap());
-                if len < 16 || off + len > n {
-                    break;
-                }
-                if typ == NLMSG_DONE && msg_seq == seq {
-                    done = true;
-                    break;
-                }
-                if typ == NLMSG_ERROR && msg_seq == seq && len >= 20 {
-                    let err_code = i32::from_ne_bytes(buf[off + 16..off + 20].try_into().unwrap());
-                    if err_code != 0 {
-                        bail!("GET_WIPHY error {err_code}");
+        self.recv_until(Instant::now() + Duration::from_secs(3), |msg| {
+            if msg.header.sequence_number != seq {
+                return Ok(false);
+            }
+            match msg.payload {
+                NetlinkPayload::Done(_) => return Ok(true),
+                NetlinkPayload::Error(e) => {
+                    if let Some(c) = e.code {
+                        bail!("GET_WIPHY error {}", c.get());
                     }
-                    done = true;
-                    break;
+                    return Ok(true);
                 }
-                if typ == self.family_id && msg_seq == seq && len >= 20 {
-                    let mut wiphy_idx = None;
-                    let mut comb_data = None;
-                    for (attr, data) in iter_attrs(&buf[off + 20..off + len]) {
-                        if attr == NL80211_ATTR_WIPHY && data.len() == 4 {
-                            wiphy_idx = Some(u32::from_ne_bytes(data.try_into().unwrap()));
-                        } else if attr == NL80211_ATTR_INTERFACE_COMBINATIONS {
-                            comb_data = Some(data);
+                NetlinkPayload::InnerMessage(g) if g.family == self.family_id => {
+                    let (mut idx, mut comb) = (None, None);
+                    for n in NlasIterator::new(&g.attrs).flatten() {
+                        if n.kind() == NL80211_ATTR_WIPHY {
+                            idx = parse_u32(n.value()).ok();
+                        } else if n.kind() == NL80211_ATTR_INTERFACE_COMBINATIONS {
+                            comb = Some(n);
                         }
                     }
-                    if let Some(idx) = wiphy_idx {
+                    if let Some(idx) = idx {
                         let entry = results.entry(idx).or_insert((1, false));
-                        if let Some(comb) = comb_data {
-                            let (mm, p2pcl) = parse_wiphy_combinations(comb);
+                        if let Some(c) = comb {
+                            let (mm, p2pcl) = parse_wiphy_combinations(c.value());
                             entry.0 = entry.0.max(mm);
                             entry.1 |= p2pcl;
                         }
                     }
                 }
-                off += (len + 3) & !3;
+                _ => {}
             }
-            if done {
-                break;
-            }
-        }
+            Ok(false)
+        })?;
         Ok(results)
     }
 
@@ -453,62 +364,51 @@ impl Nl80211 {
         timeout: Duration,
     ) -> Result<[u8; 6]> {
         if let Some(grp) = self.mlme_mcast {
-            let _ = self.add_membership(grp);
+            let _ = self.sock.add_membership(grp);
         }
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(
-            self.family_id,
-            NLM_F_REQUEST | NLM_F_ACK,
-            seq,
+        self.send_and_ack(
             NL80211_CMD_CONNECT,
-        );
-        m.put_u32(NL80211_ATTR_IFINDEX, ifindex);
-        m.put_attr(NL80211_ATTR_SSID, ssid.as_bytes());
-        m.put_attr(NL80211_ATTR_MAC, &bssid);
-        m.put_u32(NL80211_ATTR_WIPHY_FREQ, freq_mhz);
-        m.put_u32(NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_OPEN_SYSTEM);
-        m.put_u32(NL80211_ATTR_WPA_VERSIONS, NL80211_WPA_VERSION_2);
-        m.put_u32(NL80211_ATTR_CIPHER_SUITES_PAIRWISE, WLAN_CIPHER_SUITE_CCMP);
-        m.put_u32(NL80211_ATTR_CIPHER_SUITE_GROUP, WLAN_CIPHER_SUITE_CCMP);
-        m.put_u32(NL80211_ATTR_AKM_SUITES, WLAN_AKM_SUITE_PSK);
-        m.put_attr(NL80211_ATTR_IE, &RSN_IE_WPA2_CCMP);
-        m.put_flag(NL80211_ATTR_PRIVACY);
-        m.put_u16(NL80211_ATTR_CONTROL_PORT_ETHERTYPE, ETH_P_PAE);
-        m.put_flag(NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT);
+            &[
+                nla_u32(NL80211_ATTR_IFINDEX, ifindex),
+                DefaultNla::new(NL80211_ATTR_SSID, ssid.as_bytes().to_vec()),
+                DefaultNla::new(NL80211_ATTR_MAC, bssid.to_vec()),
+                nla_u32(NL80211_ATTR_WIPHY_FREQ, freq_mhz),
+                nla_u32(NL80211_ATTR_AUTH_TYPE, NL80211_AUTHTYPE_OPEN_SYSTEM),
+                nla_u32(NL80211_ATTR_WPA_VERSIONS, NL80211_WPA_VERSION_2),
+                nla_u32(NL80211_ATTR_CIPHER_SUITES_PAIRWISE, WLAN_CIPHER_SUITE_CCMP),
+                nla_u32(NL80211_ATTR_CIPHER_SUITE_GROUP, WLAN_CIPHER_SUITE_CCMP),
+                nla_u32(NL80211_ATTR_AKM_SUITES, WLAN_AKM_SUITE_PSK),
+                DefaultNla::new(NL80211_ATTR_IE, RSN_IE_WPA2_CCMP.to_vec()),
+                nla_flag(NL80211_ATTR_PRIVACY),
+                nla_u16(NL80211_ATTR_CONTROL_PORT_ETHERTYPE, ETH_P_PAE),
+                nla_flag(NL80211_ATTR_CONTROL_PORT_NO_ENCRYPT),
+            ],
+        )
+        .context("NL80211_CMD_CONNECT rejected")?;
 
-        self.send_and_ack(&mut m, seq)
-            .context("NL80211_CMD_CONNECT rejected")?;
-
-        let mut buf = vec![0u8; 8192];
-        let deadline = Instant::now() + timeout.min(Duration::from_secs(6));
-        while Instant::now() < deadline {
-            let Some(n) = self.recv_one(&mut buf)? else {
-                continue;
-            };
-            let mut off = 0;
-            while off + 20 <= n {
-                let len = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
-                let typ = u16::from_ne_bytes(buf[off + 4..off + 6].try_into().unwrap());
-                let cmd = buf[off + 16];
-                if len < 20 || off + len > n {
-                    break;
-                }
-                if typ == self.family_id && cmd == NL80211_CMD_CONNECT {
-                    let mut status_code = None;
-                    let mut evt_ifindex = None;
-                    let mut evt_mac = None;
-                    for (attr, data) in iter_attrs(&buf[off + 20..off + len]) {
-                        if attr == NL80211_ATTR_STATUS_CODE && data.len() == 2 {
-                            status_code = Some(u16::from_ne_bytes([data[0], data[1]]));
-                        } else if attr == NL80211_ATTR_IFINDEX && data.len() == 4 {
-                            evt_ifindex = Some(u32::from_ne_bytes(data.try_into().unwrap()));
-                        } else if attr == NL80211_ATTR_MAC && data.len() == 6 {
-                            evt_mac = Some(data.try_into().unwrap());
+        let mut connected = None;
+        self.recv_until(
+            Instant::now() + timeout.min(Duration::from_secs(6)),
+            |msg| {
+                if let NetlinkPayload::InnerMessage(g) = msg.payload
+                    && g.family == self.family_id
+                    && g.cmd == NL80211_CMD_CONNECT
+                {
+                    let (mut status, mut evt_if, mut evt_mac) = (None, None, None);
+                    for n in NlasIterator::new(&g.attrs).flatten() {
+                        match n.kind() {
+                            NL80211_ATTR_STATUS_CODE => status = parse_u16(n.value()).ok(),
+                            NL80211_ATTR_IFINDEX => evt_if = parse_u32(n.value()).ok(),
+                            NL80211_ATTR_MAC => evt_mac = n.value().try_into().ok(),
+                            _ => {}
                         }
                     }
-                    if evt_ifindex == Some(ifindex) {
-                        match status_code {
-                            Some(0) => return Ok(evt_mac.unwrap_or(bssid)),
+                    if evt_if == Some(ifindex) {
+                        match status {
+                            Some(0) => {
+                                connected = Some(evt_mac.unwrap_or(bssid));
+                                return Ok(true);
+                            }
                             Some(code) => {
                                 bail!("NL80211_CMD_CONNECT failed with 802.11 status_code={code}")
                             }
@@ -516,10 +416,10 @@ impl Nl80211 {
                         }
                     }
                 }
-                off += (len + 3) & !3;
-            }
-        }
-        bail!("timed out waiting for NL80211_CMD_CONNECT result event")
+                Ok(false)
+            },
+        )?;
+        connected.context("timed out waiting for NL80211_CMD_CONNECT result event")
     }
 
     /// Install pairwise TK (`pairwise=true`) or group GTK (`pairwise=false`) into `mac80211`.
@@ -532,136 +432,106 @@ impl Nl80211 {
         key_data: &[u8; 16],
         rsc: &[u8; 6],
     ) -> Result<()> {
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(
-            self.family_id,
-            NLM_F_REQUEST | NLM_F_ACK,
-            seq,
-            NL80211_CMD_NEW_KEY,
-        );
-        m.put_u32(NL80211_ATTR_IFINDEX, ifindex);
+        let mut attrs = vec![
+            nla_u32(NL80211_ATTR_IFINDEX, ifindex),
+            nla_u8(NL80211_ATTR_KEY_IDX, key_idx),
+            nla_u32(NL80211_ATTR_KEY_CIPHER, WLAN_CIPHER_SUITE_CCMP),
+            nla_u32(
+                NL80211_ATTR_KEY_TYPE,
+                if pairwise {
+                    NL80211_KEYTYPE_PAIRWISE
+                } else {
+                    NL80211_KEYTYPE_GROUP
+                },
+            ),
+            DefaultNla::new(NL80211_ATTR_KEY_DATA, key_data.to_vec()),
+            DefaultNla::new(NL80211_ATTR_KEY_SEQ, rsc.to_vec()),
+        ];
         if pairwise {
-            m.put_attr(NL80211_ATTR_MAC, &bssid);
+            attrs.push(DefaultNla::new(NL80211_ATTR_MAC, bssid.to_vec()));
         }
-        m.put_u8(NL80211_ATTR_KEY_IDX, key_idx);
-        m.put_u32(NL80211_ATTR_KEY_CIPHER, WLAN_CIPHER_SUITE_CCMP);
-        m.put_u32(
-            NL80211_ATTR_KEY_TYPE,
-            if pairwise {
-                NL80211_KEYTYPE_PAIRWISE
-            } else {
-                NL80211_KEYTYPE_GROUP
-            },
-        );
-        m.put_attr(NL80211_ATTR_KEY_DATA, key_data);
-        m.put_attr(NL80211_ATTR_KEY_SEQ, rsc);
-        self.send_and_ack(&mut m, seq)
+        self.send_and_ack(NL80211_CMD_NEW_KEY, &attrs)
             .context("NL80211_CMD_NEW_KEY failed")?;
 
         if !pairwise {
-            let sseq = self.next_seq();
-            let mut sm = NlBuf::new_genl(
-                self.family_id,
-                NLM_F_REQUEST | NLM_F_ACK,
-                sseq,
+            let _ = self.send_and_ack(
                 NL80211_CMD_SET_KEY,
+                &[
+                    nla_u32(NL80211_ATTR_IFINDEX, ifindex),
+                    nla_u8(NL80211_ATTR_KEY_IDX, key_idx),
+                    nla_flag(NL80211_ATTR_KEY_DEFAULT),
+                    DefaultNla::new(
+                        NL80211_ATTR_KEY_DEFAULT_TYPES | NLA_F_NESTED,
+                        emit_nlas(&[nla_flag(NL80211_KEY_DEFAULT_TYPE_MULTICAST)]),
+                    ),
+                ],
             );
-            sm.put_u32(NL80211_ATTR_IFINDEX, ifindex);
-            sm.put_u8(NL80211_ATTR_KEY_IDX, key_idx);
-            sm.put_flag(NL80211_ATTR_KEY_DEFAULT);
-            let nest = sm.start_nest(NL80211_ATTR_KEY_DEFAULT_TYPES);
-            sm.put_flag(NL80211_KEY_DEFAULT_TYPE_MULTICAST);
-            sm.end_nest(nest);
-            let _ = self.send_and_ack(&mut sm, sseq);
         }
         Ok(())
     }
 
     /// Best-effort `NL80211_CMD_SET_STATION(AUTHORIZED)`.
     pub(crate) fn authorize_station(&mut self, ifindex: u32, bssid: [u8; 6]) {
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(
-            self.family_id,
-            NLM_F_REQUEST | NLM_F_ACK,
-            seq,
-            NL80211_CMD_SET_STATION,
-        );
-        m.put_u32(NL80211_ATTR_IFINDEX, ifindex);
-        m.put_attr(NL80211_ATTR_MAC, &bssid);
+        let auth_bit = (1u32 << 1).to_ne_bytes(); // BIT(NL80211_STA_FLAG_AUTHORIZED)
         let mut flags2 = [0u8; 8];
-        let auth_bit = 1u32 << 1; // BIT(NL80211_STA_FLAG_AUTHORIZED)
-        flags2[0..4].copy_from_slice(&auth_bit.to_ne_bytes());
-        flags2[4..8].copy_from_slice(&auth_bit.to_ne_bytes());
-        m.put_attr(NL80211_ATTR_STA_FLAGS2, &flags2);
-        let _ = self.send_and_ack(&mut m, seq);
+        flags2[..4].copy_from_slice(&auth_bit);
+        flags2[4..].copy_from_slice(&auth_bit);
+        let _ = self.send_and_ack(
+            NL80211_CMD_SET_STATION,
+            &[
+                nla_u32(NL80211_ATTR_IFINDEX, ifindex),
+                DefaultNla::new(NL80211_ATTR_MAC, bssid.to_vec()),
+                DefaultNla::new(NL80211_ATTR_STA_FLAGS2, flags2.to_vec()),
+            ],
+        );
     }
 
     pub(crate) fn disconnect(&mut self, ifindex: u32) {
-        let seq = self.next_seq();
-        let mut m = NlBuf::new_genl(
-            self.family_id,
-            NLM_F_REQUEST | NLM_F_ACK,
-            seq,
+        let _ = self.send_and_ack(
             NL80211_CMD_DISCONNECT,
+            &[nla_u32(NL80211_ATTR_IFINDEX, ifindex)],
         );
-        m.put_u32(NL80211_ATTR_IFINDEX, ifindex);
-        let _ = self.send_and_ack(&mut m, seq);
     }
 }
 
 fn parse_wiphy_combinations(bytes: &[u8]) -> (u32, bool) {
-    let mut best_managed = 1u32;
-    let mut supports_p2pcl = false;
-    for (_, comb) in iter_attrs(bytes) {
-        let mut max_total = 0u32;
-        let mut managed_max = 0u32;
-        let mut p2pcl_separate_max = 0u32;
-        let mut managed_and_p2pcl_shared_max = 0u32;
-        for (field, fdata) in iter_attrs(comb) {
-            if field == NL80211_IFACE_COMB_MAXNUM && fdata.len() == 4 {
-                max_total = u32::from_ne_bytes(fdata.try_into().unwrap());
-            } else if field == NL80211_IFACE_COMB_LIMITS {
-                for (_, limit) in iter_attrs(fdata) {
-                    let mut lmax = 0u32;
-                    let mut has_sta = false;
-                    let mut has_p2pcl = false;
-                    for (lf, ldata) in iter_attrs(limit) {
-                        if lf == NL80211_IFACE_LIMIT_MAX && ldata.len() == 4 {
-                            lmax = u32::from_ne_bytes(ldata.try_into().unwrap());
-                        } else if lf == NL80211_IFACE_LIMIT_TYPES {
-                            for (t, _) in iter_attrs(ldata) {
-                                if t == NL80211_IFTYPE_STATION {
-                                    has_sta = true;
-                                } else if t == NL80211_IFTYPE_P2P_CLIENT {
-                                    has_p2pcl = true;
-                                }
+    let (mut best_managed, mut supports_p2pcl) = (1u32, false);
+    for comb in NlasIterator::new(bytes).flatten() {
+        let (mut max_total, mut managed, mut p2pcl_sep, mut shared) = (0u32, 0u32, 0u32, 0u32);
+        for f in NlasIterator::new(comb.value()).flatten() {
+            if f.kind() == NL80211_IFACE_COMB_MAXNUM {
+                max_total = parse_u32(f.value()).unwrap_or(max_total);
+            } else if f.kind() == NL80211_IFACE_COMB_LIMITS {
+                for lim in NlasIterator::new(f.value()).flatten() {
+                    let (mut lmax, mut sta, mut p2p) = (0u32, false, false);
+                    for lf in NlasIterator::new(lim.value()).flatten() {
+                        if lf.kind() == NL80211_IFACE_LIMIT_MAX {
+                            lmax = parse_u32(lf.value()).unwrap_or(0);
+                        } else if lf.kind() == NL80211_IFACE_LIMIT_TYPES {
+                            for t in NlasIterator::new(lf.value()).flatten() {
+                                sta |= t.kind() == NL80211_IFTYPE_STATION;
+                                p2p |= t.kind() == NL80211_IFTYPE_P2P_CLIENT;
                             }
                         }
                     }
-                    if has_sta && has_p2pcl {
-                        managed_and_p2pcl_shared_max =
-                            managed_and_p2pcl_shared_max.saturating_add(lmax);
-                        managed_max = managed_max.saturating_add(lmax);
-                    } else if has_sta {
-                        managed_max = managed_max.saturating_add(lmax);
-                    } else if has_p2pcl {
-                        p2pcl_separate_max = p2pcl_separate_max.saturating_add(lmax);
+                    if sta && p2p {
+                        managed = managed.saturating_add(lmax);
+                        shared = shared.saturating_add(lmax);
+                    } else if sta {
+                        managed = managed.saturating_add(lmax);
+                    } else if p2p {
+                        p2pcl_sep = p2pcl_sep.saturating_add(lmax);
                     }
                 }
             }
         }
-        let eff_managed = if max_total > 0 {
-            managed_max.min(max_total)
+        best_managed = best_managed.max(if max_total > 0 {
+            managed.min(max_total)
         } else {
-            managed_max
-        };
-        best_managed = best_managed.max(eff_managed);
+            managed
+        });
         let eff_total = if max_total == 0 { u32::MAX } else { max_total };
-        if eff_total >= 2
-            && ((managed_max >= 1 && p2pcl_separate_max >= 1) || managed_and_p2pcl_shared_max >= 2)
-        {
-            supports_p2pcl = true;
-        }
+        supports_p2pcl |= eff_total >= 2 && ((managed >= 1 && p2pcl_sep >= 1) || shared >= 2);
     }
     (best_managed, supports_p2pcl)
 }
@@ -669,11 +539,11 @@ fn parse_wiphy_combinations(bytes: &[u8]) -> (u32, bool) {
 /// Return `true` when `station`'s wiphy cannot run 2 concurrent `managed` interfaces
 /// but *can* run 1 `managed` + 1 `P2P-client` (`__p2pcl`) concurrently (e.g., Intel `iwlwifi`).
 pub(crate) fn station_needs_p2pcl(station: &str) -> bool {
-    let Ok(phy_raw) = std::fs::read_to_string(format!("/sys/class/net/{station}/phy80211/index"))
+    let Ok(phy_idx) = std::fs::read_to_string(format!("/sys/class/net/{station}/phy80211/index"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .ok_or(())
     else {
-        return false;
-    };
-    let Ok(phy_idx) = phy_raw.trim().parse::<u32>() else {
         return false;
     };
     let mut nl = match Nl80211::open() {
@@ -683,32 +553,32 @@ pub(crate) fn station_needs_p2pcl(station: &str) -> bool {
             return false;
         }
     };
-    let map = match nl.query_wiphy_concurrency() {
-        Ok(map) => map,
+    match nl.query_wiphy_concurrency() {
+        Ok(map) => map
+            .get(&phy_idx)
+            .is_some_and(|&(mm, p2pcl)| mm < 2 && p2pcl),
         Err(err) => {
             eprintln!("[hyperclix-p2pd] GET_WIPHY failed for {station}: {err:#}");
-            return false;
+            false
         }
-    };
-    let Some(&(max_managed, p2pcl)) = map.get(&phy_idx) else {
-        eprintln!("[hyperclix-p2pd] phy{phy_idx} missing from GET_WIPHY map ({map:?})");
-        return false;
-    };
-    max_managed < 2 && p2pcl
+    }
 }
 
 pub(crate) fn parse_iw_scan_for_ssid(output: &str, target_ssid: &str) -> Option<([u8; 6], u32)> {
-    let mut cur_bssid: Option<[u8; 6]> = None;
-    let mut cur_freq: u32 = 0;
+    let (mut cur_bssid, mut cur_freq) = (None, 0u32);
     for line in output.lines() {
         let trimmed = line.trim();
         if let Some(rest) = line.strip_prefix("BSS ") {
-            let mac_part = rest.split('(').next().unwrap_or("").trim();
-            cur_bssid = parse_mac(mac_part);
+            cur_bssid = parse_mac(rest.split('(').next().unwrap_or("").trim());
             cur_freq = 0;
         } else if let Some(rest) = trimmed.strip_prefix("freq:") {
-            let num = rest.trim().split('.').next().unwrap_or("");
-            cur_freq = num.parse::<u32>().unwrap_or(0);
+            cur_freq = rest
+                .trim()
+                .split('.')
+                .next()
+                .unwrap_or("")
+                .parse()
+                .unwrap_or(0);
         } else if let Some(rest) = trimmed.strip_prefix("SSID:") {
             let ssid = rest.strip_prefix(' ').unwrap_or(rest);
             if ssid == target_ssid
@@ -730,18 +600,18 @@ fn read_station_freq_mhz(iw: &Path, station: &str) -> Option<u32> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("freq:") {
-            let num = rest.trim().split('.').next().unwrap_or("");
-            if let Ok(freq) = num.parse::<u32>()
-                && freq > 0
-            {
-                return Some(freq);
-            }
-        }
-    }
-    None
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("freq:")?
+                .trim()
+                .split('.')
+                .next()?
+                .parse::<u32>()
+                .ok()
+                .filter(|&f| f > 0)
+        })
 }
 
 pub(crate) fn iw_scan_find_bssid(
@@ -751,25 +621,19 @@ pub(crate) fn iw_scan_find_bssid(
     ssid: &str,
     deadline: Instant,
 ) -> Result<([u8; 6], u32)> {
-    let station_freq = read_station_freq_mhz(iw, station);
-    let station_freq_str = station_freq.map(|f| f.to_string());
-    let mut fast_freqs: Vec<String> = Vec::new();
-    if let Some(f) = &station_freq_str {
-        fast_freqs.push(f.clone());
-    }
+    let station_freq = read_station_freq_mhz(iw, station).map(|f| f.to_string());
+    let mut fast_freqs: Vec<String> = station_freq.iter().cloned().collect();
     for f in [
         "2412", "2437", "2462", "5180", "5745", "5200", "5220", "5240", "5765", "5785", "5805",
     ] {
-        if !fast_freqs.iter().any(|existing| existing == f) {
+        if !fast_freqs.iter().any(|e| e == f) {
             fast_freqs.push(f.to_owned());
         }
     }
 
     let scan_start = Instant::now();
     let scan_deadline = deadline.min(scan_start + Duration::from_secs(10));
-    let mut attempt = 0u32;
-    let mut last_err = String::new();
-    let mut did_5g_probe = false;
+    let (mut attempt, mut did_5g_probe, mut last_err) = (0u32, false, String::new());
     while Instant::now() < scan_deadline {
         attempt += 1;
         let elapsed = scan_start.elapsed();
@@ -780,30 +644,27 @@ pub(crate) fn iw_scan_find_bssid(
         let (mode, directed) = if elapsed < Duration::from_secs(6) {
             if attempt.is_multiple_of(6) {
                 cmd.args(["freq", "2412", "2437", "2462"]);
-                ("2.4g+wild".to_owned(), false)
+                ("2.4g+wild", false)
             } else if attempt.is_multiple_of(3) {
                 cmd.args(["freq", "2412"]);
-                ("2412+ssid".to_owned(), true)
+                ("2412+ssid", true)
             } else if !did_5g_probe && elapsed >= Duration::from_secs(3) {
                 did_5g_probe = true;
-                if let Some(f) = &station_freq_str {
-                    cmd.args(["freq", f, "5180"]);
-                    (format!("5g({f},5180)+wild"), false)
-                } else {
-                    cmd.args(["freq", "5180", "5745"]);
-                    ("5g(5180,5745)+wild".to_owned(), false)
-                }
+                match &station_freq {
+                    Some(f) => cmd.args(["freq", f, "5180"]),
+                    None => cmd.args(["freq", "5180", "5745"]),
+                };
+                ("5g+wild", false)
             } else {
                 cmd.args(["freq", "2412"]);
-                ("2412+wild".to_owned(), false)
+                ("2412+wild", false)
             }
         } else if attempt.is_multiple_of(2) {
             cmd.args(["freq", "2412", "2437", "2462"]);
-            ("2.4g+wild".to_owned(), false)
+            ("2.4g+wild", false)
         } else {
-            cmd.arg("freq");
-            cmd.args(&fast_freqs);
-            ("common+wild".to_owned(), false)
+            cmd.arg("freq").args(&fast_freqs);
+            ("common+wild", false)
         };
         if directed {
             cmd.args(["ssid", ssid]);
@@ -816,8 +677,8 @@ pub(crate) fn iw_scan_find_bssid(
                 if let Some(hit) = parse_iw_scan_for_ssid(&text, ssid) {
                     return Ok(hit);
                 }
-                let bss_count = text.lines().filter(|l| l.starts_with("BSS ")).count();
-                last_err = format!("iw({mode}) ok but SSID absent (bss={bss_count})");
+                let bss = text.lines().filter(|l| l.starts_with("BSS ")).count();
+                last_err = format!("iw({mode}) ok but SSID absent (bss={bss})");
             }
             Ok(o) => {
                 let stderr = String::from_utf8_lossy(&o.stderr).trim().to_owned();
@@ -826,9 +687,7 @@ pub(crate) fn iw_scan_find_bssid(
                 }
                 last_err = format!("iw({mode}) exit {}: {stderr}", o.status);
             }
-            Err(e) => {
-                last_err = format!("spawn iw failed: {e}");
-            }
+            Err(e) => last_err = format!("spawn iw failed: {e}"),
         }
         std::thread::sleep(backoff);
     }
@@ -858,32 +717,30 @@ BSS ce:cd:61:62:77:cc(on hcp2p0)
 
     #[test]
     fn parses_iwlwifi_single_managed_plus_p2pcl() {
-        let mut sta_types = NlBuf(Vec::new());
-        sta_types.put_flag(NL80211_IFTYPE_STATION);
-        let mut sta_limit = NlBuf(Vec::new());
-        sta_limit.put_u32(NL80211_IFACE_LIMIT_MAX, 1);
-        sta_limit.put_attr(NL80211_IFACE_LIMIT_TYPES, &sta_types.0);
-
-        let mut p2p_types = NlBuf(Vec::new());
-        p2p_types.put_flag(NL80211_IFTYPE_P2P_CLIENT);
-        let mut p2p_limit = NlBuf(Vec::new());
-        p2p_limit.put_u32(NL80211_IFACE_LIMIT_MAX, 1);
-        p2p_limit.put_attr(NL80211_IFACE_LIMIT_TYPES, &p2p_types.0);
-
-        let mut limits = NlBuf(Vec::new());
-        let p1 = limits.start_nest(1);
-        limits.0.extend_from_slice(&sta_limit.0);
-        limits.end_nest(p1);
-        let p2 = limits.start_nest(2);
-        limits.0.extend_from_slice(&p2p_limit.0);
-        limits.end_nest(p2);
-
-        let mut comb = NlBuf(Vec::new());
-        let pc = comb.start_nest(1);
-        comb.put_u32(NL80211_IFACE_COMB_MAXNUM, 3);
-        comb.put_attr(NL80211_IFACE_COMB_LIMITS, &limits.0);
-        comb.end_nest(pc);
-
-        assert_eq!(parse_wiphy_combinations(&comb.0), (1, true));
+        let sta_lim = emit_nlas(&[
+            nla_u32(NL80211_IFACE_LIMIT_MAX, 1),
+            DefaultNla::new(
+                NL80211_IFACE_LIMIT_TYPES,
+                emit_nlas(&[nla_flag(NL80211_IFTYPE_STATION)]),
+            ),
+        ]);
+        let p2p_lim = emit_nlas(&[
+            nla_u32(NL80211_IFACE_LIMIT_MAX, 1),
+            DefaultNla::new(
+                NL80211_IFACE_LIMIT_TYPES,
+                emit_nlas(&[nla_flag(NL80211_IFTYPE_P2P_CLIENT)]),
+            ),
+        ]);
+        let comb = emit_nlas(&[
+            nla_u32(NL80211_IFACE_COMB_MAXNUM, 3),
+            DefaultNla::new(
+                NL80211_IFACE_COMB_LIMITS,
+                emit_nlas(&[DefaultNla::new(1, sta_lim), DefaultNla::new(2, p2p_lim)]),
+            ),
+        ]);
+        assert_eq!(
+            parse_wiphy_combinations(&emit_nlas(&[DefaultNla::new(1, comb)])),
+            (1, true)
+        );
     }
 }

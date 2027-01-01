@@ -45,6 +45,58 @@ pub(crate) const MIN_WINDOW_SIDE_PX: f32 = 320.0;
 const GAIN_STEP_BP: u32 = 500;
 const GAIN_MAX_PCT: u32 = GAIN_MAX_BP / 100;
 
+fn step_volume(media: &MediaSession, delta_bp: i32) {
+    let cur = if media.is_muted() {
+        0
+    } else {
+        media.gain_basis_points()
+    };
+    let next = if delta_bp >= 0 {
+        cur.saturating_add(delta_bp as u32)
+    } else {
+        cur.saturating_sub(delta_bp.unsigned_abs())
+    };
+    media.set_gain_basis_points(next);
+}
+
+fn caption_button(
+    id: &'static str,
+    icon: ComponentIconName,
+    area: WindowControlArea,
+    hover_bg: gpui::Hsla,
+    active_bg: gpui::Hsla,
+    hover_fg: gpui::Hsla,
+    on_linux_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .flex()
+        .w(TITLE_BAR_HEIGHT)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+        .active(move |s| s.bg(active_bg).text_color(hover_fg))
+        .when(USE_NATIVE_CAPTION_CONTROLS, |btn| {
+            btn.window_control_area(area)
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+        })
+        .when(!USE_NATIVE_CAPTION_CONTROLS, |btn| {
+            btn.on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(move |ev, window, cx| {
+                cx.stop_propagation();
+                on_linux_click(ev, window, cx);
+            })
+        })
+        .child(Icon::new(icon).small())
+        .into_any_element()
+}
+
 fn parse_volume_percent(raw: &str) -> Option<u32> {
     let trimmed = raw.trim().trim_end_matches('%').trim();
     if trimmed.is_empty() {
@@ -308,7 +360,7 @@ impl ViewerWindow {
             window,
             |this, _, event: &InputEvent, window, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                    this.commit_volume_edit(window, cx);
+                    this.finish_volume_edit(true, window, cx);
                 }
             },
         )
@@ -359,43 +411,30 @@ impl ViewerWindow {
         }
     }
 
-    fn effective_gain_bp(&self) -> u32 {
-        if self.media.is_muted() {
+    fn begin_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let bp = if self.media.is_muted() {
             0
         } else {
             self.media.gain_basis_points()
-        }
-    }
-
-    fn begin_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let pct = (self.effective_gain_bp() / 100).to_string();
+        };
         self.editing_volume = true;
         self.volume_input.update(cx, |input, cx| {
-            input.set_value(pct, window, cx);
+            input.set_value((bp / 100).to_string(), window, cx);
             input.focus(window, cx);
             input.select_all(window, cx);
         });
         cx.notify();
     }
 
-    fn commit_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn finish_volume_edit(&mut self, commit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editing_volume {
             return;
         }
-        let raw = self.volume_input.read(cx).value().to_string();
+        let raw = commit.then(|| self.volume_input.read(cx).value().to_string());
         self.editing_volume = false;
-        if let Some(pct) = parse_volume_percent(&raw) {
+        if let Some(pct) = raw.as_deref().and_then(parse_volume_percent) {
             self.media.set_gain_basis_points(pct * 100);
         }
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    fn cancel_volume_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editing_volume {
-            return;
-        }
-        self.editing_volume = false;
         self.focus.focus(window, cx);
         cx.notify();
     }
@@ -871,7 +910,7 @@ impl ViewerWindow {
                                             if !*open {
                                                 let _ =
                                                     weak_popover_close.update(cx, |this, cx| {
-                                                        this.commit_volume_edit(window, cx);
+                                                        this.finish_volume_edit(true, window, cx);
                                                     });
                                             }
                                         })
@@ -935,15 +974,9 @@ impl ViewerWindow {
                                                         .xsmall()
                                                         .on_click(cx.listener(
                                                             move |_, _, _, cx| {
-                                                                let cur = if m_down.is_muted() {
-                                                                    0
-                                                                } else {
-                                                                    m_down.gain_basis_points()
-                                                                };
-                                                                m_down.set_gain_basis_points(
-                                                                    cur.saturating_sub(
-                                                                        GAIN_STEP_BP,
-                                                                    ),
+                                                                step_volume(
+                                                                    &m_down,
+                                                                    -(GAIN_STEP_BP as i32),
                                                                 );
                                                                 cx.notify();
                                                             },
@@ -955,8 +988,8 @@ impl ViewerWindow {
                                                         .on_action(move |_: &Escape, window, cx| {
                                                             let _ =
                                                                 weak_esc.update(cx, |this, cx| {
-                                                                    this.cancel_volume_edit(
-                                                                        window, cx,
+                                                                    this.finish_volume_edit(
+                                                                        false, window, cx,
                                                                     );
                                                                 });
                                                         })
@@ -1002,15 +1035,9 @@ impl ViewerWindow {
                                                         .xsmall()
                                                         .on_click(cx.listener(
                                                             move |_, _, _, cx| {
-                                                                let cur = if m_up.is_muted() {
-                                                                    0
-                                                                } else {
-                                                                    m_up.gain_basis_points()
-                                                                };
-                                                                m_up.set_gain_basis_points(
-                                                                    cur.saturating_add(
-                                                                        GAIN_STEP_BP,
-                                                                    ),
+                                                                step_volume(
+                                                                    &m_up,
+                                                                    GAIN_STEP_BP as i32,
                                                                 );
                                                                 cx.notify();
                                                             },
@@ -1091,69 +1118,25 @@ impl ViewerWindow {
                         .items_center()
                         .child(div().w(px(1.)).h(px(14.)).bg(border_color))
                         .when(show_minimize, |controls| {
-                            controls.child(
-                                div()
-                                    .id("vw-win-min")
-                                    .flex()
-                                    .w(TITLE_BAR_HEIGHT)
-                                    .h_full()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(move |s| s.bg(secondary_hover).text_color(secondary_fg))
-                                    .active(move |s| {
-                                        s.bg(secondary_active).text_color(secondary_fg)
-                                    })
-                                    .when(USE_NATIVE_CAPTION_CONTROLS, |btn| {
-                                        btn.window_control_area(WindowControlArea::Min)
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                window.prevent_default();
-                                            })
-                                    })
-                                    .when(!USE_NATIVE_CAPTION_CONTROLS, |btn| {
-                                        btn.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                            window.prevent_default();
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(
-                                            |_, window, cx| {
-                                                cx.stop_propagation();
-                                                window.minimize_window();
-                                            },
-                                        )
-                                    })
-                                    .child(Icon::new(ComponentIconName::WindowMinimize).small()),
-                            )
+                            controls.child(caption_button(
+                                "vw-win-min",
+                                ComponentIconName::WindowMinimize,
+                                WindowControlArea::Min,
+                                secondary_hover,
+                                secondary_active,
+                                secondary_fg,
+                                |_, window, _| window.minimize_window(),
+                            ))
                         })
-                        .child(
-                            div()
-                                .id("vw-win-close")
-                                .flex()
-                                .w(TITLE_BAR_HEIGHT)
-                                .h_full()
-                                .items_center()
-                                .justify_center()
-                                .hover(move |s| s.bg(danger).text_color(danger_fg))
-                                .active(move |s| s.bg(danger_active).text_color(danger_fg))
-                                .when(USE_NATIVE_CAPTION_CONTROLS, |btn| {
-                                    btn.window_control_area(WindowControlArea::Close)
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                })
-                                .when(!USE_NATIVE_CAPTION_CONTROLS, |btn| {
-                                    btn.on_mouse_down(MouseButton::Left, |_, window, cx| {
-                                        window.prevent_default();
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(
-                                        |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.close_self(window, cx);
-                                        },
-                                    ))
-                                })
-                                .child(Icon::new(ComponentIconName::WindowClose).small()),
-                        ),
+                        .child(caption_button(
+                            "vw-win-close",
+                            ComponentIconName::WindowClose,
+                            WindowControlArea::Close,
+                            danger,
+                            danger_active,
+                            danger_fg,
+                            cx.listener(|this, _, window, cx| this.close_self(window, cx)),
+                        )),
                 )
             })
             .into_any_element()

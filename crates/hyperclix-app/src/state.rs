@@ -361,7 +361,7 @@ impl AppState {
         if !self.config.notify_on_transfer
             && let Some(n) = &mut self.notifications
         {
-            let _ = n.clear_all_transfers().await;
+            let _ = n.clear_transfers(None).await;
         }
         Ok(())
     }
@@ -609,7 +609,7 @@ impl AppState {
             }
             if let Some(n) = &mut self.notifications {
                 let _ = n.call(self.config.language, id, None).await;
-                let _ = n.clear_session_transfers(id).await;
+                let _ = n.clear_transfers(Some(id)).await;
             }
             self.stop_unused_monitor();
         }

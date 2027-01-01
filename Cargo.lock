@@ -3334,6 +3334,8 @@ dependencies = [
  "hex",
  "hmac",
  "libc",
+ "netlink-packet-core",
+ "netlink-sys",
  "pbkdf2",
  "rand 0.8.8",
  "rtnetlink",

@@ -43,22 +43,19 @@ impl Backend {
     pub async fn show_progress(
         &self,
         replace_id: Option<u32>,
-        notice: &ProgressNotice<'_>,
+        notice: ProgressNotice,
         actions: &[&str],
     ) -> Result<u32> {
-        let detail = match (notice.value_label.is_empty(), notice.status.is_empty()) {
-            (false, false) => format!("{} · {}", notice.value_label, notice.status),
-            (false, true) => notice.value_label.to_owned(),
-            (true, false) => notice.status.to_owned(),
-            (true, true) => String::new(),
-        };
-        let body = if notice.subtitle.is_empty() {
-            detail
-        } else if detail.is_empty() {
-            notice.subtitle.to_owned()
-        } else {
-            format!("{}\n{detail}", notice.subtitle)
-        };
+        let detail = [notice.value_label.as_str(), notice.status.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let body = [notice.subtitle.as_str(), detail.as_str()]
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
         let mut hints = HashMap::<&str, Value<'_>>::new();
         if let Some(ratio) = notice.progress {
             let pct = (ratio.clamp(0.0, 1.0) * 100.0).round() as i32;
@@ -69,7 +66,7 @@ impl Backend {
         }
         self.notify(
             replace_id.unwrap_or(0),
-            notice.title,
+            &notice.title,
             &body,
             actions,
             hints,

@@ -42,22 +42,16 @@ const TOAST_ICON_PNG: &[u8] = include_bytes!("../../../assets/icons/128x128.png"
 
 static AUMID_INIT: Once = Once::new();
 
+enum ToastKind {
+    Text { body: String, incoming_call: bool },
+    Progress(ProgressNotice),
+}
+
 enum Cmd {
-    Show {
+    Emit {
         replace_id: Option<u32>,
         title: String,
-        body: String,
-        actions: Vec<(String, String)>,
-        timeout: i32,
-        reply: oneshot::Sender<Result<u32>>,
-    },
-    ShowProgress {
-        replace_id: Option<u32>,
-        title: String,
-        subtitle: String,
-        status: String,
-        value_label: String,
-        progress: Option<f32>,
+        kind: ToastKind,
         actions: Vec<(String, String)>,
         reply: oneshot::Sender<Result<u32>>,
     },
@@ -128,36 +122,49 @@ impl Backend {
         actions: &[&str],
         timeout: i32,
     ) -> Result<u32> {
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Cmd::Show {
-                replace_id,
-                title: title.to_owned(),
+        self.emit(
+            replace_id,
+            title.to_owned(),
+            ToastKind::Text {
                 body: body.to_owned(),
-                actions: action_pairs(actions),
-                timeout,
-                reply,
-            })
-            .map_err(|_| anyhow!("Windows notification worker stopped"))?;
-        rx.await.context("Windows notification worker dropped")?
+                incoming_call: timeout == 0,
+            },
+            actions,
+        )
+        .await
     }
 
     pub async fn show_progress(
         &self,
         replace_id: Option<u32>,
-        notice: &ProgressNotice<'_>,
+        notice: ProgressNotice,
         actions: &[&str],
     ) -> Result<u32> {
+        let title = notice.title.clone();
+        self.emit(replace_id, title, ToastKind::Progress(notice), actions)
+            .await
+    }
+
+    async fn emit(
+        &self,
+        replace_id: Option<u32>,
+        title: String,
+        kind: ToastKind,
+        actions: &[&str],
+    ) -> Result<u32> {
+        let pairs = actions
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[k, l]| (k.to_owned(), l.to_owned()))
+            .collect();
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
-            .send(Cmd::ShowProgress {
+            .send(Cmd::Emit {
                 replace_id,
-                title: notice.title.to_owned(),
-                subtitle: notice.subtitle.to_owned(),
-                status: notice.status.to_owned(),
-                value_label: notice.value_label.to_owned(),
-                progress: notice.progress,
-                actions: action_pairs(actions),
+                title,
+                kind,
+                actions: pairs,
                 reply,
             })
             .map_err(|_| anyhow!("Windows notification worker stopped"))?;
@@ -202,21 +209,6 @@ impl Drop for Backend {
     }
 }
 
-fn action_pairs(actions: &[&str]) -> Vec<(String, String)> {
-    actions
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[key, label]| (key.to_owned(), label.to_owned()))
-        .collect()
-}
-
-fn alloc_id(next_id: &mut u32) -> u32 {
-    let id = *next_id;
-    *next_id = next_id.wrapping_add(1).max(1);
-    id
-}
-
 fn run_toast_worker(
     cmd_tx: std_mpsc::Sender<Cmd>,
     cmd_rx: std_mpsc::Receiver<Cmd>,
@@ -246,75 +238,32 @@ fn run_toast_worker(
 
     while let Ok(cmd) = cmd_rx.recv() {
         match cmd {
-            Cmd::Show {
+            Cmd::Emit {
                 replace_id,
                 title,
-                body,
-                actions,
-                timeout,
-                reply,
-            } => {
-                let id = replace_id.unwrap_or_else(|| alloc_id(&mut next_id));
-                if let Some(old) = active.remove(&id) {
-                    old.emitted.store(true, Ordering::Release);
-                }
-                let res = show_toast(
-                    &notifier, id, &title, &body, &actions, timeout, &event_tx, &cmd_tx,
-                );
-                match res {
-                    Ok(entry) => {
-                        active.insert(id, entry);
-                        let _ = reply.send(Ok(id));
-                    }
-                    Err(err) => {
-                        let _ = reply.send(Err(err));
-                    }
-                }
-            }
-            Cmd::ShowProgress {
-                replace_id,
-                title,
-                subtitle,
-                status,
-                value_label,
-                progress,
+                kind,
                 actions,
                 reply,
             } => {
-                if let Some(id) = replace_id
+                if let ToastKind::Progress(ref notice) = kind
+                    && let Some(id) = replace_id
                     && let Some(entry) = active.get_mut(&id)
                     && entry.is_progress
                 {
                     entry.seq = entry.seq.saturating_add(1);
-                    let res = update_progress_toast(
-                        &notifier,
-                        id,
-                        &subtitle,
-                        &status,
-                        &value_label,
-                        progress,
-                        entry.seq,
-                    );
-                    let _ = reply.send(res.map(|()| id));
+                    let _ = reply
+                        .send(update_progress_toast(&notifier, id, notice, entry.seq).map(|()| id));
                     continue;
                 }
-                let id = replace_id.unwrap_or_else(|| alloc_id(&mut next_id));
+                let id = replace_id.unwrap_or_else(|| {
+                    let id = next_id;
+                    next_id = next_id.wrapping_add(1).max(1);
+                    id
+                });
                 if let Some(old) = active.remove(&id) {
                     old.emitted.store(true, Ordering::Release);
                 }
-                let res = show_progress_toast(
-                    &notifier,
-                    id,
-                    &title,
-                    &subtitle,
-                    &status,
-                    &value_label,
-                    progress,
-                    &actions,
-                    &event_tx,
-                    &cmd_tx,
-                );
-                match res {
+                match send_toast(&notifier, id, &title, &kind, &actions, &event_tx, &cmd_tx) {
                     Ok(entry) => {
                         active.insert(id, entry);
                         let _ = reply.send(Ok(id));
@@ -413,60 +362,23 @@ fn ensure_toast_icon_file() -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-fn append_actions(
-    doc: &XmlDocument,
-    toast: &windows::Data::Xml::Dom::XmlElement,
-    actions: &[(String, String)],
-) -> Result<()> {
-    if actions.is_empty() {
-        return Ok(());
-    }
-    let actions_el = doc.CreateElement(h!("actions"))?;
-    toast.AppendChild(&actions_el)?;
-    for (key, label) in actions {
-        let act = doc.CreateElement(h!("action"))?;
-        act.SetAttribute(h!("content"), &HSTRING::from(label.as_str()))?;
-        act.SetAttribute(h!("arguments"), &HSTRING::from(key.as_str()))?;
-        act.SetAttribute(h!("activationType"), h!("foreground"))?;
-        actions_el.AppendChild(&act)?;
-    }
-    Ok(())
-}
-
 fn build_toast_xml(
     title: &str,
-    body: &str,
+    kind: &ToastKind,
     actions: &[(String, String)],
-    incoming_call: bool,
 ) -> Result<XmlDocument> {
     let doc = XmlDocument::new().context("XmlDocument::new")?;
     let toast = doc.CreateElement(h!("toast"))?;
     toast.SetAttribute(h!("launch"), h!("default"))?;
-    if incoming_call {
+    if matches!(
+        kind,
+        ToastKind::Text {
+            incoming_call: true,
+            ..
+        }
+    ) {
         toast.SetAttribute(h!("scenario"), h!("incomingCall"))?;
     }
-    doc.AppendChild(&toast)?;
-
-    let visual = doc.CreateElement(h!("visual"))?;
-    toast.AppendChild(&visual)?;
-    let binding = doc.CreateElement(h!("binding"))?;
-    binding.SetAttribute(h!("template"), h!("ToastGeneric"))?;
-    visual.AppendChild(&binding)?;
-
-    for text in [title, body] {
-        let el = doc.CreateElement(h!("text"))?;
-        el.SetInnerText(&HSTRING::from(text))?;
-        binding.AppendChild(&el)?;
-    }
-
-    append_actions(&doc, &toast, actions)?;
-    Ok(doc)
-}
-
-fn build_progress_toast_xml(title: &str, actions: &[(String, String)]) -> Result<XmlDocument> {
-    let doc = XmlDocument::new().context("XmlDocument::new")?;
-    let toast = doc.CreateElement(h!("toast"))?;
-    toast.SetAttribute(h!("launch"), h!("default"))?;
     doc.AppendChild(&toast)?;
 
     let visual = doc.CreateElement(h!("visual"))?;
@@ -479,53 +391,96 @@ fn build_progress_toast_xml(title: &str, actions: &[(String, String)]) -> Result
     title_el.SetInnerText(&HSTRING::from(title))?;
     binding.AppendChild(&title_el)?;
 
-    let progress = doc.CreateElement(h!("progress"))?;
-    progress.SetAttribute(h!("title"), h!("{progressTitle}"))?;
-    progress.SetAttribute(h!("value"), h!("{progressValue}"))?;
-    progress.SetAttribute(h!("valueStringOverride"), h!("{progressValueString}"))?;
-    progress.SetAttribute(h!("status"), h!("{progressStatus}"))?;
-    binding.AppendChild(&progress)?;
+    match kind {
+        ToastKind::Text { body, .. } => {
+            let body_el = doc.CreateElement(h!("text"))?;
+            body_el.SetInnerText(&HSTRING::from(body.as_str()))?;
+            binding.AppendChild(&body_el)?;
+        }
+        ToastKind::Progress(_) => {
+            let progress = doc.CreateElement(h!("progress"))?;
+            progress.SetAttribute(h!("title"), h!("{progressTitle}"))?;
+            progress.SetAttribute(h!("value"), h!("{progressValue}"))?;
+            progress.SetAttribute(h!("valueStringOverride"), h!("{progressValueString}"))?;
+            progress.SetAttribute(h!("status"), h!("{progressStatus}"))?;
+            binding.AppendChild(&progress)?;
+        }
+    }
 
-    append_actions(&doc, &toast, actions)?;
+    if !actions.is_empty() {
+        let actions_el = doc.CreateElement(h!("actions"))?;
+        toast.AppendChild(&actions_el)?;
+        for (key, label) in actions {
+            let act = doc.CreateElement(h!("action"))?;
+            act.SetAttribute(h!("content"), &HSTRING::from(label.as_str()))?;
+            act.SetAttribute(h!("arguments"), &HSTRING::from(key.as_str()))?;
+            act.SetAttribute(h!("activationType"), h!("foreground"))?;
+            actions_el.AppendChild(&act)?;
+        }
+    }
     Ok(doc)
 }
 
-fn build_progress_data(
-    subtitle: &str,
-    status: &str,
-    value_label: &str,
-    progress: Option<f32>,
-    seq: u32,
-) -> Result<NotificationData> {
+fn build_progress_data(notice: &ProgressNotice, seq: u32) -> Result<NotificationData> {
     let data = NotificationData::new().context("NotificationData::new")?;
     data.SetSequenceNumber(seq).context("SetSequenceNumber")?;
     let values = data.Values().context("NotificationData::Values")?;
-    let value_str = progress
+    let value_str = notice
+        .progress
         .map(|r| format!("{:.4}", r.clamp(0.0, 1.0)))
         .unwrap_or_else(|| "indeterminate".to_owned());
-    values.Insert(h!("progressTitle"), &HSTRING::from(subtitle))?;
+    values.Insert(
+        h!("progressTitle"),
+        &HSTRING::from(notice.subtitle.as_str()),
+    )?;
     values.Insert(h!("progressValue"), &HSTRING::from(value_str))?;
-    values.Insert(h!("progressValueString"), &HSTRING::from(value_label))?;
-    values.Insert(h!("progressStatus"), &HSTRING::from(status))?;
+    values.Insert(
+        h!("progressValueString"),
+        &HSTRING::from(notice.value_label.as_str()),
+    )?;
+    values.Insert(h!("progressStatus"), &HSTRING::from(notice.status.as_str()))?;
     Ok(data)
 }
 
-fn attach_toast_handlers(
-    toast: &ToastNotification,
+fn send_toast(
+    notifier: &ToastNotifier,
     id: u32,
+    title: &str,
+    kind: &ToastKind,
+    actions: &[(String, String)],
     event_tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
     cmd_tx: &std_mpsc::Sender<Cmd>,
-) -> Result<Arc<AtomicBool>> {
-    let emitted = Arc::new(AtomicBool::new(false));
+) -> Result<ActiveToast> {
+    let doc = build_toast_xml(title, kind, actions)?;
+    let toast =
+        ToastNotification::CreateToastNotification(&doc).context("CreateToastNotification")?;
+    let is_progress = if let ToastKind::Progress(notice) = kind {
+        let data = build_progress_data(notice, 1)?;
+        toast.SetData(&data).context("ToastNotification::SetData")?;
+        true
+    } else {
+        false
+    };
+    let _ = toast.SetTag(&HSTRING::from(format!("hc-{id}")));
+    let _ = toast.SetGroup(&HSTRING::from(TOAST_GROUP));
 
-    let act_tx = event_tx.clone();
-    let act_cmd = cmd_tx.clone();
-    let act_done = Arc::clone(&emitted);
+    let emitted = Arc::new(AtomicBool::new(false));
+    let emit_once = |flag: &Arc<AtomicBool>,
+                     tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
+                     cmd: &std_mpsc::Sender<Cmd>,
+                     action: Option<String>| {
+        if !flag.swap(true, Ordering::AcqRel) {
+            let _ = tx.send((id, action));
+            let _ = cmd.send(Cmd::Done {
+                id,
+                emitted: Arc::clone(flag),
+            });
+        }
+    };
+
+    let (act_tx, act_cmd, act_done) = (event_tx.clone(), cmd_tx.clone(), Arc::clone(&emitted));
     toast.Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
         move |_, args| {
-            if act_done.swap(true, Ordering::AcqRel) {
-                return Ok(());
-            }
             let action = args
                 .as_ref()
                 .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
@@ -533,35 +488,21 @@ fn attach_toast_handlers(
                 .map(|s| s.to_string())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "default".to_owned());
-            let _ = act_tx.send((id, Some(action)));
-            let _ = act_cmd.send(Cmd::Done {
-                id,
-                emitted: Arc::clone(&act_done),
-            });
+            emit_once(&act_done, &act_tx, &act_cmd, Some(action));
             Ok(())
         },
     ))?;
 
-    let dis_tx = event_tx.clone();
-    let dis_cmd = cmd_tx.clone();
-    let dis_done = Arc::clone(&emitted);
+    let (dis_tx, dis_cmd, dis_done) = (event_tx.clone(), cmd_tx.clone(), Arc::clone(&emitted));
     toast.Dismissed(&TypedEventHandler::<
         ToastNotification,
         ToastDismissedEventArgs,
     >::new(move |_, _| {
-        if !dis_done.swap(true, Ordering::AcqRel) {
-            let _ = dis_tx.send((id, None));
-            let _ = dis_cmd.send(Cmd::Done {
-                id,
-                emitted: Arc::clone(&dis_done),
-            });
-        }
+        emit_once(&dis_done, &dis_tx, &dis_cmd, None);
         Ok(())
     }))?;
 
-    let fail_tx = event_tx.clone();
-    let fail_cmd = cmd_tx.clone();
-    let fail_done = Arc::clone(&emitted);
+    let (fail_tx, fail_cmd, fail_done) = (event_tx.clone(), cmd_tx.clone(), Arc::clone(&emitted));
     toast.Failed(
         &TypedEventHandler::<ToastNotification, ToastFailedEventArgs>::new(move |_, args| {
             if let Some(a) = args.as_ref()
@@ -569,92 +510,27 @@ fn attach_toast_handlers(
             {
                 tracing::warn!(id, ?code, "Windows toast notification failed");
             }
-            if !fail_done.swap(true, Ordering::AcqRel) {
-                let _ = fail_tx.send((id, None));
-                let _ = fail_cmd.send(Cmd::Done {
-                    id,
-                    emitted: Arc::clone(&fail_done),
-                });
-            }
+            emit_once(&fail_done, &fail_tx, &fail_cmd, None);
             Ok(())
         }),
     )?;
 
-    Ok(emitted)
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal WinRT toast builder forwarding title/body/actions/timeout and worker channels"
-)]
-fn show_toast(
-    notifier: &ToastNotifier,
-    id: u32,
-    title: &str,
-    body: &str,
-    actions: &[(String, String)],
-    timeout: i32,
-    event_tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
-    cmd_tx: &std_mpsc::Sender<Cmd>,
-) -> Result<ActiveToast> {
-    let doc = build_toast_xml(title, body, actions, timeout == 0)?;
-    let toast =
-        ToastNotification::CreateToastNotification(&doc).context("CreateToastNotification")?;
-    let _ = toast.SetTag(&HSTRING::from(format!("hc-{id}")));
-    let _ = toast.SetGroup(&HSTRING::from(TOAST_GROUP));
-    let emitted = attach_toast_handlers(&toast, id, event_tx, cmd_tx)?;
     notifier.Show(&toast).context("ToastNotifier::Show")?;
     Ok(ActiveToast {
         toast,
         emitted,
-        seq: 0,
-        is_progress: false,
-    })
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal WinRT progress toast builder forwarding binding fields and worker channels"
-)]
-fn show_progress_toast(
-    notifier: &ToastNotifier,
-    id: u32,
-    title: &str,
-    subtitle: &str,
-    status: &str,
-    value_label: &str,
-    progress: Option<f32>,
-    actions: &[(String, String)],
-    event_tx: &mpsc::UnboundedSender<(u32, Option<String>)>,
-    cmd_tx: &std_mpsc::Sender<Cmd>,
-) -> Result<ActiveToast> {
-    let doc = build_progress_toast_xml(title, actions)?;
-    let toast =
-        ToastNotification::CreateToastNotification(&doc).context("CreateToastNotification")?;
-    let data = build_progress_data(subtitle, status, value_label, progress, 1)?;
-    toast.SetData(&data).context("ToastNotification::SetData")?;
-    let _ = toast.SetTag(&HSTRING::from(format!("hc-{id}")));
-    let _ = toast.SetGroup(&HSTRING::from(TOAST_GROUP));
-    let emitted = attach_toast_handlers(&toast, id, event_tx, cmd_tx)?;
-    notifier.Show(&toast).context("ToastNotifier::Show")?;
-    Ok(ActiveToast {
-        toast,
-        emitted,
-        seq: 1,
-        is_progress: true,
+        seq: u32::from(is_progress),
+        is_progress,
     })
 }
 
 fn update_progress_toast(
     notifier: &ToastNotifier,
     id: u32,
-    subtitle: &str,
-    status: &str,
-    value_label: &str,
-    progress: Option<f32>,
+    notice: &ProgressNotice,
     seq: u32,
 ) -> Result<()> {
-    let data = build_progress_data(subtitle, status, value_label, progress, seq)?;
+    let data = build_progress_data(notice, seq)?;
     let result = notifier
         .UpdateWithTagAndGroup(
             &data,
@@ -699,12 +575,14 @@ mod tests {
         let _com = ComGuard::enter_mta()?;
         let file_doc = build_toast_xml(
             "File Received",
-            "report & <final>.pdf (12 B)",
+            &ToastKind::Text {
+                body: "report & <final>.pdf (12 B)".into(),
+                incoming_call: false,
+            },
             &[
                 ("reveal".into(), "Open Folder".into()),
                 ("open".into(), "Open File".into()),
             ],
-            false,
         )?;
         let file_xml = file_doc.GetXml()?.to_string();
         assert!(file_xml.contains("report &amp; &lt;final&gt;.pdf"));
@@ -714,20 +592,31 @@ mod tests {
 
         let call_doc = build_toast_xml(
             "Incoming Call",
-            "Alice via Phone",
+            &ToastKind::Text {
+                body: "Alice via Phone".into(),
+                incoming_call: true,
+            },
             &[
                 ("answer".into(), "Answer".into()),
                 ("reject".into(), "Decline".into()),
             ],
-            true,
         )?;
         let call_xml = call_doc.GetXml()?.to_string();
         assert!(call_xml.contains(r#"scenario="incomingCall""#));
         assert!(call_xml.contains(r#"arguments="answer""#));
         assert!(call_xml.contains(r#"arguments="reject""#));
 
-        let prog_doc =
-            build_progress_toast_xml("Receiving Files", &[("cancel".into(), "Cancel".into())])?;
+        let prog_doc = build_toast_xml(
+            "Receiving Files",
+            &ToastKind::Progress(ProgressNotice {
+                title: "Receiving Files".into(),
+                subtitle: "a.bin".into(),
+                status: "1 MB/s".into(),
+                value_label: "50%".into(),
+                progress: Some(0.5),
+            }),
+            &[("cancel".into(), "Cancel".into())],
+        )?;
         let prog_xml = prog_doc.GetXml()?.to_string();
         assert!(prog_xml.contains(r#"title="{progressTitle}""#));
         assert!(prog_xml.contains(r#"value="{progressValue}""#));

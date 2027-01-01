@@ -19,11 +19,11 @@ const PROGRESS_UPDATE_INTERVAL: Duration = Duration::from_millis(400);
 const SPEED_SAMPLE_MIN_SECS: f64 = 0.05;
 const SPEED_EWMA_ALPHA: f64 = 0.35;
 
-pub(crate) struct ProgressNotice<'a> {
-    pub title: &'a str,
-    pub subtitle: &'a str,
-    pub status: &'a str,
-    pub value_label: &'a str,
+pub(crate) struct ProgressNotice {
+    pub title: String,
+    pub subtitle: String,
+    pub status: String,
+    pub value_label: String,
     pub progress: Option<f32>,
 }
 
@@ -63,8 +63,7 @@ impl TransferTracker {
         if dt < SPEED_SAMPLE_MIN_SECS {
             return;
         }
-        let delta = bytes.saturating_sub(self.last_sample_bytes) as f64;
-        let inst_bps = delta / dt;
+        let inst_bps = bytes.saturating_sub(self.last_sample_bytes) as f64 / dt;
         self.speed_bps = if self.speed_bps <= 0.0 {
             inst_bps
         } else {
@@ -112,47 +111,20 @@ impl Notifications {
     ) -> Result<()> {
         match event {
             TransferEvent::Offer { files } => {
-                let now = Instant::now();
-                let entry = self
-                    .transfers
-                    .entry(task_id.to_owned())
-                    .or_insert_with(|| TransferTracker::new(session_id.to_owned(), now));
-                if entry.dismissed {
-                    return Ok(());
-                }
-                let total: u64 = files.iter().map(|f| f.size).fold(0u64, u64::saturating_add);
-                let first = files.first().map(|f| f.name.as_str()).unwrap_or("");
-                let subtitle = format_file_subtitle(first, 1, files.len());
-                let status = format_transfer_status(0, total, 0.0);
-                let value_label = if total > 0 { "0%" } else { "" };
-                let notice = ProgressNotice {
-                    title: progress_title(lang, direction),
-                    subtitle: &subtitle,
-                    status: &status,
-                    value_label,
-                    progress: (total > 0).then_some(0.0),
-                };
-                let actions = ["cancel", lang.text("notify.cancelTransfer")];
-                let prev_id = entry.notify_id;
-                let id = self
-                    .backend
-                    .show_progress(prev_id, &notice, &actions)
-                    .await?;
-                if let Some(old) = prev_id
-                    && old != id
-                {
-                    self.targets.remove(&old);
-                }
-                entry.notify_id = Some(id);
-                entry.last_notify_at = Some(now);
-                entry.last_file_index = 1;
-                self.targets.insert(
-                    id,
-                    Target::Transfer {
-                        session_id: session_id.to_owned(),
-                        task_id: task_id.to_owned(),
-                    },
-                );
+                let total = files.iter().map(|f| f.size).fold(0u64, u64::saturating_add);
+                let name = files.first().map(|f| f.name.as_str()).unwrap_or("");
+                self.push_progress(
+                    lang,
+                    session_id,
+                    task_id,
+                    direction,
+                    name,
+                    0,
+                    total,
+                    1,
+                    files.len(),
+                )
+                .await?;
             }
             TransferEvent::Progress {
                 filename,
@@ -161,50 +133,18 @@ impl Notifications {
                 file_index,
                 file_count,
             } => {
-                let now = Instant::now();
-                let entry = self
-                    .transfers
-                    .entry(task_id.to_owned())
-                    .or_insert_with(|| TransferTracker::new(session_id.to_owned(), now));
-                entry.record_sample(now, *transferred);
-                if !entry.should_emit(now, *file_index, *transferred, *total) {
-                    return Ok(());
-                }
-                let ratio =
-                    (*total > 0).then(|| (*transferred as f32 / *total as f32).clamp(0.0, 1.0));
-                let value_label = ratio
-                    .map(|r| format!("{}%", (r * 100.0).round() as u32))
-                    .unwrap_or_default();
-                let subtitle = format_file_subtitle(filename, *file_index, *file_count);
-                let status = format_transfer_status(*transferred, *total, entry.speed_bps);
-                let notice = ProgressNotice {
-                    title: progress_title(lang, direction),
-                    subtitle: &subtitle,
-                    status: &status,
-                    value_label: &value_label,
-                    progress: ratio,
-                };
-                let actions = ["cancel", lang.text("notify.cancelTransfer")];
-                let prev_id = entry.notify_id;
-                let id = self
-                    .backend
-                    .show_progress(prev_id, &notice, &actions)
-                    .await?;
-                if let Some(old) = prev_id
-                    && old != id
-                {
-                    self.targets.remove(&old);
-                }
-                entry.notify_id = Some(id);
-                entry.last_notify_at = Some(now);
-                entry.last_file_index = *file_index;
-                self.targets.insert(
-                    id,
-                    Target::Transfer {
-                        session_id: session_id.to_owned(),
-                        task_id: task_id.to_owned(),
-                    },
-                );
+                self.push_progress(
+                    lang,
+                    session_id,
+                    task_id,
+                    direction,
+                    filename,
+                    *transferred,
+                    *total,
+                    *file_index,
+                    *file_count,
+                )
+                .await?;
             }
             TransferEvent::Complete(summary) => {
                 let replace_id = self.take_transfer_notify_id(task_id);
@@ -236,23 +176,80 @@ impl Notifications {
         Ok(())
     }
 
-    pub async fn clear_session_transfers(&mut self, session_id: &str) -> Result<()> {
-        let task_ids: Vec<String> = self
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared Offer/Progress notification emitter"
+    )]
+    async fn push_progress(
+        &mut self,
+        lang: Language,
+        session_id: &str,
+        task_id: &str,
+        direction: TransferDirection,
+        filename: &str,
+        transferred: u64,
+        total: u64,
+        file_index: usize,
+        file_count: usize,
+    ) -> Result<()> {
+        let now = Instant::now();
+        let entry = self
             .transfers
-            .iter()
-            .filter(|(_, t)| t.session_id == session_id)
-            .map(|(k, _)| k.clone())
-            .collect();
-        for task_id in task_ids {
-            if let Some(id) = self.take_transfer_notify_id(&task_id) {
-                let _ = self.backend.close(id).await;
-            }
+            .entry(task_id.to_owned())
+            .or_insert_with(|| TransferTracker::new(session_id.to_owned(), now));
+        entry.record_sample(now, transferred);
+        if !entry.should_emit(now, file_index, transferred, total) {
+            return Ok(());
         }
+        let ratio = (total > 0).then(|| (transferred as f32 / total as f32).clamp(0.0, 1.0));
+        let notice = ProgressNotice {
+            title: lang
+                .text(match direction {
+                    TransferDirection::Receive => "notify.receivingTitle",
+                    TransferDirection::Send => "notify.sendingTitle",
+                })
+                .to_owned(),
+            subtitle: format_file_subtitle(filename, file_index, file_count),
+            status: format_transfer_status(transferred, total, entry.speed_bps),
+            value_label: ratio
+                .map(|r| format!("{}%", (r * 100.0).round() as u32))
+                .unwrap_or_default(),
+            progress: ratio,
+        };
+        let prev_id = entry.notify_id;
+        let id = self
+            .backend
+            .show_progress(
+                prev_id,
+                notice,
+                &["cancel", lang.text("notify.cancelTransfer")],
+            )
+            .await?;
+        if let Some(old) = prev_id
+            && old != id
+        {
+            self.targets.remove(&old);
+        }
+        entry.notify_id = Some(id);
+        entry.last_notify_at = Some(now);
+        entry.last_file_index = file_index;
+        self.targets.insert(
+            id,
+            Target::Transfer {
+                session_id: session_id.to_owned(),
+                task_id: task_id.to_owned(),
+            },
+        );
         Ok(())
     }
 
-    pub async fn clear_all_transfers(&mut self) -> Result<()> {
-        let task_ids: Vec<String> = self.transfers.keys().cloned().collect();
+    pub async fn clear_transfers(&mut self, session_id: Option<&str>) -> Result<()> {
+        let task_ids: Vec<String> = self
+            .transfers
+            .iter()
+            .filter(|(_, t)| session_id.is_none_or(|sid| t.session_id == sid))
+            .map(|(k, _)| k.clone())
+            .collect();
         for task_id in task_ids {
             if let Some(id) = self.take_transfer_notify_id(&task_id) {
                 let _ = self.backend.close(id).await;
@@ -372,7 +369,7 @@ impl Notifications {
     }
 
     /// Handle a notification action or dismissal. Returns `Some((session_id, task_id))`
-    /// when the user clicked the cancel button on an in-progress transfer notification.
+    /// when the user clicked cancel on an active transfer notification.
     pub(crate) async fn handle(
         &mut self,
         id: u32,
@@ -394,18 +391,14 @@ impl Notifications {
                     session_id,
                     task_id,
                 },
-                Some("cancel"),
+                act @ (Some("cancel") | None),
             ) => {
                 if let Some(entry) = self.transfers.get_mut(&task_id) {
                     entry.dismissed = true;
                     entry.notify_id = None;
                 }
-                return Ok(Some((session_id, task_id)));
-            }
-            (Target::Transfer { task_id, .. }, None) => {
-                if let Some(entry) = self.transfers.get_mut(&task_id) {
-                    entry.dismissed = true;
-                    entry.notify_id = None;
+                if act.is_some() {
+                    return Ok(Some((session_id, task_id)));
                 }
             }
             (
@@ -415,7 +408,6 @@ impl Notifications {
                 },
                 Some(_),
             ) => {
-                // Re-register target if user clicked the toast body while still transferring.
                 if self
                     .transfers
                     .get(&task_id)
@@ -447,13 +439,6 @@ impl Notifications {
         }
         Ok(None)
     }
-}
-
-fn progress_title(lang: Language, direction: TransferDirection) -> &'static str {
-    lang.text(match direction {
-        TransferDirection::Receive => "notify.receivingTitle",
-        TransferDirection::Send => "notify.sendingTitle",
-    })
 }
 
 fn format_file_subtitle(filename: &str, file_index: usize, file_count: usize) -> String {
@@ -510,10 +495,12 @@ mod tests {
         assert!((tracker.speed_bps - (10.0 * 1024.0 * 1024.0)).abs() < 1024.0);
         assert!(!tracker.should_emit(t1, 1, 2 * 1024 * 1024, 10 * 1024 * 1024));
         assert!(tracker.should_emit(t1, 2, 2 * 1024 * 1024, 10 * 1024 * 1024));
-
-        let t2 = start + Duration::from_millis(500);
-        assert!(tracker.should_emit(t2, 1, 2 * 1024 * 1024, 10 * 1024 * 1024));
-
+        assert!(tracker.should_emit(
+            start + Duration::from_millis(500),
+            1,
+            2 * 1024 * 1024,
+            10 * 1024 * 1024
+        ));
         assert_eq!(format_file_subtitle("clip.mp4", 1, 1), "clip.mp4");
         assert_eq!(format_file_subtitle("clip.mp4", 2, 5), "clip.mp4 (2/5)");
         assert_eq!(
