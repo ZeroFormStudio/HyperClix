@@ -23,9 +23,9 @@ use hyperclix_proto::{
             CMD_SET_MIRROR_KEY, CMD_SET_MIRROR_KEY_ACK, CMD_SET_PLAY_SOURCE,
             CMD_SET_PLAY_SOURCE_ACK, CMD_SET_POSITION, CMD_SET_POSITION_ACK, CMD_SET_VOLUME,
             CMD_SET_VOLUME_ACK, ControlFrame, EMPTY_MEDIA_INFO_EX_NOTIFY, FRAME_HEADER_LEN,
-            MOBILE_AUDIO_MODE, PlaybackAction, SPEAKER_AUDIO_MODE, STATE_IDLE, STATE_PAUSED,
-            STATE_PLAYING, encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame,
-            encode_kv_u8, scalar_ack,
+            MOBILE_AUDIO_MODE, PlaybackAction, STATE_IDLE, STATE_PAUSED, STATE_PLAYING,
+            encode_device_info_ack, encode_first_audio_pcm_notify, encode_frame, encode_kv_u8,
+            scalar_ack,
         },
         audio_handoff::{
             AudioDiscoveryIdentity, AudioMediaMetadata, CONTROL_PORT, MirrorKey, OpenTarget,
@@ -270,6 +270,13 @@ impl Drop for RegistrationGuard {
 
 /// Control connection liveness window (phone heartbeats every 5s; 3 missed heartbeats = stale).
 const PRIMARY_CONTROL_STALE: Duration = Duration::from_secs(15);
+/// Grace window after sending `key-pause` so the phone pauses playback before RTSP disconnects.
+const STOP_PAUSE_DELAY: Duration = Duration::from_millis(80);
+
+enum ControlCommand {
+    Action(PlaybackAction),
+    StopStream,
+}
 
 /// Active per-session audio handoff receiver controller.
 #[derive(Clone)]
@@ -283,7 +290,7 @@ struct ControllerInner {
     device_id: String,
     state: watch::Sender<Option<AudioHandoffSnapshot>>,
     media_tx: Option<mpsc::Sender<AudioHandoffRequest>>,
-    controls: StdMutex<Option<mpsc::Sender<PlaybackAction>>>,
+    controls: StdMutex<Option<mpsc::Sender<ControlCommand>>>,
     primary_control: StdMutex<Option<(u64, Instant)>>,
     next_conn_id: AtomicU64,
     mdns_stop: watch::Sender<bool>,
@@ -488,13 +495,25 @@ impl AudioHandoffController {
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
             .context("no active audio handoff stream")?
-            .try_send(action)
+            .try_send(ControlCommand::Action(action))
             .context("queue audio handoff control")
     }
 
-    /// Stop the current audio playback stream while keeping the receiver listening.
+    /// Pause phone playback first (when connected), then stop the local stream while keeping the
+    /// control channel and receiver listening.
     pub fn stop_playback(&self) {
-        self.inner.stop_playback();
+        let tx = self
+            .inner
+            .controls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(tx) = tx
+            && tx.try_send(ControlCommand::StopStream).is_ok()
+        {
+            return;
+        }
+        self.inner.stop_playback_local();
     }
 
     pub async fn stop(&self) {
@@ -588,7 +607,7 @@ impl ControllerInner {
         self.state.borrow().as_ref().map_or(0, |s| s.volume)
     }
 
-    fn stop_playback(&self) {
+    fn stop_playback_local(&self) {
         self.controls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -740,7 +759,7 @@ struct ControlSession {
     pending_auth_ack: Option<(String, u16)>,
     notify_seq: u16,
     mirror_key: Option<MirrorKey>,
-    controls: Option<mpsc::Receiver<PlaybackAction>>,
+    controls: Option<mpsc::Receiver<ControlCommand>>,
     pcm: Option<mpsc::Receiver<u32>>,
 }
 
@@ -783,7 +802,7 @@ impl ControlSession {
         self.pcm = None;
         if self.is_active() {
             self.controls = None;
-            inner.stop_playback();
+            inner.stop_playback_local();
         }
     }
 
@@ -882,13 +901,25 @@ async fn serve_control_connection(
         let mut read = std::pin::pin!(read_control_frame(&mut reader));
         let maybe_frame = loop {
             tokio::select! {
-                action = async { ctrl.controls.as_mut().unwrap().recv().await }, if ctrl.controls.is_some() => {
-                    if let Some(action) = action {
-                        ctrl.send_control(inner, action).await?;
-                    } else {
-                        ctrl.controls = None;
-                        ctrl.pcm = None;
-                        ctrl.notify(&encode_kv_u8("state", STATE_IDLE)).await?;
+                cmd = async { ctrl.controls.as_mut().unwrap().recv().await }, if ctrl.controls.is_some() => {
+                    match cmd {
+                        Some(ControlCommand::Action(action)) => {
+                            ctrl.send_control(inner, action).await?;
+                        }
+                        Some(ControlCommand::StopStream) => {
+                            ctrl.notify(&PlaybackAction::Pause.notification_payload())
+                                .await?;
+                            tokio::time::sleep(STOP_PAUSE_DELAY).await;
+                            ctrl.controls = None;
+                            ctrl.pcm = None;
+                            inner.stop_playback_local();
+                            ctrl.notify(&encode_kv_u8("state", STATE_IDLE)).await?;
+                        }
+                        None => {
+                            ctrl.controls = None;
+                            ctrl.pcm = None;
+                            ctrl.notify(&encode_kv_u8("state", STATE_IDLE)).await?;
+                        }
                     }
                 }
                 pcm = async { ctrl.pcm.as_mut().unwrap().recv().await }, if ctrl.pcm.is_some() => {
@@ -1012,12 +1043,9 @@ async fn handle_command(
             ctrl.send_auto(CMD_SET_DEVICE_INFO_ACK, seq, &[]).await?;
         }
         CMD_GET_MIRROR_MODE => {
-            let mode = if ctrl.is_active() {
-                MOBILE_AUDIO_MODE
-            } else {
-                SPEAKER_AUDIO_MODE
-            };
-            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &scalar_ack(mode))
+            // Keep mobile audio mode enabled so the phone always honors reverse transport controls
+            // (`key-prev`, `key-next`, `key-pause`, `key-resume`), including after reconnects.
+            ctrl.send_auto(CMD_GET_MIRROR_MODE_ACK, seq, &scalar_ack(MOBILE_AUDIO_MODE))
                 .await?;
         }
         CMD_GET_VOLUME => {
@@ -1062,6 +1090,8 @@ async fn handle_command(
         CMD_OPEN => {
             let target = OpenTarget::parse(payload)?;
             ctrl.send_auto(CMD_OPEN_ACK, seq, &[0, 0, 0, 0, 0]).await?;
+            ctrl.notify(&encode_kv_u8("mode", target.mirror_mode))
+                .await?;
             ctrl.notify(&EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
             let (tx, rx) = mpsc::channel(16);
             *inner.controls.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
@@ -1329,7 +1359,7 @@ mod tests {
                 &phone_tx.encrypt(&[]),
             ))
             .await?;
-        expect(CMD_GET_MIRROR_MODE_ACK, 11, &[0, 0, 0, 0, 2]).await?;
+        expect(CMD_GET_MIRROR_MODE_ACK, 11, &[0, 0, 0, 0, 1]).await?;
 
         // 6: SetMirrorKey + Open -> media layer receives AudioHandoffRequest::Start
         let mk = br#"{"wlan0ip":"127.0.0.1","authKey":"1111222233334444","streamKey":"aaaabbbbccccdddd","streamIV":"0000111122223333"}"#;
@@ -1346,7 +1376,8 @@ mod tests {
             ))
             .await?;
         expect(CMD_OPEN_ACK, 13, &[0; 5]).await?;
-        expect(CMD_NOTIFY, 9, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        expect(CMD_NOTIFY, 9, b"\x04mode\x03\x01").await?;
+        expect(CMD_NOTIFY, 10, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
 
         let req = tokio::time::timeout(Duration::from_secs(2), media_rx.recv())
             .await?
@@ -1369,9 +1400,9 @@ mod tests {
 
         // First PCM, receiver controls and volume echoes share one notification sequence.
         pcm_tx.try_send(31_750)?;
-        expect(CMD_NOTIFY, 10, &encode_first_audio_pcm_notify(31_750)).await?;
-        expect(CMD_NOTIFY, 11, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
-        expect(CMD_NOTIFY, 12, b"\x05state\x03\x02").await?;
+        expect(CMD_NOTIFY, 11, &encode_first_audio_pcm_notify(31_750)).await?;
+        expect(CMD_NOTIFY, 12, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        expect(CMD_NOTIFY, 13, b"\x05state\x03\x02").await?;
         assert_eq!(
             controller.current().unwrap().phase,
             AudioHandoffPhase::Playing
@@ -1382,7 +1413,7 @@ mod tests {
         phone.write_all(&query[..FRAME_HEADER_LEN + 1]).await?;
         tokio::task::yield_now().await;
         controller.control(PlaybackAction::Volume(42))?;
-        expect(CMD_NOTIFY, 13, b"\x06volume\x07\0\0\0\x2a").await?;
+        expect(CMD_NOTIFY, 14, b"\x06volume\x07\0\0\0\x2a").await?;
         assert!(matches!(
             media_rx.try_recv(),
             Ok(AudioHandoffRequest::SetVolume(42))
@@ -1397,7 +1428,7 @@ mod tests {
         };
         send(CMD_SET_VOLUME, 15, &65u32.to_be_bytes()).await?;
         expect(CMD_SET_VOLUME_ACK, 15, &[]).await?;
-        expect(CMD_NOTIFY, 14, b"\x06volume\x07\0\0\0\x41").await?;
+        expect(CMD_NOTIFY, 15, b"\x06volume\x07\0\0\0\x41").await?;
         assert!(matches!(
             media_rx.try_recv(),
             Ok(AudioHandoffRequest::SetVolume(65))
@@ -1452,10 +1483,10 @@ mod tests {
         assert_eq!(snapshot.metadata.duration_ms, 122_000);
 
         for (seq, action) in [
-            (15, PlaybackAction::Previous),
-            (16, PlaybackAction::Next),
-            (17, PlaybackAction::Pause),
-            (18, PlaybackAction::Resume),
+            (16, PlaybackAction::Previous),
+            (17, PlaybackAction::Next),
+            (18, PlaybackAction::Pause),
+            (19, PlaybackAction::Resume),
         ] {
             controller.control(action)?;
             expect(CMD_NOTIFY, seq, &action.notification_payload()).await?;
@@ -1499,7 +1530,8 @@ mod tests {
         assert!(controller.control(PlaybackAction::Pause).is_err());
         send(CMD_OPEN, 20, b"wfd://127.0.0.1:7236?mirrorMode=1\0").await?;
         expect(CMD_OPEN_ACK, 20, &[0; 5]).await?;
-        expect(CMD_NOTIFY, 19, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        expect(CMD_NOTIFY, 20, b"\x04mode\x03\x01").await?;
+        expect(CMD_NOTIFY, 21, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
         assert_eq!(
             controller.current().unwrap().phase,
             AudioHandoffPhase::Buffering
@@ -1511,12 +1543,27 @@ mod tests {
             AudioHandoffPhase::Standby
         );
 
-        // Local stop_playback keeps the control channel alive and notifies idle state.
+        // Drain earlier media requests so we can verify Stop arrives strictly after key-pause.
+        while media_rx.try_recv().is_ok() {}
+
+        // Local stop_playback pauses phone playback first, stops media, and keeps control alive.
         send(CMD_OPEN, 23, b"wfd://127.0.0.1:7236?mirrorMode=1\0").await?;
         expect(CMD_OPEN_ACK, 23, &[0; 5]).await?;
-        expect(CMD_NOTIFY, 20, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        expect(CMD_NOTIFY, 22, b"\x04mode\x03\x01").await?;
+        expect(CMD_NOTIFY, 23, &EMPTY_MEDIA_INFO_EX_NOTIFY).await?;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), media_rx.recv()).await?,
+            Some(AudioHandoffRequest::Start { .. })
+        ));
         controller.stop_playback();
-        expect(CMD_NOTIFY, 21, b"\x05state\x03\x00").await?;
+        expect(
+            CMD_NOTIFY,
+            24,
+            &PlaybackAction::Pause.notification_payload(),
+        )
+        .await?;
+        expect(CMD_NOTIFY, 25, b"\x05state\x03\x00").await?;
+        assert!(matches!(media_rx.try_recv(), Ok(AudioHandoffRequest::Stop)));
         assert_eq!(
             controller.current().unwrap().phase,
             AudioHandoffPhase::Standby

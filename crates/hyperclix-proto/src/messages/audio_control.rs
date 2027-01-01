@@ -59,7 +59,6 @@ pub const CMD_SAFETY_AUTH: u16 = 0x1402;
 pub const CMD_SAFETY_AUTH_ACK: u16 = 0x1403;
 
 pub const MOBILE_AUDIO_MODE: u32 = 1;
-pub const SPEAKER_AUDIO_MODE: u32 = 2;
 pub const STATE_IDLE: u8 = 0;
 pub const STATE_PLAYING: u8 = 2;
 pub const STATE_PAUSED: u8 = 3;
