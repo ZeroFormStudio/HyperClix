@@ -278,6 +278,7 @@ impl SecondaryLink {
             "upgraded link has not learned peer IPv4"
         );
         let peer_port = self.link.peer_port().unwrap_or(self.peer_port);
+        let local_port = self.link.local_port();
         let old_link = std::mem::replace(primary, self.link);
         let old_lease = std::mem::replace(active_lease, self.lease);
         tokio::spawn(close_link(old_link, old_lease));
@@ -285,6 +286,7 @@ impl SecondaryLink {
             s.link_kind = path.kind;
             s.bind_target = Some(path.bind_target);
             s.local_ip = Some(path.local_ip);
+            s.local_port = local_port;
             s.peer_ip = Some(path.peer_ip);
             s.peer_port = (peer_port != 0).then_some(peer_port);
             s.state = SessionState::Ready;

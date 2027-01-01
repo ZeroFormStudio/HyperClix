@@ -47,6 +47,126 @@ pub(super) async fn browse(
     Ok(records.endpoints())
 }
 
+pub(super) async fn publish(
+    adapter: &LanAdapter,
+    short_id: &str,
+    app_data: &[u8],
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use hickory_proto::rr::{
+        Record,
+        rdata::{A, PTR, SRV, TXT},
+    };
+    anyhow::ensure!(
+        short_id.len() == 8 && short_id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "invalid discovery instance identity"
+    );
+    let socket = net::bind_multicast(adapter, GROUP, PORT)?;
+    let service = Name::from_ascii(SERVICE)?;
+    let instance = Name::from_ascii(format!("{short_id}.{SERVICE}"))?;
+    let host = Name::from_ascii(format!("{short_id}.local."))?;
+    let encoded = STANDARD.encode(app_data);
+    let build_response = |ttl: u32| -> Result<Vec<u8>> {
+        let mut parts: Vec<Vec<u8>> = encoded
+            .as_bytes()
+            .chunks(240)
+            .map(|chunk| {
+                let mut part = APP_DATA_PREFIX.to_vec();
+                part.extend_from_slice(chunk);
+                part
+            })
+            .collect();
+        parts.push(b"MediumType=8192".to_vec());
+        parts.push(b"CH=0".to_vec());
+        parts.push(format!("TS={}", hyperclix_proto::epoch_ms()).into_bytes());
+        let txt = TXT::try_new(parts.into_iter())?;
+
+        let mut msg = Message::response(0, OpCode::Query);
+        msg.add_answer(Record::from_rdata(
+            service.clone(),
+            ttl,
+            RData::PTR(PTR(instance.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            instance.clone(),
+            ttl,
+            RData::SRV(SRV::new(0, 0, PORT, host.clone())),
+        ));
+        msg.add_additional(Record::from_rdata(
+            instance.clone(),
+            ttl,
+            RData::TXT(txt),
+        ));
+        msg.add_additional(Record::from_rdata(
+            host.clone(),
+            ttl,
+            RData::A(A(adapter.address)),
+        ));
+        Ok(msg.to_vec()?)
+    };
+
+    // Initial 3-round burst so peers with cold caches discover the receiver immediately.
+    for round in 0..3 {
+        if *stop.borrow() {
+            return Ok(());
+        }
+        let packet = build_response(120)?;
+        socket.send_to(&packet, (GROUP, PORT)).await?;
+        if round < 2 {
+            tokio::select! {
+                _ = stop.changed() => if *stop.borrow() { break; },
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
+
+    let mut refresh = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(30),
+        Duration::from_secs(30),
+    );
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut buf = vec![0u8; u16::MAX as usize];
+
+    while !*stop.borrow() {
+        tokio::select! {
+            changed = stop.changed() => {
+                if changed.is_err() || *stop.borrow() {
+                    break;
+                }
+            }
+            _ = refresh.tick() => {
+                let packet = build_response(120)?;
+                let _ = socket.send_to(&packet, (GROUP, PORT)).await;
+            }
+            received = socket.recv_from(&mut buf) => {
+                let (len, sender) = received?;
+                let Ok(query) = Message::from_vec(&buf[..len]) else {
+                    continue;
+                };
+                if query.metadata.message_type == MessageType::Query
+                    && query
+                        .queries
+                        .iter()
+                        .any(|q| [&service, &instance, &host].contains(&q.name()))
+                {
+                    let destination = if sender.port() == PORT {
+                        (GROUP, PORT).into()
+                    } else {
+                        sender
+                    };
+                    let packet = build_response(120)?;
+                    let _ = socket.send_to(&packet, destination).await;
+                    tracing::debug!("LAN audio capability mDNS query answered");
+                }
+            }
+        }
+    }
+
+    let _ = socket.send_to(&build_response(0)?, (GROUP, PORT)).await;
+    Ok(())
+}
+
 // PTR, SRV, TXT and A records can arrive in separate responses and in any order.
 #[derive(Default)]
 struct Records {

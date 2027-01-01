@@ -117,6 +117,18 @@ pub async fn discover_lan(
     mdns::browse(&adapter, duration, account_filter).await
 }
 
+/// Actively publish `_lyra-mdns._udp` capability records on the explicitly selected LAN adapter
+/// until `stop` becomes true, then send a TTL-0 goodbye before exiting.
+pub async fn advertise_lan(
+    adapter_id: &str,
+    short_id: &str,
+    app_data: &[u8],
+    stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    let adapter = LanAdapter::resolve(adapter_id).await?;
+    mdns::publish(&adapter, short_id, app_data, stop).await
+}
+
 pub async fn scan_ble(duration: Duration, account_filter: [u8; 2]) -> Result<Vec<BleDevice>> {
     crate::sys::ble::scan(duration, account_filter).await
 }
@@ -237,6 +249,22 @@ mod tests {
         assert_eq!(
             (adv.same_account, adv.name.as_deref(), adv.advertising_id),
             (Some(true), Some("Mi14"), 0x1122_3344)
+        );
+        let audio_adv = hyperclix_proto::messages::audio_handoff::build_lyra_audio_app_data(
+            "a1b2c3d4",
+            [0xAA, 0xBB],
+            "HyperClix",
+            39880,
+        );
+        assert_eq!(
+            parse_app_data(STANDARD.encode(&audio_adv).as_bytes(), Some([0xAA, 0xBB])),
+            Some(ParsedAppData {
+                name: "HyperClix".into(),
+                port: 39880,
+                device_type: 3,
+                advertising_id: Some("a1b2c3d4".into()),
+                same_account: Some(true),
+            })
         );
     }
 }

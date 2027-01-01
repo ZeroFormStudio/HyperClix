@@ -13,6 +13,10 @@ pub use account::{
 };
 pub use features::{
     apps::PhoneApp,
+    audio_handoff::{
+        AudioHandoffController, AudioHandoffHub, AudioHandoffPhase, AudioHandoffRequest,
+        AudioHandoffSnapshot,
+    },
     calling::{
         CallAudioRequest, CallController, CallDirection, CallPhase, CallSnapshot, MicEndpoint,
     },

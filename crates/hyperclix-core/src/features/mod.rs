@@ -1,5 +1,6 @@
 //! Core vertical feature engines built directly on `Session` and emitting into `CoreEvent`.
 pub mod apps;
+pub mod audio_handoff;
 pub mod calling;
 pub mod camera;
 pub mod clipboard;

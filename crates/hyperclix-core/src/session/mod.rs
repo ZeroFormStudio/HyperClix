@@ -11,6 +11,7 @@ pub use self::channel::{Channel, ChannelEvent};
 use crate::{
     account::{Account, PC_DEVICE_TYPE},
     features::{
+        audio_handoff::AudioHandoffSnapshot,
         calling::CallSnapshot,
         clipboard::ClipboardContent,
         hardware::HardwareService,
@@ -78,6 +79,8 @@ pub struct SessionSummary {
     pub link_kind: LinkKind,
     pub bind_target: Option<NetBindTarget>,
     pub local_ip: Option<Ipv4Addr>,
+    /// Current local physical-link port, used for LAN capability advertisements.
+    pub local_port: Option<u16>,
     pub peer_ip: Option<Ipv4Addr>,
     pub peer_port: Option<u16>,
     pub ble_address: Option<String>,
@@ -90,6 +93,7 @@ pub struct SessionSummary {
     pub clipboard_enabled: bool,
     pub relay_enabled: bool,
     pub calling_enabled: bool,
+    pub audio_handoff_enabled: bool,
     pub supports_calling: bool,
 }
 
@@ -104,6 +108,7 @@ impl SessionSummary {
             link_kind: link.kind(),
             bind_target: link.ip().map(|path| path.bind_target.clone()),
             local_ip: link.ip().map(|path| path.local_ip),
+            local_port: link.local_port(),
             peer_ip: link.ip().map(|path| path.peer_ip),
             peer_port: None,
             ble_address: None,
@@ -115,6 +120,7 @@ impl SessionSummary {
             clipboard_enabled: false,
             relay_enabled: false,
             calling_enabled: false,
+            audio_handoff_enabled: false,
             supports_calling: false,
         }
     }
@@ -161,6 +167,10 @@ pub enum CoreEvent {
     CallUpdated {
         session_id: String,
         call: Option<CallSnapshot>,
+    },
+    AudioHandoffUpdated {
+        session_id: String,
+        state: Option<AudioHandoffSnapshot>,
     },
     Disconnected {
         session_id: String,
@@ -572,6 +582,9 @@ impl Session {
     }
     pub fn local_ip(&self) -> Option<Ipv4Addr> {
         self.summary().local_ip
+    }
+    pub fn local_port(&self) -> Option<u16> {
+        self.summary().local_port
     }
     pub fn peer_ip(&self) -> Option<Ipv4Addr> {
         self.summary().peer_ip
