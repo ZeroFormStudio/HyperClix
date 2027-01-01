@@ -30,7 +30,6 @@ use std::collections::HashSet;
 const CAMERA_PRESETS: &[(u32, u32, &str)] = &[
     (1280, 720, "720p (1280×720)"),
     (1920, 1080, "1080p (1920×1080)"),
-    (2560, 1440, "1440p (2560×1440)"),
 ];
 
 fn render_no_device_placeholder(store: &Entity<AppStore>, cx: &gpui::App) -> AnyElement {

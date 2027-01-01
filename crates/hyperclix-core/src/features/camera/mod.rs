@@ -120,7 +120,7 @@ pub struct CameraPreview {
 }
 
 impl CameraPreview {
-    pub async fn open(session: &Session, options: CameraOptions) -> Result<Self> {
+    pub async fn open(session: &Session, mut options: CameraOptions) -> Result<Self> {
         let own_id = session.account().short_id();
         let dev_type = u64::from(session.account().device_type);
 
@@ -159,6 +159,23 @@ impl CameraPreview {
         let mut cmd_rx = cmd_ch.subscribe();
 
         // 3. Execute JSON-RPC open -> configure -> startPreview (retry once after reassociate).
+        let (width, height) = resolve_preview_size(
+            hw.attributes(),
+            options.camera_id,
+            (options.width, options.height),
+        );
+        if (width, height) != (options.width, options.height) {
+            tracing::warn!(
+                camera_id = options.camera_id,
+                requested_width = options.width,
+                requested_height = options.height,
+                width,
+                height,
+                "requested camera preview size is not advertised by phone; clamping to supported size"
+            );
+            options.width = width;
+            options.height = height;
+        }
         let seq = AtomicU64::new(0);
         let streams = [CameraStream::preview(options.width, options.height)];
         let (mut opened, mut res) =
@@ -446,6 +463,55 @@ struct ParsedConfig {
     codec: CameraCodec,
     width: u32,
     height: u32,
+}
+
+/// Clamp requested camera preview dimensions against the sizes advertised in hardware metadata.
+fn resolve_preview_size(attributes: &str, camera_id: u32, requested: (u32, u32)) -> (u32, u32) {
+    const STANDARD_WFD_MODES: &[(u32, u32)] = &[(1920, 1080), (1280, 720), (640, 480)];
+    let Ok(meta) = serde_json::from_str::<Json>(attributes) else {
+        return requested;
+    };
+    let Some(camera) = meta["attr"].as_array().and_then(|list| {
+        list.iter()
+            .find(|entry| entry["cameraId"].as_u64() == Some(u64::from(camera_id)))
+    }) else {
+        return requested;
+    };
+    let sizes: Vec<(u32, u32)> = camera["character"]["preview"]["sizes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| {
+            let w = u32::try_from(s["width"].as_u64()?).ok()?;
+            let h = u32::try_from(s["height"].as_u64()?).ok()?;
+            (w > 0 && h > 0).then_some((w, h))
+        })
+        .collect();
+    if sizes.is_empty() || sizes.contains(&requested) {
+        return requested;
+    }
+    let req_area = u64::from(requested.0) * u64::from(requested.1);
+    let pick = |candidates: &[(u32, u32)]| -> Option<(u32, u32)> {
+        candidates
+            .iter()
+            .copied()
+            .filter(|&(w, h)| u64::from(w) * u64::from(h) <= req_area)
+            .max_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .copied()
+                    .min_by_key(|&(w, h)| u64::from(w) * u64::from(h))
+            })
+    };
+    let wfd_supported: Vec<(u32, u32)> = sizes
+        .iter()
+        .copied()
+        .filter(|s| STANDARD_WFD_MODES.contains(s))
+        .collect();
+    pick(&wfd_supported)
+        .or_else(|| pick(&sizes))
+        .unwrap_or(requested)
 }
 
 fn parse_configure_result(val: &Json, opts: &CameraOptions) -> Result<ParsedConfig> {
@@ -853,5 +919,15 @@ mod tests {
         assert!(*closed_tx.borrow());
         task.await?;
         Ok(())
+    }
+
+    #[test]
+    fn resolve_preview_size_clamps_unsupported_resolution_to_wfd_mode() {
+        let attrs = r#"{"version":1,"attr":[{"cameraId":0,"character":{"preview":{"sizes":[{"width":1440,"height":1080},{"width":1920,"height":1080},{"width":1280,"height":720},{"width":640,"height":480}]}}},{"cameraId":1,"character":{"preview":{"sizes":[{"width":1280,"height":720},{"width":640,"height":480}]}}}]}"#;
+        assert_eq!(resolve_preview_size(attrs, 0, (1280, 720)), (1280, 720));
+        assert_eq!(resolve_preview_size(attrs, 0, (1920, 1080)), (1920, 1080));
+        assert_eq!(resolve_preview_size(attrs, 0, (2560, 1440)), (1920, 1080));
+        assert_eq!(resolve_preview_size(attrs, 1, (1920, 1080)), (1280, 720));
+        assert_eq!(resolve_preview_size("", 0, (2560, 1440)), (2560, 1440));
     }
 }
