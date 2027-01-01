@@ -78,7 +78,24 @@ pub enum LogicalBody {
     },
 }
 
+impl LogicalSync {
+    /// A nonzero key index marks encrypted cache data, not a clear logical frame.
+    pub fn embedded_body(&self) -> Option<LogicalBody> {
+        self.cache
+            .as_deref()
+            .filter(|raw| self.key_index() == 0 && !raw.is_empty())
+            .and_then(|raw| LogicalBody::decode_inner(raw).ok())
+    }
+}
+
 impl LogicalBody {
+    pub fn auth(kind: Option<u64>, payload: Vec<u8>) -> Self {
+        Self::Auth(AuthExchange {
+            kind: kind.or(Some(1)),
+            payload: Some(payload),
+        })
+    }
+
     pub fn ack_ok() -> Self {
         Self::Ack {
             status_code: None,
@@ -99,10 +116,6 @@ impl LogicalBody {
             Self::Upgrade(_) => 7,
             Self::Unknown { kind } => *kind,
         }
-    }
-
-    pub fn decode_kind(data: &[u8]) -> Result<u64> {
-        Ok(pb::LogicalInner::decode(data)?.kind())
     }
 
     pub fn upgrade_frame(&self) -> Option<&[u8]> {

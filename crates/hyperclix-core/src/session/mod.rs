@@ -904,25 +904,25 @@ pub(crate) mod tests {
                             } else {
                                 env.body
                             };
-                            match LogicalBody::decode_inner(&clear).unwrap() {
-                                LogicalBody::Sync(s) => {
-                                    client_slot = env.local;
-                                    let reply = LogicalFrame {
-                                        local: 1,
-                                        remote: client_slot,
-                                        full: env.full,
-                                        encrypted: false,
-                                        body: LogicalBody::Sync(LogicalSync {
-                                            timeout_ms: Some(10_000),
-                                            trust: s.trust,
-                                            key_index: None,
-                                            service: s.service,
-                                            uid_feature: None,
-                                            cache: None,
-                                        }),
-                                    };
-                                    peer.queue(&reply.encode()).unwrap();
-                                }
+                            let mut body = LogicalBody::decode_inner(&clear).unwrap();
+                            if let LogicalBody::Sync(s) = body {
+                                client_slot = env.local;
+                                body = s.embedded_body().expect("initial Sync must carry auth");
+                                let reply = LogicalFrame {
+                                    local: 1,
+                                    remote: client_slot,
+                                    full: env.full,
+                                    encrypted: false,
+                                    body: LogicalBody::Sync(LogicalSync {
+                                        timeout_ms: Some(10_000),
+                                        trust: s.trust,
+                                        service: s.service,
+                                        ..Default::default()
+                                    }),
+                                };
+                                peer.queue(&reply.encode()).unwrap();
+                            }
+                            match body {
                                 LogicalBody::Auth(ex) => {
                                     let payload = ex.payload.unwrap();
                                     let a = auth.get_or_insert_with(|| {

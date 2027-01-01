@@ -537,30 +537,30 @@ impl SessionActor {
         } else {
             env.body
         };
-        let has_key = self.channels.get(full).is_ok_and(|c| c.key.is_some());
+        let ch = self.channels.get_mut(full)?;
+        let has_key = ch.key.is_some();
+        let first_reply =
+            ch.outbound && ch.remote == 0 && matches!(ch.phase, LogicalPhase::Authing(_));
+        let remote = if env.local != 0 {
+            env.local
+        } else {
+            env.remote
+        };
         match LogicalBody::decode_inner(&raw)? {
-            LogicalBody::Sync(sync) => {
-                let should_start = self
-                    .channels
-                    .get(full)
-                    .is_ok_and(|c| c.outbound && matches!(c.phase, LogicalPhase::Syncing));
-                if should_start {
-                    let (auth, notify) = PeerAuth::start_client();
-                    let ch = self.channels.get_mut(full)?;
-                    ch.peer_uid_feature = UidFeatureStatus::check(
-                        &self.shared.account.uid,
-                        sync.uid_feature.as_deref(),
-                    );
-                    ch.remote = if env.local != 0 {
-                        env.local
-                    } else {
-                        env.remote
-                    };
-                    ch.phase = LogicalPhase::Authing(Box::new(auth));
-                    self.send_auth(full, Some(1), notify)?;
+            LogicalBody::Sync(sync) if first_reply => {
+                ch.remote = remote;
+                ch.peer_uid_feature =
+                    UidFeatureStatus::check(&self.shared.account.uid, sync.uid_feature.as_deref());
+                if let Some(LogicalBody::Auth(ex)) = sync.embedded_body() {
+                    self.handle_auth_or_fail(full, ex).await?;
                 }
             }
-            LogicalBody::Auth(ex) => self.handle_auth_or_fail(full, ex).await?,
+            LogicalBody::Auth(ex) => {
+                if first_reply {
+                    ch.remote = remote;
+                }
+                self.handle_auth_or_fail(full, ex).await?;
+            }
             LogicalBody::ServiceRequest {
                 request,
                 upgrade_query,
@@ -686,7 +686,7 @@ impl SessionActor {
             (ch.outbound, res)
         };
         if let Some(reply) = outcome.reply {
-            self.send_auth(full, exchange.kind.or(Some(1)), reply)?;
+            self.send_logical(full, &LogicalBody::auth(exchange.kind, reply), false)?;
         }
         let Some(key) = outcome.key else {
             return Ok(());
@@ -1295,13 +1295,15 @@ impl SessionActor {
             upgrade_ctx,
             waiter,
         )?;
+        let (auth, notify) = PeerAuth::start_client();
+        self.channels.get_mut(full)?.phase = LogicalPhase::Authing(Box::new(auth));
         let sync = LogicalSync {
             timeout_ms: Some(timeout.as_millis() as u64),
             trust: Some(trust),
             key_index: None,
             service: Some(service),
             uid_feature: Some(uid_feature(&self.shared.account.uid)),
-            cache: None,
+            cache: Some(LogicalBody::auth(None, notify).encode_inner()),
         };
         if let Err(err) = self.send_logical(full, &LogicalBody::Sync(sync), false) {
             self.channels.fail(full, &err.to_string());
@@ -1335,13 +1337,9 @@ impl SessionActor {
     ) -> Result<()> {
         tracing::debug!("inbound logical sync");
         let local = self.channels.alloc_inbound_slot()?;
+        let embedded = sync.embedded_body();
         let svc = sync.service.unwrap_or_default();
         let trust = sync.trust.unwrap_or(service::TRUST_PAIR);
-        let cache = sync.cache.filter(|b| !b.is_empty());
-        let cache_kind = cache
-            .as_deref()
-            .filter(|_| sync.key_index.unwrap_or(0) == 0)
-            .and_then(|raw| LogicalBody::decode_kind(raw).ok());
         let reply = LogicalSync {
             timeout_ms: sync.timeout_ms.or(Some(10_000)),
             trust: Some(service::TRUST_PAIR),
@@ -1359,32 +1357,18 @@ impl SessionActor {
         let mut ch = LogicalChannel::new(physical, local, remote, full, svc, trust, false);
         ch.peer_uid_feature =
             UidFeatureStatus::check(&self.shared.account.uid, sync.uid_feature.as_deref());
-        if cache_kind == Some(1) {
-            ch.quick_request = cache.clone();
+        if matches!(embedded, Some(LogicalBody::ServiceRequest { .. })) {
+            ch.quick_request = sync.cache;
         }
         self.channels.insert(ch);
         if let Err(err) = self.send_logical(full, &LogicalBody::Sync(reply), false) {
             self.channels.fail(full, &err.to_string());
             return Err(err);
         }
-        if cache_kind == Some(6)
-            && let Some(raw) = cache
-            && let LogicalBody::Auth(ex) = LogicalBody::decode_inner(&raw)?
-        {
+        if let Some(LogicalBody::Auth(ex)) = embedded {
             self.handle_auth_or_fail(full, ex).await?;
         }
         Ok(())
-    }
-
-    fn send_auth(&mut self, full: u32, kind: Option<u64>, payload: Vec<u8>) -> Result<()> {
-        self.send_logical(
-            full,
-            &LogicalBody::Auth(AuthExchange {
-                kind,
-                payload: Some(payload),
-            }),
-            false,
-        )
     }
 
     fn link_for(&self, slot: PhysicalSlot) -> Result<&Link> {
@@ -2359,9 +2343,6 @@ mod tests {
             None,
             Some(LogicalWaiter::Channel(tx)),
         )?;
-        let (auth, _) = PeerAuth::start_client();
-        actor.channels.get_mut(full)?.phase = LogicalPhase::Authing(Box::new(auth));
-
         let reject = hyperclix_proto::wire::auth::AuthEnvelope {
             family: Some(2),
             subkind: Some(1),
