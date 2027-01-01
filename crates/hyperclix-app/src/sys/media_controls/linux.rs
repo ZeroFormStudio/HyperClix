@@ -3,7 +3,11 @@ use super::{PlaybackAction, Target};
 use anyhow::Result;
 use hyperclix_core::{AudioHandoffPhase, AudioHandoffSnapshot, paths};
 use hyperclix_proto::messages::audio_handoff::{AudioMediaMetadata, cover_image_extension};
-use std::{collections::HashMap, path::PathBuf};
+use sha2::{Digest as _, Sha256};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 use url::Url;
 use zbus::{
     Connection, fdo,
@@ -19,8 +23,7 @@ pub(super) struct Player {
 
 impl Player {
     pub(super) async fn start(target: Target, state: &AudioHandoffSnapshot) -> Result<Self> {
-        let mut art_file = None;
-        let art_url = sync_art_url(&state.metadata, &mut art_file);
+        let (art_url, art_file) = sync_art_url(&state.metadata, &paths::cache_dir(), None);
         let transport = Transport {
             target,
             state: state.clone(),
@@ -58,15 +61,28 @@ impl Player {
         if old.metadata != state.metadata {
             if old.metadata.title != state.metadata.title
                 || old.metadata.artist != state.metadata.artist
+                || old.metadata.album != state.metadata.album
             {
                 player.track += 1;
             }
-            if old.metadata.cover_art != state.metadata.cover_art
+            let stale_art = if old.metadata.cover_art != state.metadata.cover_art
                 || old.metadata.cover_url != state.metadata.cover_url
             {
-                player.art_url = sync_art_url(&state.metadata, &mut player.art_file);
-            }
+                let (next_url, next_file) =
+                    sync_art_url(&state.metadata, &paths::cache_dir(), player.art_file.as_deref());
+                player.art_url = next_url;
+                if player.art_file != next_file {
+                    std::mem::replace(&mut player.art_file, next_file)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             player.metadata_changed(emitter).await?;
+            if let Some(prev) = stale_art {
+                let _ = std::fs::remove_file(prev);
+            }
         }
         Ok(())
     }
@@ -142,27 +158,51 @@ impl Drop for Transport {
     }
 }
 
-fn sync_art_url(meta: &AudioMediaMetadata, art_file: &mut Option<PathBuf>) -> Option<String> {
+/// Write inline artwork to a content-hashed cache file so MPRIS consumers never serve stale
+/// artwork from a reused `mpris:artUrl`. Writes atomically via temp file + rename.
+fn sync_art_url(
+    meta: &AudioMediaMetadata,
+    dir: &Path,
+    current_file: Option<&Path>,
+) -> (Option<String>, Option<PathBuf>) {
     if let Some(bytes) = meta.cover_art.as_deref()
         && let Some(ext) = cover_image_extension(bytes)
     {
-        let dir = paths::cache_dir();
-        let path = dir.join(format!("audio-handoff-cover.{ext}"));
-        if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, bytes).is_ok() {
-            if let Some(prev) = art_file.replace(path.clone())
-                && prev != path
-            {
-                let _ = std::fs::remove_file(prev);
-            }
-            if let Ok(url) = Url::from_file_path(&path) {
-                return Some(url.into());
+        let digest = Sha256::digest(bytes);
+        let tag = hex::encode(&digest[..8]);
+        let path = dir.join(format!("audio-handoff-cover-{tag}.{ext}"));
+        let already_written = current_file == Some(path.as_path()) && path.exists();
+        let ready = already_written || write_cover_atomic(dir, &path, bytes);
+        if ready {
+            match Url::from_file_path(&path) {
+                Ok(url) => return (Some(url.into()), Some(path)),
+                Err(()) => tracing::warn!(path = %path.display(), "failed to build cover art URL"),
             }
         }
     }
-    if let Some(prev) = art_file.take() {
-        let _ = std::fs::remove_file(prev);
+    (meta.cover_url.clone(), None)
+}
+
+fn write_cover_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> bool {
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        tracing::warn!(dir = %dir.display(), "failed to create cover art cache dir: {err}");
+        return false;
     }
-    meta.cover_url.clone()
+    let tmp = dir.join(format!(
+        ".audio-handoff-cover-{}-{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    if let Err(err) = std::fs::write(&tmp, bytes) {
+        tracing::warn!(path = %tmp.display(), "failed to write temp cover art file: {err}");
+        return false;
+    }
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        tracing::warn!(path = %path.display(), "failed to publish cover art file: {err}");
+        return false;
+    }
+    true
 }
 
 fn micros(ms: u64) -> i64 {
@@ -331,6 +371,45 @@ mod tests {
         time::{Duration, timeout},
     };
     use zbus::{Proxy, zvariant::OwnedValue};
+
+    #[test]
+    fn sync_art_url_rotates_file_uri_on_cover_change() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("hyperclix-art-{}", uuid::Uuid::new_v4()));
+        let jpg1 = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x01".to_vec();
+        let jpg2 = b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\x02".to_vec();
+
+        let mut meta = AudioMediaMetadata {
+            cover_art: Some(jpg1.clone()),
+            cover_url: Some("https://example.invalid/fallback.jpg".into()),
+            ..Default::default()
+        };
+        let (url1, file1) = sync_art_url(&meta, &dir, None);
+        let file1 = file1.expect("first cover file");
+        assert!(url1.as_deref().unwrap().starts_with("file://"));
+        assert_eq!(std::fs::read(&file1)?, jpg1);
+
+        // Identical bytes keep the same URL and file path.
+        let (url1_again, file1_again) = sync_art_url(&meta, &dir, Some(&file1));
+        assert_eq!(url1_again, url1);
+        assert_eq!(file1_again.as_deref(), Some(file1.as_path()));
+
+        // Different cover bytes with the same extension must produce a distinct mpris:artUrl.
+        meta.cover_art = Some(jpg2.clone());
+        let (url2, file2) = sync_art_url(&meta, &dir, Some(&file1));
+        let file2 = file2.expect("second cover file");
+        assert_ne!(url2, url1);
+        assert_ne!(file2, file1);
+        assert_eq!(std::fs::read(&file2)?, jpg2);
+
+        // Falling back to remote URL clears the local file handle.
+        meta.cover_art = None;
+        let (remote, none_file) = sync_art_url(&meta, &dir, Some(&file2));
+        assert_eq!(remote.as_deref(), Some("https://example.invalid/fallback.jpg"));
+        assert!(none_file.is_none());
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
 
     #[tokio::test]
     #[ignore = "requires a private session bus via dbus-run-session"]
