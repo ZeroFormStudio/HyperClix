@@ -7,7 +7,7 @@ use aes::{
 use anyhow::{Context, Result, ensure};
 use base64::{
     Engine as _,
-    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use cbc::{Decryptor, Encryptor};
 use crc::{CRC_32_MPEG_2, Crc};
@@ -27,6 +27,8 @@ pub const RTSP_LIB_VERSION: &str = "audio-display-release4.0 2.1.6082018";
 pub const RTSP_USER_AGENT: &str = "stagefright/1.1 (Linux;Android 4.1)";
 pub const AUDIO_TS_PID: u16 = 0x1100;
 pub const PES_ENCRYPTED_PREFIX_BYTES: usize = 256;
+pub const TIMER_PACKET_LEN: usize = 40;
+const MAX_COVER_BASE64_CHARS: usize = 2 * 1024 * 1024;
 
 const SAFETY_HEADER_LEN: usize = 9;
 const SAFETY_VERSION: u8 = 1;
@@ -400,6 +402,58 @@ pub struct AudioMediaMetadata {
     pub artist: String,
     pub album: String,
     pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_art: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_url: Option<String>,
+}
+
+/// Inspect image magic bytes and return a standard file extension when recognized.
+pub fn cover_image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() < 12 {
+        return None;
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("jpg")
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("png")
+    } else if &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("webp")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("gif")
+    } else {
+        None
+    }
+}
+
+fn decode_inline_cover(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_COVER_BASE64_CHARS {
+        return None;
+    }
+    let payload = trimmed
+        .split_once("base64,")
+        .map_or(trimmed, |(_, rest)| rest);
+    let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact.len() < 16 {
+        return None;
+    }
+    let bytes = STANDARD
+        .decode(&compact)
+        .or_else(|_| STANDARD_NO_PAD.decode(&compact))
+        .or_else(|_| URL_SAFE.decode(&compact))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&compact))
+        .ok()?;
+    cover_image_extension(&bytes).map(|_| bytes)
+}
+
+fn parse_http_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
 }
 
 impl AudioMediaMetadata {
@@ -414,8 +468,51 @@ impl AudioMediaMetadata {
             // Binary values may end in zero bytes, including the duration.
             Self::parse_tlv(payload)
         };
-        (!meta.title.is_empty() || !meta.artist.is_empty() || !meta.album.is_empty())
-            .then_some(meta)
+        (!meta.title.is_empty()
+            || !meta.artist.is_empty()
+            || !meta.album.is_empty()
+            || meta.cover_art.is_some()
+            || meta.cover_url.is_some())
+        .then_some(meta)
+    }
+
+    /// Merge an incoming metadata update into the active track, preserving cover art across
+    /// same-track updates and allowing standalone artwork updates without wiping track fields.
+    /// Returns `true` when the active track identity changed.
+    pub fn merge_from(&mut self, next: Self) -> bool {
+        let has_track = !next.title.is_empty() || !next.artist.is_empty() || !next.album.is_empty();
+        if !has_track {
+            if next.cover_art.is_some() {
+                self.cover_art = next.cover_art;
+            }
+            if next.cover_url.is_some() {
+                self.cover_url = next.cover_url;
+            }
+            if next.duration_ms > 0 {
+                self.duration_ms = next.duration_ms;
+            }
+            return false;
+        }
+        let changed =
+            self.title != next.title || self.artist != next.artist || self.album != next.album;
+        let cover_art = next
+            .cover_art
+            .or_else(|| (!changed).then(|| self.cover_art.take()).flatten());
+        let cover_url = next
+            .cover_url
+            .or_else(|| (!changed).then(|| self.cover_url.take()).flatten());
+        let duration_ms = if next.duration_ms > 0 || changed {
+            next.duration_ms
+        } else {
+            self.duration_ms
+        };
+        self.title = next.title;
+        self.artist = next.artist;
+        self.album = next.album;
+        self.duration_ms = duration_ms;
+        self.cover_art = cover_art;
+        self.cover_url = cover_url;
+        changed
     }
 
     pub fn parse_tlv(payload: &[u8]) -> Self {
@@ -439,7 +536,7 @@ impl AudioMediaMetadata {
     }
 
     fn is_container(key: &str) -> bool {
-        matches!(key, "mediaInfo" | "mediaInfoEx" | "metadata")
+        matches!(key, "mediaInfo" | "media_info" | "mediaInfoEx" | "metadata")
     }
 
     fn read_json(&mut self, value: &serde_json::Value, depth: u8) {
@@ -448,7 +545,7 @@ impl AudioMediaMetadata {
             return;
         };
         for (key, value) in fields {
-            // The three envelopes can contain objects or JSON encoded as text.
+            // The envelopes can contain objects or JSON encoded as text.
             if Self::is_container(key) && depth < 3 {
                 if let Some(s) = value.as_str() {
                     if let Ok(nested) = serde_json::from_str(s) {
@@ -478,9 +575,105 @@ impl AudioMediaMetadata {
                     _ => return,
                 }
             }
+            (
+                "mArt" | "artwork" | "mCover" | "cover" | "mAlbumArt" | "albumArt" | "mBitmap",
+                KvValue::Bytes(bytes),
+            ) => {
+                if cover_image_extension(bytes).is_some() {
+                    self.cover_art = Some(bytes.to_vec());
+                }
+            }
+            (
+                "mArt" | "artwork" | "mCover" | "cover" | "mAlbumArt" | "albumArt" | "mBitmap",
+                KvValue::Str(s),
+            ) => {
+                if let Some(url) = parse_http_url(s) {
+                    self.cover_url = Some(url);
+                } else if let Some(bytes) = decode_inline_cover(s) {
+                    self.cover_art = Some(bytes);
+                }
+            }
+            (
+                "mCoverUrl" | "coverUrl" | "artworkUrl" | "albumArtUrl" | "picUrl",
+                KvValue::Str(s),
+            ) => {
+                if let Some(url) = parse_http_url(s) {
+                    self.cover_url = Some(url);
+                } else if let Some(bytes) = decode_inline_cover(s) {
+                    self.cover_art = Some(bytes);
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// Parse the RTSP `wfd_timer_server_port` header (`<ipv4_u32>:<port>`, `<a.b.c.d>:<port>`, or
+/// `<port>`), accepting only endpoints matching the authenticated `peer_ip`.
+pub fn parse_timer_server_port(value: &str, peer_ip: Ipv4Addr) -> Option<u16> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (host_opt, port_str) = match trimmed.rsplit_once(':') {
+        Some((host, port)) => (Some(host.trim()), port.trim()),
+        None => (None, trimmed),
+    };
+    let port: u16 = port_str.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    if let Some(host) = host_opt
+        && !host.is_empty()
+    {
+        let matched = if let Ok(ip) = host.parse::<Ipv4Addr>() {
+            ip == peer_ip
+        } else if let Ok(raw) = host.parse::<u32>() {
+            Ipv4Addr::from(raw) == peer_ip || Ipv4Addr::from(raw.swap_bytes()) == peer_ip
+        } else {
+            false
+        };
+        if !matched {
+            return None;
+        }
+    }
+    Some(port)
+}
+
+/// Encode a 40-byte little-endian UDP clock-sync probe packet:
+/// `[0..8) client_send_us | [8..16) 0 | [16..24) 0 | [24..32) 0 | [32..36) seq | [36..40) 0`.
+pub fn encode_timer_request(client_send_us: i64, sequence: u32) -> [u8; TIMER_PACKET_LEN] {
+    let mut pkt = [0u8; TIMER_PACKET_LEN];
+    pkt[0..8].copy_from_slice(&client_send_us.to_le_bytes());
+    pkt[32..36].copy_from_slice(&sequence.to_le_bytes());
+    pkt
+}
+
+/// Decode a 40-byte UDP clock-sync response and compute `(offset_us, rtt_us)`, where
+/// `source_now_us ~= local_now_us + offset_us`.
+pub fn decode_timer_response(
+    packet: &[u8; TIMER_PACKET_LEN],
+    expected_seq: u32,
+    client_recv_us: i64,
+) -> Option<(i64, i64)> {
+    let seq = u32::from_le_bytes(packet[32..36].try_into().ok()?);
+    if seq != expected_seq {
+        return None;
+    }
+    let t1 = i128::from(i64::from_le_bytes(packet[0..8].try_into().ok()?));
+    let t2 = i128::from(i64::from_le_bytes(packet[16..24].try_into().ok()?));
+    let t3 = i128::from(i64::from_le_bytes(packet[24..32].try_into().ok()?));
+    let t4 = i128::from(client_recv_us);
+    if t2 <= 0 || t3 < t2 || t4 < t1 {
+        return None;
+    }
+    let server_proc = t3 - t2;
+    let rtt = (t4 - t1) - server_proc;
+    if rtt < 0 {
+        return None;
+    }
+    let offset = ((t2 - t1) + (t3 - t4)) / 2;
+    Some((i64::try_from(offset).ok()?, i64::try_from(rtt).ok()?))
 }
 
 /// Consistent receiver identity shared across `_lyra-mdns._udp`, `_mi-connect._udp`,
@@ -835,7 +1028,75 @@ mod tests {
                 artist: "Artist".into(),
                 album: "Album".into(),
                 duration_ms: 215_000,
+                cover_art: None,
+                cover_url: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_inline_and_url_cover_art_and_merges_updates() {
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        let b64 = STANDARD.encode(png);
+        let body = serde_json::json!({
+            "mTitle": "Track A",
+            "mArtist": "Artist",
+            "mArt": format!("data:image/png;base64,{b64}"),
+            "mCoverUrl": "https://example.invalid/cover.png"
+        });
+        let mut meta = AudioMediaMetadata::parse(body.to_string().as_bytes()).unwrap();
+        assert_eq!(meta.cover_art.as_deref(), Some(png.as_slice()));
+        assert_eq!(
+            meta.cover_url.as_deref(),
+            Some("https://example.invalid/cover.png")
+        );
+        assert_eq!(cover_image_extension(&png), Some("png"));
+
+        // Same track without artwork keeps the existing cover.
+        let same =
+            AudioMediaMetadata::parse(br#"{"mTitle":"Track A","mArtist":"Artist"}"#).unwrap();
+        assert!(!meta.merge_from(same));
+        assert_eq!(meta.cover_art.as_deref(), Some(png.as_slice()));
+
+        // Track change clears stale cover art when the new track omits it.
+        let next =
+            AudioMediaMetadata::parse(br#"{"mTitle":"Track B","mArtist":"Artist"}"#).unwrap();
+        assert!(meta.merge_from(next));
+        assert!(meta.cover_art.is_none());
+        assert!(meta.cover_url.is_none());
+
+        // Reject non-image base64 payloads.
+        let bogus = serde_json::json!({"mArt": STANDARD.encode(b"not-an-image-at-all")});
+        assert!(AudioMediaMetadata::parse(bogus.to_string().as_bytes()).is_none());
+    }
+
+    #[test]
+    fn parses_timer_server_port_and_computes_clock_offset_and_rtt() {
+        let peer = Ipv4Addr::new(192, 168, 1, 2);
+        let ip_u32 = u32::from(peer);
+        assert_eq!(
+            parse_timer_server_port(&format!("{ip_u32}:40000"), peer),
+            Some(40000)
+        );
+        assert_eq!(
+            parse_timer_server_port(&format!("{}:40001", ip_u32.swap_bytes()), peer),
+            Some(40001)
+        );
+        assert_eq!(
+            parse_timer_server_port("192.168.1.2:40002", peer),
+            Some(40002)
+        );
+        assert_eq!(parse_timer_server_port("40003", peer), Some(40003));
+        assert_eq!(parse_timer_server_port("192.168.1.99:40002", peer), None);
+        assert_eq!(parse_timer_server_port("192.168.1.2:0", peer), None);
+
+        let mut pkt = encode_timer_request(5_000, 7);
+        // Source clock is +1000 us ahead, one-way network delay 100 us, server proc 10 us.
+        pkt[16..24].copy_from_slice(&(6_100i64).to_le_bytes());
+        pkt[24..32].copy_from_slice(&(6_110i64).to_le_bytes());
+        assert_eq!(decode_timer_response(&pkt, 7, 5_210), Some((1_000, 200)));
+        assert_eq!(decode_timer_response(&pkt, 8, 5_210), None);
     }
 }

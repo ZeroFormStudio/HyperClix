@@ -4,7 +4,8 @@ use bytes::BufMut;
 
 pub const FRAME_MARKER: u8 = b'$';
 pub const FRAME_HEADER_LEN: usize = 9;
-pub const MAX_FRAME_PAYLOAD_LEN: usize = 256 * 1024;
+/// Upper bound covering track metadata frames carrying inline cover artwork.
+pub const MAX_FRAME_PAYLOAD_LEN: usize = 2 * 1024 * 1024;
 
 // Control-channel command IDs (big-endian u16 in the 9-byte header).
 pub const CMD_OPEN: u16 = 0x0000;
