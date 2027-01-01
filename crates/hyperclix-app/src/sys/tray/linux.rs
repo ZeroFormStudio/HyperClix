@@ -290,6 +290,7 @@ impl TrayHandle {
                 snapshot: TraySnapshot::default(),
                 tx,
             }
+            .assume_sni_available(true)
             .spawn()
             .await?,
         ))
