@@ -100,8 +100,18 @@ impl MainShell {
         })
         .detach();
 
-        let mut shell = Self {
-            store: store.clone(),
+        // The caller wraps this view in Root after construction. A queued toast
+        // needs the per-window component state registered by Root::new.
+        let shell = cx.entity().downgrade();
+        let initial_store = store.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |this, cx| {
+                this.sync_theme_and_toasts(&initial_store, window, cx);
+            });
+        });
+
+        Self {
+            store,
             page: NavPage::Dashboard,
             applied_theme: None,
             force_wizard: false,
@@ -116,9 +126,7 @@ impl MainShell {
             eula,
             wizard,
             qr_modal,
-        };
-        shell.sync_theme_and_toasts(&store, window, cx);
-        shell
+        }
     }
 
     fn sync_theme_and_toasts(
