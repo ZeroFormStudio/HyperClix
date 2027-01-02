@@ -137,13 +137,56 @@ jobs:
           cargo build --release -p hyperclix-app --features static-ffmpeg
           cargo build --release -p hyperclix-p2pd
 
-      - name: Verify minimal dynamic dependencies (no system FFmpeg SONAME)
+      - name: Verify minimal dynamic dependencies (no system FFmpeg SONAME, GLIBC <= 2.38)
         run: |
+          set -euo pipefail
           readelf -d target/release/hyperclix-app | grep NEEDED
           if readelf -d target/release/hyperclix-app | grep -E 'libav(codec|format|util)|libsw(scale|resample)'; then
             echo "ERROR: dynamic FFmpeg dependency leaked into release binary" >&2
             exit 1
           fi
+          python3 -c '
+          import re, subprocess, sys
+
+          MAX_GLIBC = (2, 38)
+          for binary in ("target/release/hyperclix-app", "target/release/hyperclix-p2pd"):
+              out = subprocess.check_output(["readelf", "-V", "-W", binary], text=True)
+              cur_file = None
+              in_verneed = False
+              strong_max = (0,)
+              too_new_strong = []
+              weak_above = []
+              for line in out.splitlines():
+                  if line.startswith("Version needs section"):
+                      in_verneed = True
+                      continue
+                  if not in_verneed:
+                      continue
+                  if not line.strip():
+                      break
+                  m_file = re.search(r"\bFile:\s+(\S+)", line)
+                  if m_file:
+                      cur_file = m_file.group(1)
+                      continue
+                  m_name = re.search(r"\bName:\s+GLIBC_([0-9.]+)\s+Flags:\s+(\S+)", line)
+                  if not m_name:
+                      continue
+                  ver_str, flags = m_name.group(1), m_name.group(2)
+                  ver = tuple(int(p) for p in ver_str.split("."))
+                  is_weak = "WEAK" in flags.split(",")
+                  if is_weak:
+                      if ver > MAX_GLIBC:
+                          weak_above.append(f"{cur_file}:GLIBC_{ver_str}")
+                  else:
+                      if ver > strong_max:
+                          strong_max = ver
+                      if ver > MAX_GLIBC:
+                          too_new_strong.append(f"{cur_file}:GLIBC_{ver_str}")
+              strong_str = ".".join(str(x) for x in strong_max)
+              print(f"{binary}: max strong GLIBC={strong_str}, weak above 2.38={weak_above}")
+              if too_new_strong:
+                  sys.exit(f"ERROR: {binary} has strong GLIBC requirements above 2.38: {too_new_strong}")
+          '
 
       - name: Install nFPM
         run: |

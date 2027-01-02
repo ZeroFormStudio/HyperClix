@@ -79,7 +79,7 @@ contents:
 overrides:
   deb:
     depends:
-      - libc6 (>= 2.39)
+      - libc6 (>= 2.38)
       - libpipewire-0.3-0 (>= 0.3.49)
       - libxcb1
       - libxkbcommon0
@@ -91,7 +91,7 @@ overrides:
       - iw
   rpm:
     depends:
-      - libc.so.6(GLIBC_2.39)(64bit)
+      - libc.so.6(GLIBC_2.38)(64bit)
       - libpipewire-0.3.so.0()(64bit)
       - libxcb.so.1()(64bit)
       - libxkbcommon.so.0()(64bit)
