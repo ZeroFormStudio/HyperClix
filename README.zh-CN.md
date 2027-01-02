@@ -30,12 +30,10 @@ HyperClix v2 使用 **Rust** 从零重写为单进程原生桌面应用：界面
 | **跨设备剪贴板** | 双向同步文本、HTML、图片和文件，支持按设备开关与会话记录。 | ✅ *（Wayland 自动；X11 手动）* | ✅ |
 | **应用接力（App Relay）** | 在独立窗口接力使用手机应用，或在本机接力打开手机网页与文档。 | ✅ | ✅ |
 | **音频接力（Audio Handoff）** | 通过局域网接收手机媒体音频，支持封面、播放控制、音量调节与系统媒体控制。 | ✅ | ✅ |
-| **手机相机与虚拟摄像头** | 无线预览前后置镜头（支持旋转与镜像），提供前置、后置双按需虚拟摄像头。 | ✅ | ✅ *（Win11 虚拟摄像头\*）* |
+| **手机相机与虚拟摄像头** | 无线预览前后置镜头（支持旋转与镜像），提供前置、后置双按需虚拟摄像头。 | ✅ | ✅ *（Win11 虚拟摄像头）* |
 | **跨设备通话** | 通过局域网接听或拒接来电，支持静音、保持、恢复及切回手机。 | ✅ | ✅ |
 | **手机状态与响铃查找** | 查看手机电量并触发手机响铃。 | ✅ | ✅ |
 | **桌面集成** | 系统托盘驻留、后台静默启动、浅色/深色主题、中英文界面与实时日志。 | ✅ | ✅ |
-
-<sub>\* 在 Windows 11 上，虚拟摄像头需构建并使用 `packaging/windows/camera.ps1` 手动注册 `hyperclix_vcam.dll`（暂未随 `.zip` 打包）。</sub>
 
 ---
 
@@ -264,12 +262,20 @@ Linux 遵循 XDG 环境变量（`XDG_CONFIG_HOME`、`XDG_DATA_HOME`、`XDG_CACHE
 
 ## 致谢
 
-感谢以下为 HyperClix 提供协议研究与代码参考的开源项目与开发者：
+### 协议与代码参考
 
 - **@MYHealer** — 开源音频接收端协议研究与参考，协助实现手机到电脑的音频接力功能。
 - **[KCP](https://github.com/skywind3000/kcp)**（`skywind3000` / Lin Wei）— 快速可靠的 ARQ 传输协议（项目内随附 MIT 许可实现）。
+- **开放标准与协议** — Wi-Fi Display（RTSP / RTP / RTCP / MPEG-TS）、mDNS / DNS-SD、Bluetooth LE（L2CAP / ATT）、Wi-Fi Direct 及标准密码学规范（P-256 ECDH / ECDSA、X.509、HKDF、AES-GCM / AES-CBC / AES-ECB、RFC 3394）。
 
-同时感谢贡献者 [@xiahaor](https://github.com/xiahaor)、[@TangentCH](https://github.com/TangentCH)、[@goodeesh](https://github.com/goodeesh)、[@storm-1614](https://github.com/storm-1614)、[@SkyShadowHero](https://github.com/SkyShadowHero) 以及 AUR 维护者 [@Nixie24](https://github.com/Nixie24)。
+### 贡献者
+
+- **[@xiahaor](https://github.com/xiahaor)**（`qianxia-kindmita`）— 并发 Wi-Fi Direct（[#21](https://github.com/ZeroFormStudio/HyperClix/pull/21)）、48 kHz LPCM 投屏音频（[#22](https://github.com/ZeroFormStudio/HyperClix/pull/22)）、滚轮标准化（[#23](https://github.com/ZeroFormStudio/HyperClix/pull/23)）与 60 fps 协商（[#24](https://github.com/ZeroFormStudio/HyperClix/pull/24)）。
+- **[@TangentCH](https://github.com/TangentCH)** — Windows 空闲托盘启动延迟初始化 GPUI（[#32](https://github.com/ZeroFormStudio/HyperClix/pull/32)）。
+- **[@goodeesh](https://github.com/goodeesh)**（Adrian Sanchez Chiner）— Global ROM / HyperOS 4 兼容性修复（[#4](https://github.com/ZeroFormStudio/HyperClix/pull/4)）。
+- **[@storm-1614](https://github.com/storm-1614)** — 手机热点网关探测（[#7](https://github.com/ZeroFormStudio/HyperClix/pull/7)）。
+- **[@SkyShadowHero](https://github.com/SkyShadowHero)** — HyperClix v1 可选 Wayland 背景模糊（[#1](https://github.com/ZeroFormStudio/HyperClix/pull/1)）。
+- **[@Nixie24](https://github.com/Nixie24)** — Arch Linux 社区 AUR 包维护（`hyperclix` 与 `hyperclix-bin`）。
 
 ---
 

@@ -30,12 +30,10 @@ HyperClix v2 is rewritten from scratch in **Rust** as a single-process native de
 | **Cross-device clipboard** | Sync text, HTML, images, and files both ways, with per-device toggles and session history. | ✅ *(Wayland auto; X11 manual)* | ✅ |
 | **App Relay** | Continue phone apps in standalone windows, or open phone web pages and documents locally. | ✅ | ✅ |
 | **Audio Handoff** | Stream phone media audio over LAN with cover art, playback control, volume adjustment, and system media controls. | ✅ | ✅ |
-| **Phone camera & virtual webcam** | Wireless front/rear preview with rotation and mirroring, plus dual on-demand virtual cameras. | ✅ | ✅ *(Win11 vcam\*)* |
+| **Phone camera & virtual webcam** | Wireless front/rear preview with rotation and mirroring, plus dual on-demand virtual cameras. | ✅ | ✅ *(Win11 vcam)* |
 | **Cross-device calling** | Answer or decline calls over LAN with mute, hold/resume, and switch-back controls. | ✅ | ✅ |
 | **Phone status & find device** | View phone battery level and ring the phone. | ✅ | ✅ |
 | **Desktop integration** | System tray, background launch, light/dark themes, Chinese/English UI, and live logs. | ✅ | ✅ |
-
-<sub>\* On Windows 11, virtual camera support requires building and registering `hyperclix_vcam.dll` with `packaging/windows/camera.ps1` (not yet bundled in `.zip` releases).</sub>
 
 ---
 
@@ -264,12 +262,20 @@ Linux respects XDG Base Directory environment variables (`XDG_CONFIG_HOME`, `XDG
 
 ## Acknowledgements
 
-Thanks to the protocol research and open-source implementations referenced by HyperClix:
+### Protocol & Code References
 
 - **@MYHealer** — Open-source audio receiver protocol research and reference used for phone-to-PC Audio Handoff.
 - **[KCP](https://github.com/skywind3000/kcp)** (`skywind3000` / Lin Wei) — Fast and reliable ARQ transport protocol (vendored MIT implementation).
+- **Open standards & protocols** — Wi-Fi Display (RTSP / RTP / RTCP / MPEG-TS), mDNS / DNS-SD, Bluetooth LE (L2CAP / ATT), Wi-Fi Direct, and standard cryptographic primitives (P-256 ECDH / ECDSA, X.509, HKDF, AES-GCM / AES-CBC / AES-ECB, RFC 3394).
 
-Also thanks to our contributors [@xiahaor](https://github.com/xiahaor), [@TangentCH](https://github.com/TangentCH), [@goodeesh](https://github.com/goodeesh), [@storm-1614](https://github.com/storm-1614), [@SkyShadowHero](https://github.com/SkyShadowHero), and AUR maintainer [@Nixie24](https://github.com/Nixie24).
+### Contributors
+
+- **[@xiahaor](https://github.com/xiahaor)** (`qianxia-kindmita`) — Concurrent Wi-Fi Direct ([#21](https://github.com/ZeroFormStudio/HyperClix/pull/21)), 48 kHz LPCM mirror audio ([#22](https://github.com/ZeroFormStudio/HyperClix/pull/22)), scroll normalization ([#23](https://github.com/ZeroFormStudio/HyperClix/pull/23)), and 60 fps negotiation ([#24](https://github.com/ZeroFormStudio/HyperClix/pull/24)).
+- **[@TangentCH](https://github.com/TangentCH)** — Deferred GPUI initialization on idle Windows tray startup ([#32](https://github.com/ZeroFormStudio/HyperClix/pull/32)).
+- **[@goodeesh](https://github.com/goodeesh)** (Adrian Sanchez Chiner) — Global ROM / HyperOS 4 interoperability fixes ([#4](https://github.com/ZeroFormStudio/HyperClix/pull/4)).
+- **[@storm-1614](https://github.com/storm-1614)** — Mobile hotspot gateway probing ([#7](https://github.com/ZeroFormStudio/HyperClix/pull/7)).
+- **[@SkyShadowHero](https://github.com/SkyShadowHero)** — Opt-in Wayland background blur in HyperClix v1 ([#1](https://github.com/ZeroFormStudio/HyperClix/pull/1)).
+- **[@Nixie24](https://github.com/Nixie24)** — Community Arch Linux AUR packages (`hyperclix` and `hyperclix-bin`).
 
 ---
 
