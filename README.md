@@ -9,7 +9,6 @@ HyperClix v2 is rewritten from scratch in **Rust** as a single-process native de
 > [!NOTE]
 > - HyperClix is an independent open-source project with no official affiliation with Xiaomi Inc.
 > - The `main` branch hosts **HyperClix V2**. The previous Tauri-based Linux release is archived on the [`v1` branch](https://github.com/ZeroFormStudio/HyperClix/tree/v1). Because V2 stores account data in a new directory (`account/` instead of `accounts/`), users upgrading from V1 need to sign in via QR code again.
-> - Primarily tested on China ROM / CN Xiaomi accounts; Global and EEA feedback is very welcome.
 
 <p align="center">
   <img src="docs/screenshots/overview.png" alt="HyperClix Overview showing a phone connected over the local network and shortcuts to device features" width="100%" />
