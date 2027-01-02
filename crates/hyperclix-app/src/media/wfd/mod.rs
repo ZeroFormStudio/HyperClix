@@ -130,6 +130,17 @@ impl ByteQueueInner {
         drop(state);
         self.data_ready.notify_all();
     }
+
+    fn abort(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.closed = true;
+        state.chunks.clear();
+        state.chunks.shrink_to_fit();
+        state.front_offset = 0;
+        state.buffered_bytes = 0;
+        drop(state);
+        self.data_ready.notify_all();
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -199,7 +210,7 @@ pub(crate) struct ByteQueueCloser {
 
 impl ByteQueueCloser {
     pub(crate) fn close(&self) {
-        self.inner.close();
+        self.inner.abort();
     }
 }
 
@@ -216,7 +227,7 @@ impl ByteQueueReader {
     }
 
     pub(crate) fn close(&self) {
-        self.inner.close();
+        self.inner.abort();
     }
 }
 
@@ -565,10 +576,18 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0);
 
-        // 2. Writer immediately reports Closed once reader closes.
-        let (writer, reader) = byte_queue(4);
+        // 2. Writer immediately reports Closed once reader closes, and consumer close drops chunks.
+        let (writer, mut reader) = byte_queue(16);
+        let closer = reader.closer();
         assert_eq!(writer.push(vec![1, 2, 3, 4]), QueuePush::Pushed);
-        reader.close();
+        closer.close();
+        {
+            let state = reader.inner.state.lock().unwrap();
+            assert!(state.chunks.is_empty());
+            assert_eq!(state.buffered_bytes, 0);
+        }
+        let mut buf = [0u8; 8];
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
         assert_eq!(writer.push(vec![5, 6, 7, 8]), QueuePush::Closed);
     }
 

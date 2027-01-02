@@ -41,11 +41,20 @@ pub(super) fn send_decoder_packet(
 fn open_video_decoder(
     parameters: &av::codec::Parameters,
     use_hwaccel: bool,
-) -> Result<(av::codec::decoder::Video, Option<String>)> {
+) -> Result<(
+    av::codec::decoder::Video,
+    Option<String>,
+    Option<hwaccel::HwDevice>,
+)> {
+    // Declare before `context` so on open error `context` drops before `hw_device` trims it.
+    let mut hw_device = None;
     let mut context = av::codec::context::Context::from_parameters(parameters.clone())
         .context("create video decoder context")?;
     let hw_label = if use_hwaccel {
-        hwaccel::attach(&mut context)
+        hwaccel::attach(&mut context).map(|(label, dev)| {
+            hw_device = Some(dev);
+            label
+        })
     } else {
         None
     };
@@ -56,7 +65,7 @@ fn open_video_decoder(
         });
     }
     let decoder = context.decoder().video().context("open video decoder")?;
-    Ok((decoder, hw_label))
+    Ok((decoder, hw_label, hw_device))
 }
 
 fn is_frame_corrupt(frame: &av::frame::Video) -> bool {
@@ -107,21 +116,24 @@ fn gate_video_frame(
 }
 
 struct VideoPipeline {
-    parameters: av::codec::Parameters,
-    video_base: f64,
-    decoder: av::decoder::Video,
-    hw_attached: Option<String>,
-    output: VideoOutput,
+    // Drop order matters: release frames and the FFmpeg decoder before `_hw_device` so
+    // `HwDevice::drop` flushes and trims D3D11VA after all video surfaces are freed.
     frame: av::frame::Video,
     sw_frame: av::frame::Video,
+    output: VideoOutput,
+    decoder: av::decoder::Video,
+    _hw_device: Option<hwaccel::HwDevice>,
+    hw_attached: Option<String>,
+    parameters: av::codec::Parameters,
+    video_base: f64,
     first_frame: bool,
 }
 
 impl VideoPipeline {
     fn open(parameters: av::codec::Parameters, video_base: f64, hw_decode: bool) -> Result<Self> {
-        let (decoder, hw_attached) = if hw_decode {
+        let (decoder, hw_attached, hw_device) = if hw_decode {
             match open_video_decoder(&parameters, true) {
-                Ok(pair) => pair,
+                Ok(triple) => triple,
                 Err(err) => {
                     tracing::warn!("hardware video decoder open failed ({err:#}); using software");
                     open_video_decoder(&parameters, false).context("open software video decoder")?
@@ -132,13 +144,14 @@ impl VideoPipeline {
         };
         tracing::info!(hw_attached = ?hw_attached, "video decoder opened");
         Ok(Self {
-            parameters,
-            video_base,
-            decoder,
-            hw_attached,
-            output: VideoOutput::default(),
             frame: av::frame::Video::empty(),
             sw_frame: av::frame::Video::empty(),
+            output: VideoOutput::default(),
+            decoder,
+            _hw_device: hw_device,
+            hw_attached,
+            parameters,
+            video_base,
             first_frame: true,
         })
     }
@@ -153,9 +166,14 @@ impl VideoPipeline {
             stage,
             "hardware decoder failure ({err}); falling back to software decoder"
         );
-        let (sw_decoder, _) = open_video_decoder(&self.parameters, false)
+        let (sw_decoder, _, _) = open_video_decoder(&self.parameters, false)
             .context("open fallback software video decoder")?;
+        // Release hardware frames and decoder before dropping `_hw_device` so teardown flushes
+        // and trims the device after all hardware surfaces are freed.
+        self.frame = av::frame::Video::empty();
+        self.sw_frame = av::frame::Video::empty();
         self.decoder = sw_decoder;
+        self._hw_device = None;
         self.hw_attached = None;
         self.first_frame = true;
         control.recover_video("hardware decoder fallback");

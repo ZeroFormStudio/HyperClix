@@ -190,6 +190,38 @@ pub fn run(start_in_background: bool) -> Result<()> {
                 store
             });
             let registry = Rc::new(RefCell::new(WindowRegistry::default()));
+            let reg_closed = registry.clone();
+            cx.on_window_closed(move |cx, window_id| {
+                let mut reg = reg_closed.borrow_mut();
+                if reg.main.is_some_and(|h| h.window_id() == window_id) {
+                    reg.main = None;
+                }
+                reg.viewers
+                    .retain(|_, handle| handle.window_id() != window_id);
+                reg.call.retain(|_, handle| handle.window_id() != window_id);
+                drop(reg);
+
+                let reg_flush = reg_closed.clone();
+                // Native window teardown (notably Windows DestroyWindow + D3D11Renderer drop)
+                // completes asynchronously after GPUI removes the window. A short follow-up
+                // update flushes dropped entities and refreshes an open window so GPUI's shared
+                // GPU context unbinds and reaps the closed window's swap chain and atlas.
+                cx.spawn(async move |cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(50))
+                        .await;
+                    cx.update(|cx| {
+                        let reg = reg_flush.borrow();
+                        if let Some(main) = reg.main {
+                            let _ = main.update(cx, |_, window, _| window.refresh());
+                        } else if let Some(&other) = reg.viewers.values().next() {
+                            let _ = other.update(cx, |_, window, _| window.refresh());
+                        }
+                    });
+                })
+                .detach();
+            })
+            .detach();
 
             if !start_in_background {
                 open_or_focus_main(&store, &registry, cx);

@@ -284,7 +284,7 @@ async fn reader_loop(
         for frame in frames {
             match frame.message_type {
                 TYPE_SCREEN => {
-                    apply_screen_update(
+                    if apply_screen_update(
                         &channel,
                         attach,
                         requested_pkg.as_deref(),
@@ -293,7 +293,10 @@ async fn reader_loop(
                         &events,
                         &frame.payload,
                     )
-                    .await;
+                    .await
+                    {
+                        return;
+                    }
                 }
                 TYPE_AUDIO_FOCUS => {
                     apply_audio_focus(
@@ -318,35 +321,35 @@ async fn apply_screen_update(
     cfg_tx: &watch::Sender<ScreenConfig>,
     events: &broadcast::Sender<ScreenEvent>,
     payload: &[u8],
-) {
+) -> bool {
     let Ok(u) = ScreenUpdate::decode(payload) else {
-        return;
+        return false;
     };
     if u.update_flag() != 0 {
-        return;
+        return false;
     }
     let sid = u.screen_id();
     let kind = u.configuration();
     let Ok(port) = u16::try_from(u.port()) else {
-        return;
+        return false;
     };
     let pkg = u.package();
     if let Some(id) = *assigned {
         if id != sid || (kind == 7 && cfg_tx.borrow().port != 0) {
-            return;
+            return false;
         }
     } else if attach {
         if kind == 0 && sid != 0 && port != 0 {
             *assigned = Some(sid);
         } else if kind != 7 {
-            return;
+            return false;
         }
     } else {
         let pkg_match = requested_pkg == Some(pkg);
         if kind == 0 && sid != 0 && port != 0 && pkg_match {
             *assigned = Some(sid);
         } else if !(kind == 7 && (pkg.is_empty() || pkg_match) || kind == 3 && pkg_match) {
-            return;
+            return false;
         }
     }
     let mut cfg = cfg_tx.borrow().clone();
@@ -386,13 +389,15 @@ async fn apply_screen_update(
     if cfg.configuration == 1 {
         let _ = channel.send(&screen_ack(cfg.session_id, sid)).await;
     }
+    let closed = cfg.configuration == 3;
     cfg_tx.send_replace(cfg.clone());
-    let ev = if cfg.configuration == 3 {
+    let ev = if closed {
         ScreenEvent::Closed("phone ended screen".into())
     } else {
         ScreenEvent::ConfigChanged(cfg)
     };
     let _ = events.send(ev);
+    closed
 }
 
 fn apply_audio_focus(

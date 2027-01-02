@@ -4,6 +4,9 @@ use std::ffi::CString;
 
 pub(crate) const BACKEND_NAME: &str = "VA-API";
 
+/// Platform hardware device guard (no extra teardown required on Linux VA-API).
+pub(crate) struct HwDevice;
+
 fn render_nodes() -> Vec<(CString, String)> {
     let mut paths: Vec<String> = std::fs::read_dir("/dev/dri")
         .into_iter()
@@ -85,15 +88,19 @@ unsafe extern "C" fn select_vaapi_format(
     first
 }
 
-pub(crate) fn attach(context: &mut av::codec::context::Context) -> Option<String> {
+pub(crate) fn attach(context: &mut av::codec::context::Context) -> Option<(String, HwDevice)> {
     let (mut hw_dev, label) = create_device()?;
     unsafe {
         let raw = context.as_mut_ptr();
-        (*raw).hw_device_ctx = av::ffi::av_buffer_ref(hw_dev);
-        (*raw).get_format = Some(select_vaapi_format);
+        let ctx_ref = av::ffi::av_buffer_ref(hw_dev);
         av::ffi::av_buffer_unref(&mut hw_dev);
+        if ctx_ref.is_null() {
+            return None;
+        }
+        (*raw).hw_device_ctx = ctx_ref;
+        (*raw).get_format = Some(select_vaapi_format);
     }
-    Some(label)
+    Some((label, HwDevice))
 }
 
 pub(crate) fn is_hw_frame(frame: &av::frame::Video) -> bool {

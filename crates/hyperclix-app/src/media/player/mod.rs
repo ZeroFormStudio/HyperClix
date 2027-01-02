@@ -204,8 +204,14 @@ impl PlayerControl {
     }
 
     pub(super) fn publish_frame(&self, mut frame: VideoFrame) {
+        if self.stopped.load(Ordering::Acquire) {
+            return;
+        }
         let seq = {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if self.stopped.load(Ordering::Acquire) {
+                return;
+            }
             shared.next_seq += 1;
             frame.seq = shared.next_seq;
             shared.stats.decoded_frames += 1;
@@ -241,6 +247,7 @@ impl PlayerControl {
 
     pub(super) fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).latest = None;
         self.queue.lock().unwrap_or_else(|e| e.into_inner()).close();
         self.current_wfd().stop();
         self.closed.send_replace(true);
@@ -495,11 +502,13 @@ fn spawn_decoder_run(
         {
             c.fail(format!("libav: {err:#}"));
         }
-        c.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
-            .finished = true;
+        {
+            let mut shared = c.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if c.stopped.load(Ordering::Acquire) {
+                shared.latest = None;
+            }
+            shared.stats.finished = true;
+        }
         c.closed.send_replace(true);
     });
     DecoderRun {
@@ -589,6 +598,26 @@ mod tests {
         assert_eq!(stats.dropped_video_frames, 1);
         assert_eq!(stats.shown_frames, 1);
         assert!(!stats.has_pending_frame);
+    }
+
+    #[test]
+    fn stop_clears_pending_frame_and_ignores_late_publishes() {
+        let (_w, r) = crate::media::wfd::byte_queue(16);
+        let control = PlayerControl::new(WfdControl::new(), r.closer(), None);
+        control.publish_frame(frame(1.0));
+        let player = MediaPlayer {
+            control: Arc::clone(&control),
+            decoder: Mutex::new(None),
+        };
+        assert!(player.stats().has_pending_frame);
+
+        player.stop();
+        assert!(!player.stats().has_pending_frame);
+        assert!(player.take_frame().is_none());
+
+        control.publish_frame(frame(2.0));
+        assert!(!player.stats().has_pending_frame);
+        assert!(player.take_frame().is_none());
     }
 
     fn encode_synthetic_mpegts(width: u32, height: u32, frames: i64) -> Vec<u8> {

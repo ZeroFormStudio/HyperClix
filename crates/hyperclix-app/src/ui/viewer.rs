@@ -212,7 +212,8 @@ pub struct ViewerWindow {
     fps_counter: u32,
     fps_window_start: Instant,
     fullscreen_hover_top: bool,
-    closed: bool,
+    torn_down: bool,
+    watchers: Vec<gpui::Task<()>>,
     pending_resize: Option<gpui::Task<()>>,
     volume_input: Entity<InputState>,
     editing_volume: bool,
@@ -243,30 +244,34 @@ impl ViewerWindow {
             true
         });
 
+        let mut watchers = Vec::with_capacity(4);
+
         // Auto-close viewer when remote phone disconnects screen/camera or session ends.
         let mut closed_rx = media.subscribe_closed();
         let media_closed_watch = media.clone();
-        cx.spawn_in(window, async move |weak, cx| {
+        watchers.push(cx.spawn_in(window, async move |weak, cx| {
             if closed_rx.wait_for(|&closed| closed).await.is_ok() {
                 let stats = media_closed_watch.stats();
                 let clean_remote_close = stats.error.is_none()
                     || media_closed_watch.camera().is_some_and(|c| c.is_closed());
                 let _ = weak.update_in(cx, |this, window, cx| {
-                    this.closed = true;
+                    if this.torn_down {
+                        return;
+                    }
                     if clean_remote_close {
                         this.close_self(window, cx);
                     } else {
+                        this.media.stop();
                         cx.notify();
                     }
                 });
             }
-        })
-        .detach();
+        }));
 
         // Respond immediately to phone screen orientation/resolution updates (`ScreenUpdate`).
         if let Some(screen) = media.screen().cloned() {
             let mut screen_rx = screen.subscribe();
-            cx.spawn_in(window, async move |weak, cx| {
+            watchers.push(cx.spawn_in(window, async move |weak, cx| {
                 loop {
                     match screen_rx.recv().await {
                         Ok(ScreenEvent::ConfigChanged(cfg)) => {
@@ -289,14 +294,13 @@ impl ViewerWindow {
                         Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     }
                 }
-            })
-            .detach();
+            }));
         }
 
         // Reactive frame consumer: zero polling, zero IPC, direct BGRA RenderImage swap + drop_image.
         let mut frame_rx = media.subscribe_frames();
         let media_watch = media.clone();
-        cx.spawn_in(window, async move |weak, cx| {
+        watchers.push(cx.spawn_in(window, async move |weak, cx| {
             while frame_rx.changed().await.is_ok() {
                 let Some(video) = media_watch.take_frame() else {
                     continue;
@@ -333,19 +337,17 @@ impl ViewerWindow {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
 
         // Keep this window's mute/gain controls and HUD synchronized.
         let mut audio_rx = media.subscribe_audio();
-        cx.spawn_in(window, async move |weak, cx| {
+        watchers.push(cx.spawn_in(window, async move |weak, cx| {
             while audio_rx.changed().await.is_ok() {
                 if weak.update(cx, |_, cx| cx.notify()).is_err() {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
 
         // Debounced independent app window resize sync + dimension persistence.
         if package.is_some() {
@@ -407,7 +409,8 @@ impl ViewerWindow {
             fps_counter: 0,
             fps_window_start: Instant::now(),
             fullscreen_hover_top: false,
-            closed: false,
+            torn_down: false,
+            watchers,
             pending_resize: None,
             volume_input,
             editing_volume: false,
@@ -475,13 +478,17 @@ impl ViewerWindow {
     }
 
     fn teardown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Cancel watchers before dropping the active frame so no late frame can repopulate
+        // `self.frame` or keep `MediaSession` alive after this window closes.
+        self.watchers.clear();
+        self.pending_resize = None;
         if let Some(prev) = self.frame.take() {
             let _ = window.drop_image(prev);
         }
-        if self.closed {
+        if self.torn_down {
             return;
         }
-        self.closed = true;
+        self.torn_down = true;
         let remaining_viewers = self.media.detach_viewer();
         if self.media.has_vcam() || remaining_viewers > 0 {
             return;
@@ -1522,11 +1529,14 @@ impl Render for ViewerWindow {
                     )
                     // Waiting / disconnected overlay
                     .when(
-                        self.frame.is_none() || self.closed || stats.error.is_some(),
+                        self.frame.is_none()
+                            || self.torn_down
+                            || self.media.is_closed()
+                            || stats.error.is_some(),
                         |wrap| {
                             let status = if let Some(err) = stats.error {
                                 err
-                            } else if self.closed || stats.finished {
+                            } else if self.torn_down || self.media.is_closed() || stats.finished {
                                 lang.text("viewer.streamDisconnected").to_owned()
                             } else if stats.waiting_for_video_keyframe {
                                 lang.text("viewer.waitingKeyframe").to_owned()
