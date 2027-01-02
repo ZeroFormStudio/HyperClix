@@ -31,7 +31,10 @@ use windows::{
         Foundation::{ERROR_FILE_NOT_FOUND, FreeLibrary},
         Media::MediaFoundation::*,
         System::{
-            LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+            LibraryLoader::{
+                GetProcAddress, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+                LoadLibraryExW,
+            },
             Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW},
         },
     },
@@ -67,14 +70,20 @@ fn create_camera_fn() -> Option<CreateCamera> {
     })
 }
 
-pub(crate) fn unavailable_reason() -> Option<&'static str> {
-    if create_camera_fn().is_none() {
-        return Some("camera.requiresWindows11");
-    }
+type ProtocolVersionFn = unsafe extern "system" fn() -> u32;
+
+enum SourceStatus {
+    Ready,
+    Missing,
+    Outdated(Option<u32>),
+}
+
+fn registered_source_path() -> Option<String> {
     let key = HSTRING::from(format!(
         r"SOFTWARE\Classes\CLSID\{{{SOURCE_ID:?}}}\InprocServer32"
     ));
-    let registered = unsafe {
+    let mut bytes = 0u32;
+    unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             &key,
@@ -82,10 +91,86 @@ pub(crate) fn unavailable_reason() -> Option<&'static str> {
             RRF_RT_REG_SZ,
             None,
             None,
-            None,
+            Some(&mut bytes),
         )
+        .ok()
+        .ok()?;
+    }
+    if bytes < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            &key,
+            None,
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut bytes),
+        )
+        .ok()
+        .ok()?;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let path = String::from_utf16_lossy(&buf[..len]).trim().to_owned();
+    (!path.is_empty()).then_some(path)
+}
+
+fn probe_source_protocol(path: &str) -> SourceStatus {
+    if !std::path::Path::new(path).is_file() {
+        return SourceStatus::Missing;
+    }
+    let wide = HSTRING::from(path);
+    let Ok(module) = (unsafe {
+        LoadLibraryExW(
+            &wide,
+            None,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
+    }) else {
+        return SourceStatus::Missing;
     };
-    registered.is_err().then_some("camera.sourceNotInstalled")
+    let version = unsafe {
+        GetProcAddress(module, s!("HyperClixVcamProtocolVersion")).map(|proc| {
+            let get_version = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                ProtocolVersionFn,
+            >(proc);
+            get_version()
+        })
+    };
+    unsafe {
+        let _ = FreeLibrary(module);
+    }
+    if version == Some(frame::PROTOCOL_VERSION) {
+        SourceStatus::Ready
+    } else {
+        SourceStatus::Outdated(version)
+    }
+}
+
+pub(crate) fn unavailable_reason() -> Option<&'static str> {
+    if create_camera_fn().is_none() {
+        return Some("camera.requiresWindows11");
+    }
+    let Some(dll_path) = registered_source_path() else {
+        return Some("camera.sourceNotInstalled");
+    };
+    match probe_source_protocol(&dll_path) {
+        SourceStatus::Ready => None,
+        SourceStatus::Missing => Some("camera.sourceNotInstalled"),
+        SourceStatus::Outdated(found) => {
+            tracing::warn!(
+                path = %dll_path,
+                found_protocol = ?found,
+                expected_protocol = frame::PROTOCOL_VERSION,
+                "registered HyperClix virtual camera DLL is outdated; rebuild and reinstall hyperclix_vcam.dll"
+            );
+            Some("camera.sourceOutdated")
+        }
+    }
 }
 
 struct Foundation;
@@ -164,34 +249,53 @@ impl VirtualCamera {
                     if let Some(tx) = on_demand {
                         let mut probe_slot: Option<FrameMap> = None;
                         let mut active = false;
+                        let mut last_err: Option<HRESULT> = None;
                         loop {
                             match quit.recv_timeout(Duration::from_millis(150)) {
                                 Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                             }
                             let now_active = match probe_slot.as_mut() {
-                                Some(slot) => {
-                                    if producer::is_active(slot, spec) {
-                                        true
-                                    } else {
+                                Some(slot) => match producer::poll_active(slot, spec) {
+                                    Some(true) | None => true,
+                                    Some(false) => {
                                         probe_slot = None;
                                         false
                                     }
-                                }
+                                },
                                 None => match producer::open(spec, "Global") {
                                     Ok(mut slot) => {
-                                        if producer::is_active(&mut slot, spec) {
+                                        last_err = None;
+                                        if producer::poll_active(&mut slot, spec) == Some(true) {
                                             probe_slot = Some(slot);
                                             true
                                         } else {
                                             false
                                         }
                                     }
-                                    Err(_) => false,
+                                    Err(err) if err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => {
+                                        last_err = None;
+                                        false
+                                    }
+                                    Err(err) => {
+                                        if last_err != Some(err.code()) {
+                                            last_err = Some(err.code());
+                                            tracing::warn!(
+                                                camera = %name,
+                                                "cannot open virtual camera shared frame: {err}"
+                                            );
+                                        }
+                                        false
+                                    }
                                 },
                             };
                             if now_active != active {
                                 active = now_active;
+                                tracing::info!(
+                                    camera = %name,
+                                    active,
+                                    "Windows virtual camera client demand changed"
+                                );
                                 let _ = tx.send(active);
                             }
                         }
@@ -228,7 +332,7 @@ impl VirtualCamera {
     pub(crate) fn clear(&mut self) {
         if let Some(slot) = &mut self.slot {
             producer::clear(slot, self.spec);
-            if !producer::is_active(slot, self.spec) {
+            if producer::poll_active(slot, self.spec) == Some(false) {
                 self.slot = None;
             }
         }
@@ -264,18 +368,17 @@ impl VirtualCamera {
                 }
             }
         }
-        if let Some(slot) = &mut self.slot {
-            if !producer::is_active(slot, self.spec) {
-                self.slot = None;
-                return;
-            }
-            producer::write(slot, self.spec, format, packed);
+        if let Some(slot) = &mut self.slot
+            && !producer::write_if_active(slot, self.spec, format, packed)
+        {
+            self.slot = None;
         }
     }
 }
 
 impl Drop for VirtualCamera {
     fn drop(&mut self) {
+        self.slot = None;
         let _ = self.stop.send(());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -316,7 +419,7 @@ fn start_camera(name: &str, spec: FrameSpec) -> Result<IMFVirtualCamera> {
 mod tests {
     use super::activation::DllGetClassObject;
     use super::*;
-    use windows::Win32::System::Com::IClassFactory;
+    use windows::{Win32::System::Com::IClassFactory, core::IUnknown};
 
     #[test]
     #[ignore = "requires Windows 11 and the installed HyperClix camera DLL"]
@@ -362,25 +465,45 @@ mod tests {
             let mut input = vec![128; spec.bytes()];
             input[..spec.bytes() * 2 / 3].fill(89);
             let mut output = vec![0; spec.bytes()];
+            let mut slot = None;
+            let mut matched = false;
             for _ in 0..12 {
                 let mut sample = None;
                 let mut flags = 0;
                 reader
                     .ReadSample(0, 0, None, Some(&mut flags), None, Some(&mut sample))
                     .context("read virtual camera frame")?;
-                let mut slot =
-                    producer::open(spec, "Global").context("open Frame Server mapping")?;
-                producer::write(&mut slot, spec, VcamFormat::Nv12, &input);
                 let Some(sample) = sample else {
                     continue;
                 };
+                let mapped = match &mut slot {
+                    Some(mapped) => mapped,
+                    None => slot.insert(
+                        producer::open(spec, "Global").context("open Frame Server mapping")?,
+                    ),
+                };
+                ensure!(
+                    producer::poll_active(mapped, spec) == Some(true),
+                    "Frame Server source did not report active streaming flag"
+                );
+                ensure!(
+                    producer::write_if_active(mapped, spec, VcamFormat::Nv12, &input),
+                    "Frame Server mapping unexpectedly became inactive"
+                );
                 let buffer: IMF2DBuffer = sample.GetBufferByIndex(0)?.cast()?;
                 buffer.ContiguousCopyTo(&mut output)?;
                 if output == input {
-                    return Ok(());
+                    matched = true;
+                    break;
                 }
             }
-            anyhow::bail!("Frame Server did not return the published NV12 frame")
+            drop(reader);
+            drop(source);
+            ensure!(
+                matched,
+                "Frame Server did not return the published NV12 frame"
+            );
+            Ok(())
         }
     }
 
@@ -388,6 +511,10 @@ mod tests {
     fn camera_source_delivers_i420_and_nv12_as_timed_nv12() -> windows::core::Result<()> {
         let _com = ComGuard::enter_mta()?;
         let _mf = Foundation::start()?;
+        assert_eq!(
+            activation::HyperClixVcamProtocolVersion(),
+            frame::PROTOCOL_VERSION
+        );
         assert!(FrameSpec::checked(GUID::new()?, 3, 4).is_err());
         let spec = FrameSpec::checked(GUID::new()?, 640, 480)?;
         let mut raw = ptr::null_mut();
@@ -408,6 +535,7 @@ mod tests {
             let mut output = vec![0; spec.bytes()];
             let mut last = 0;
             let mut seen_i420 = false;
+            let mut producer = None;
             for _ in 0..8 {
                 let mut sample = None;
                 let mut flags = 0;
@@ -419,7 +547,11 @@ mod tests {
                 last = sample.GetSampleTime()?;
                 let buffer: IMF2DBuffer = sample.GetBufferByIndex(0)?.cast()?;
                 buffer.ContiguousCopyTo(&mut output)?;
-                let mut producer = producer::open(spec, "Local")?;
+                let mapped = match &mut producer {
+                    Some(mapped) => mapped,
+                    None => producer.insert(producer::open(spec, "Local")?),
+                };
+                assert_eq!(producer::poll_active(mapped, spec), Some(true));
                 if !seen_i420 && output[0] == 44 {
                     assert!(output[..pixels].iter().all(|&v| v == 44));
                     assert!(
@@ -436,13 +568,75 @@ mod tests {
                     if output == input {
                         break;
                     }
-                    producer::write(&mut producer, spec, VcamFormat::Nv12, &input);
+                    assert!(producer::write_if_active(
+                        mapped,
+                        spec,
+                        VcamFormat::Nv12,
+                        &input
+                    ));
                 } else {
-                    producer::write(&mut producer, spec, VcamFormat::I420, &input);
+                    assert!(producer::write_if_active(
+                        mapped,
+                        spec,
+                        VcamFormat::I420,
+                        &input
+                    ));
                 }
             }
             assert!(seen_i420 && output == input);
             drop(reader);
+            let mut producer = producer.expect("opened local frame slot");
+            assert_eq!(producer::poll_active(&mut producer, spec), Some(false));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn set_stream_state_toggles_active_streaming_flag() -> windows::core::Result<()> {
+        let _com = ComGuard::enter_mta()?;
+        let _mf = Foundation::start()?;
+        let spec = FrameSpec::checked(GUID::new()?, 320, 240)?;
+        let mut raw = ptr::null_mut();
+        unsafe {
+            DllGetClassObject(&SOURCE_ID, &IClassFactory::IID, &mut raw).ok()?;
+            let factory = IClassFactory::from_raw(raw);
+            let activation: IMFActivate = factory.CreateInstance(None)?;
+            producer::configure(spec, &activation)?;
+            let source: IMFMediaSource = activation.ActivateObject()?;
+            let pd = source.CreatePresentationDescriptor()?;
+            source.Start(&pd, ptr::null(), ptr::null())?;
+
+            let mut stream: Option<IMFMediaStream2> = None;
+            for _ in 0..4 {
+                let ev = source.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+                if ev.GetType()? == MENewStream.0 as u32 {
+                    let unk: IUnknown = (&ev.GetValue()?).try_into()?;
+                    stream = Some(unk.cast()?);
+                    break;
+                }
+            }
+            let stream = stream.expect("MENewStream event");
+            let started = stream.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+            assert_eq!(started.GetType()?, MEStreamStarted.0 as u32);
+
+            stream.RequestSample(None)?;
+            let sample_ev = stream.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+            assert_eq!(sample_ev.GetType()?, MEMediaSample.0 as u32);
+
+            let mut producer = producer::open(spec, "Local")?;
+            assert_eq!(producer::poll_active(&mut producer, spec), Some(true));
+
+            stream.SetStreamState(MF_STREAM_STATE_STOPPED)?;
+            assert_eq!(producer::poll_active(&mut producer, spec), Some(false));
+
+            stream.SetStreamState(MF_STREAM_STATE_RUNNING)?;
+            stream.RequestSample(None)?;
+            let resumed_ev = stream.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0))?;
+            assert_eq!(resumed_ev.GetType()?, MEMediaSample.0 as u32);
+            assert_eq!(producer::poll_active(&mut producer, spec), Some(true));
+
+            source.Shutdown()?;
+            assert_eq!(producer::poll_active(&mut producer, spec), Some(false));
         }
         Ok(())
     }

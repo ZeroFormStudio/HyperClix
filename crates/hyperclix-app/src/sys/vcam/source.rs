@@ -49,11 +49,26 @@ struct CameraStream {
 }
 
 struct StreamState {
+    spec: FrameSpec,
     shutdown: bool,
     running: bool,
     announced: bool,
     next_time: i64,
     slot: Option<FrameMap>,
+}
+
+impl StreamState {
+    fn deactivate(&mut self) {
+        if let Some(mut slot) = self.slot.take() {
+            super::host::mark_inactive(&mut slot, self.spec);
+        }
+    }
+}
+
+impl Drop for StreamState {
+    fn drop(&mut self) {
+        self.deactivate();
+    }
 }
 
 impl CameraSource {
@@ -99,6 +114,7 @@ impl CameraSource {
                 descriptor,
                 spec,
                 state: Mutex::new(StreamState {
+                    spec,
                     shutdown: false,
                     running: false,
                     announced: false,
@@ -264,13 +280,7 @@ impl IMFMediaSource_Impl for CameraSource_Impl {
         let stream = self.stream.get();
         let mut state = stream.active()?;
         state.running = false;
-        if let Some(slot) = state.slot.as_mut() {
-            let offset = stream.spec.bytes();
-            slot.access(20, |frame| {
-                frame[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
-            });
-        }
-        state.slot = None;
+        state.deactivate();
         unsafe {
             stream.events.QueueEventParamVar(
                 MEStreamStopped.0 as u32,
@@ -296,13 +306,8 @@ impl IMFMediaSource_Impl for CameraSource_Impl {
         {
             let mut state = stream.active()?;
             state.shutdown = true;
-            if let Some(slot) = state.slot.as_mut() {
-                let offset = stream.spec.bytes();
-                slot.access(20, |frame| {
-                    frame[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
-                });
-            }
-            state.slot = None;
+            state.running = false;
+            state.deactivate();
         }
         unsafe {
             stream.events.Shutdown()?;
@@ -388,11 +393,17 @@ impl IMFAsyncCallback_Impl for CameraStream_Impl {
 impl IMFMediaStream2_Impl for CameraStream_Impl {
     fn SetStreamState(&self, value: MF_STREAM_STATE) -> Result<()> {
         let mut state = self.active()?;
-        state.running = match value {
-            MF_STREAM_STATE_RUNNING => true,
-            MF_STREAM_STATE_STOPPED => false,
+        match value {
+            MF_STREAM_STATE_RUNNING => {
+                state.running = true;
+                state.next_time = 0;
+            }
+            MF_STREAM_STATE_STOPPED => {
+                state.running = false;
+                state.deactivate();
+            }
             _ => return Err(MF_E_INVALID_STATE_TRANSITION.into()),
-        };
+        }
         Ok(())
     }
     fn GetStreamState(&self) -> Result<MF_STREAM_STATE> {

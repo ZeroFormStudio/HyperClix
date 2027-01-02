@@ -230,6 +230,7 @@
   "camera.v4l2NoDevices": "No v4l2loopback devices found. Load the kernel module first: sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"HyperClix Camera\"",
   "camera.requiresWindows11": "Virtual camera output requires Windows 11. Phone preview is still available.",
   "camera.sourceNotInstalled": "The HyperClix virtual camera component is not installed. Phone preview is still available.",
+  "camera.sourceOutdated": "The installed HyperClix virtual camera component is outdated. Rebuild and reinstall hyperclix_vcam.dll, then reconnect. Phone preview is still available.",
 
   "settings.theme": "Theme",
   "settings.language": "Language",

@@ -17,6 +17,9 @@ pub(super) const SOURCE_ID: GUID = GUID::from_u128(0xe676c947_36d5_44e7_b629_347
 pub(super) const SLOT_ID: GUID = GUID::from_u128(0x35ee95a8_00d7_4710_8f93_2868e107b54d);
 pub(super) const SLOT_SIZE: GUID = GUID::from_u128(0x948f3499_6f93_4656_87d9_e2f49b4e98e7);
 pub(super) const OWNER_SID: GUID = GUID::from_u128(0x8db00200_1d66_40d2_9c68_b37d36b2c841);
+/// Shared-memory protocol version verified between `hyperclix-app` and `hyperclix_vcam.dll`.
+/// v2 adds the trailing 4-byte active-streaming flag after the NV12 frame payload.
+pub(super) const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Clone, Copy)]
 pub(super) struct FrameSpec {

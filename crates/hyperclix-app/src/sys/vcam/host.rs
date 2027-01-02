@@ -80,3 +80,10 @@ pub(super) fn create_slot(attrs: &IMFAttributes, spec: FrameSpec) -> Result<Fram
     });
     Ok(slot)
 }
+
+pub(super) fn mark_inactive(slot: &mut FrameMap, spec: FrameSpec) {
+    let offset = spec.bytes();
+    slot.access(20, |frame| {
+        frame[offset..offset + 4].copy_from_slice(&0u32.to_le_bytes());
+    });
+}

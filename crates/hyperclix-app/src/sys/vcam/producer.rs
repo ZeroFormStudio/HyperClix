@@ -67,12 +67,12 @@ pub(super) fn open(spec: FrameSpec, scope: &str) -> Result<FrameMap> {
     FrameMap::map(mapping, mutex, spec.section_bytes())
 }
 
-pub(super) fn is_active(slot: &mut FrameMap, spec: FrameSpec) -> bool {
+/// Read the streaming flag from the shared section. Returns `None` on mutex timeout.
+pub(super) fn poll_active(slot: &mut FrameMap, spec: FrameSpec) -> Option<bool> {
     let offset = spec.bytes();
-    slot.access(10, |buf| {
+    slot.access(20, |buf| {
         u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap_or([0; 4])) != 0
     })
-    .unwrap_or(false)
 }
 
 pub(super) fn clear(slot: &mut FrameMap, spec: FrameSpec) {
@@ -84,12 +84,23 @@ pub(super) fn clear(slot: &mut FrameMap, spec: FrameSpec) {
     });
 }
 
-pub(super) fn write(slot: &mut FrameMap, spec: FrameSpec, format: VcamFormat, packed: &[u8]) {
+/// Write a frame only while the source's streaming flag is active.
+/// Returns `false` only when the flag was explicitly observed as inactive (`0`).
+pub(super) fn write_if_active(
+    slot: &mut FrameMap,
+    spec: FrameSpec,
+    format: VcamFormat,
+    packed: &[u8],
+) -> bool {
     let pixels = spec.bytes();
     if packed.len() != pixels {
-        return;
+        return true;
     }
     slot.access(0, |dst| {
+        let active = u32::from_le_bytes(dst[pixels..pixels + 4].try_into().unwrap_or([0; 4])) != 0;
+        if !active {
+            return false;
+        }
         let dst = &mut dst[..pixels];
         match format {
             VcamFormat::Nv12 => dst.copy_from_slice(packed),
@@ -108,5 +119,7 @@ pub(super) fn write(slot: &mut FrameMap, spec: FrameSpec, format: VcamFormat, pa
                 }
             }
         }
-    });
+        true
+    })
+    .unwrap_or(true)
 }

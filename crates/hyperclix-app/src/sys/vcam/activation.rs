@@ -33,6 +33,11 @@ impl Drop for Live {
 }
 
 #[unsafe(no_mangle)]
+pub(super) extern "system" fn HyperClixVcamProtocolVersion() -> u32 {
+    super::frame::PROTOCOL_VERSION
+}
+
+#[unsafe(no_mangle)]
 extern "system" fn DllCanUnloadNow() -> HRESULT {
     if OBJECTS.load(Ordering::Acquire) == 0 {
         S_OK

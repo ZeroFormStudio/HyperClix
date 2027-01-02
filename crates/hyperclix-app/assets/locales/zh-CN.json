@@ -222,6 +222,7 @@
   "camera.virtualCameraStop": "停止虚拟摄像头",
   "camera.requiresWindows11": "虚拟摄像头需要 Windows 11。你仍可预览手机画面。",
   "camera.sourceNotInstalled": "尚未安装 HyperClix 虚拟摄像头组件。你仍可预览手机画面。",
+  "camera.sourceOutdated": "已安装的 HyperClix 虚拟摄像头组件版本过旧，请重新编译并安装 hyperclix_vcam.dll 后重连。你仍可预览手机画面。",
   "camera.virtualCameraName": "设备名称",
   "camera.virtualCameraBackend": "输出后端",
   "camera.backendPipeWire": "PipeWire",
