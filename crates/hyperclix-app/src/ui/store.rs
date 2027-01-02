@@ -21,6 +21,9 @@ use std::{
 };
 use tokio::{runtime::Handle as TokioHandle, sync::mpsc};
 
+pub(super) const MAX_CLIPBOARD_HISTORY: usize = 50;
+pub(super) const MAX_PENDING_TOASTS: usize = 50;
+
 #[derive(Clone, Debug, Default)]
 pub struct QrState {
     pub open: bool,
@@ -227,6 +230,19 @@ impl AppStore {
         std::mem::take(&mut self.pending_toasts)
     }
 
+    /// Restore buffered clipboard entries and already-logged toasts collected before GPUI started.
+    pub(super) fn restore_deferred(
+        &mut self,
+        clipboard: impl IntoIterator<Item = ClipboardHistoryEntry>,
+        toasts: impl IntoIterator<Item = (ToastKind, String)>,
+    ) {
+        for entry in clipboard {
+            self.clipboard_history.insert(0, entry);
+        }
+        self.clipboard_history.truncate(MAX_CLIPBOARD_HISTORY);
+        self.pending_toasts.extend(toasts);
+    }
+
     pub fn apply_signal(&mut self, signal: AppSignal, cx: &mut Context<Self>) {
         match signal {
             AppSignal::Snapshot(snap) => {
@@ -377,7 +393,7 @@ impl AppStore {
             }
             AppSignal::ClipboardHistory(entry) => {
                 self.clipboard_history.insert(0, entry);
-                self.clipboard_history.truncate(50);
+                self.clipboard_history.truncate(MAX_CLIPBOARD_HISTORY);
             }
             AppSignal::Toast(kind, msg) => self.enqueue_toast(kind, msg),
             AppSignal::UpdateStatus(status) => {

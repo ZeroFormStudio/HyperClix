@@ -94,23 +94,13 @@ impl MainShell {
             )
         });
 
-        cx.observe_in(&store, window, |this, store, window, cx| {
-            this.sync_theme_and_toasts(&store, window, cx);
+        cx.observe_in(&store, window, |this, _, window, cx| {
+            this.sync_theme_and_toasts(window, cx);
             cx.notify();
         })
         .detach();
 
-        // The caller wraps this view in Root after construction. A queued toast
-        // needs the per-window component state registered by Root::new.
-        let shell = cx.entity().downgrade();
-        let initial_store = store.clone();
-        window.defer(cx, move |window, cx| {
-            let _ = shell.update(cx, |this, cx| {
-                this.sync_theme_and_toasts(&initial_store, window, cx);
-            });
-        });
-
-        Self {
+        let mut shell = Self {
             store,
             page: NavPage::Dashboard,
             applied_theme: None,
@@ -126,21 +116,31 @@ impl MainShell {
             eula,
             wizard,
             qr_modal,
-        }
+        };
+        shell.sync_theme(window, cx);
+
+        // The caller wraps this view in Root after construction. A queued toast
+        // needs the per-window component state registered by Root::new.
+        let weak_shell = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = weak_shell.update(cx, |this, cx| {
+                this.flush_toasts(window, cx);
+            });
+        });
+
+        shell
     }
 
-    fn sync_theme_and_toasts(
-        &mut self,
-        store: &Entity<AppStore>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let pref = store.read(cx).config.theme;
+    fn sync_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pref = self.store.read(cx).config.theme;
         if self.applied_theme != Some(pref) {
             self.applied_theme = Some(pref);
             apply_theme(pref, Some(window), cx);
         }
-        let toasts = store.update(cx, |s, _| s.drain_toasts());
+    }
+
+    fn flush_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let toasts = self.store.update(cx, |s, _| s.drain_toasts());
         for (kind, msg) in toasts {
             let note = match kind {
                 ToastKind::Info => Notification::info(msg),
@@ -150,6 +150,11 @@ impl MainShell {
             };
             window.push_notification(note, cx);
         }
+    }
+
+    fn sync_theme_and_toasts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_theme(window, cx);
+        self.flush_toasts(window, cx);
     }
 
     fn select_page(&mut self, page: NavPage, cx: &mut Context<Self>) {

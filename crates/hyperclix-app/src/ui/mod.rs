@@ -14,7 +14,10 @@ mod workspace;
 use self::{
     call::CallWindow,
     shell::{MainShell, apply_theme},
-    store::{AppSignal, AppStore, UiCommand},
+    store::{
+        AppSignal, AppStore, ClipboardHistoryEntry, MAX_CLIPBOARD_HISTORY, MAX_PENDING_TOASTS,
+        ToastKind, UiCommand,
+    },
     viewer::ViewerWindow,
 };
 use crate::{
@@ -34,7 +37,7 @@ use gpui_kit_assets::AllAssets;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 use tokio::sync::mpsc;
@@ -71,11 +74,18 @@ struct WindowRegistry {
     opening_viewers: HashSet<String>,
 }
 
+#[derive(Default)]
+struct PendingUi {
+    signals: Vec<AppSignal>,
+    clipboard: VecDeque<ClipboardHistoryEntry>,
+    toasts: VecDeque<(ToastKind, String)>,
+}
+
 /// Wait on the Windows main thread while the actor and native tray run independently.
-/// Keep only the latest value of each replaceable signal, in last-arrival order.
-/// Everything else, including new signal types, goes through the normal UI loop.
-fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<Vec<AppSignal>> {
-    let mut pending = Vec::new();
+/// Coalesce replaceable state, keep bounded background clipboard/toast history, and
+/// start GPUI only when a signal requires the UI loop.
+fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<PendingUi> {
+    let mut pending = PendingUi::default();
     for signal in signals {
         match signal {
             AppSignal::Quit => return None,
@@ -86,11 +96,34 @@ fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<Vec<AppSi
             | AppSignal::Connecting(_)
             | AppSignal::AccountAvatar { .. } => {
                 let kind = std::mem::discriminant(&signal);
-                pending.retain(|old| std::mem::discriminant(old) != kind);
-                pending.push(signal);
+                pending
+                    .signals
+                    .retain(|old| std::mem::discriminant(old) != kind);
+                pending.signals.push(signal);
             }
-            _ => {
-                pending.push(signal);
+            AppSignal::ClipboardHistory(entry) => {
+                if pending.clipboard.len() == MAX_CLIPBOARD_HISTORY {
+                    pending.clipboard.pop_front();
+                }
+                pending.clipboard.push_back(entry);
+            }
+            AppSignal::Toast(kind, message) => {
+                crate::logs::log_toast(kind, &message);
+                if pending.toasts.len() == MAX_PENDING_TOASTS {
+                    pending.toasts.pop_front();
+                }
+                pending.toasts.push_back((kind, message));
+            }
+            AppSignal::OpenMainWindow
+            | AppSignal::OpenViewer { .. }
+            | AppSignal::CallUpdated { call: Some(_), .. }
+            | AppSignal::ScanFinished { .. }
+            | AppSignal::AppsLoaded { .. }
+            | AppSignal::QrReady { .. }
+            | AppSignal::QrError(_)
+            | AppSignal::QrCompleted { .. }
+            | AppSignal::UpdateStatus(_) => {
+                pending.signals.push(signal);
                 return Some(pending);
             }
         }
@@ -129,7 +162,7 @@ pub fn run(start_in_background: bool) -> Result<()> {
         };
         pending
     } else {
-        Vec::new()
+        PendingUi::default()
     };
 
     let cmd_tx_quit = cmd_tx.clone();
@@ -140,13 +173,20 @@ pub fn run(start_in_background: bool) -> Result<()> {
             gpui_component::init(cx);
             apply_theme(initial_theme, None, cx);
 
+            let PendingUi {
+                signals: pending_signals,
+                clipboard: pending_clipboard,
+                toasts: pending_toasts,
+            } = pending;
             let store = cx.new(|_| {
-                AppStore::new(
+                let mut store = AppStore::new(
                     initial_snapshot,
                     log_reader,
                     tokio_handle.clone(),
                     cmd_tx.clone(),
-                )
+                );
+                store.restore_deferred(pending_clipboard, pending_toasts);
+                store
             });
             let registry = Rc::new(RefCell::new(WindowRegistry::default()));
 
@@ -157,7 +197,7 @@ pub fn run(start_in_background: bool) -> Result<()> {
             let store_loop = store.clone();
             let reg_loop = registry.clone();
             cx.spawn(async move |cx| {
-                let signals = stream::iter(pending).chain(sig_rx);
+                let signals = stream::iter(pending_signals).chain(sig_rx);
                 let mut signals = std::pin::pin!(signals);
                 while let Some(signal) = signals.next().await {
                     match signal {
@@ -395,8 +435,25 @@ fn sync_call_window(
 
 #[cfg(test)]
 mod tests {
-    use super::{AppSignal, wait_for_ui};
-    use crate::actor::ToastKind;
+    use super::{
+        AppSignal, ClipboardHistoryEntry, MAX_CLIPBOARD_HISTORY, MAX_PENDING_TOASTS, ToastKind,
+        wait_for_ui,
+    };
+    use hyperclix_core::ClipboardContent;
+
+    fn clip_entry(id: u64) -> ClipboardHistoryEntry {
+        ClipboardHistoryEntry {
+            id,
+            incoming: true,
+            device_name: "Phone".into(),
+            content: ClipboardContent {
+                text: Some(format!("clip-{id}")),
+                html: None,
+                files: Vec::new(),
+            },
+            timestamp: "00:00:00 UTC".into(),
+        }
+    }
 
     #[test]
     fn tray_start_replays_latest_state_and_stops_at_first_wakeup() {
@@ -414,7 +471,7 @@ mod tests {
 
         let pending = wait_for_ui(&mut signals).unwrap();
         assert!(matches!(
-            pending.as_slice(),
+            pending.signals.as_slice(),
             [
                 AppSignal::AccountAvatar { .. },
                 AppSignal::Connecting(None),
@@ -425,11 +482,48 @@ mod tests {
     }
 
     #[test]
-    fn tray_start_preserves_a_notification_before_the_first_window() {
-        let pending = wait_for_ui([AppSignal::Toast(ToastKind::Error, "error".into())]).unwrap();
+    fn tray_start_buffers_clipboard_and_toasts_without_waking_ui() {
+        let mut idle_only = Vec::new();
+        for id in 0..(MAX_CLIPBOARD_HISTORY as u64 + 5) {
+            idle_only.push(AppSignal::ClipboardHistory(clip_entry(id)));
+        }
+        for id in 0..(MAX_PENDING_TOASTS + 5) {
+            idle_only.push(AppSignal::Toast(ToastKind::Warning, format!("toast-{id}")));
+        }
+        idle_only.push(AppSignal::Quit);
+        assert!(wait_for_ui(idle_only).is_none());
+
+        let mut with_open = Vec::new();
+        for id in 0..(MAX_CLIPBOARD_HISTORY as u64 + 3) {
+            with_open.push(AppSignal::ClipboardHistory(clip_entry(id)));
+        }
+        for id in 0..(MAX_PENDING_TOASTS + 2) {
+            with_open.push(AppSignal::Toast(ToastKind::Error, format!("error-{id}")));
+        }
+        with_open.push(AppSignal::OpenMainWindow);
+
+        let pending = wait_for_ui(with_open).unwrap();
+        assert_eq!(pending.clipboard.len(), MAX_CLIPBOARD_HISTORY);
+        assert_eq!(pending.clipboard.front().unwrap().id, 3);
+        assert_eq!(
+            pending.clipboard.back().unwrap().id,
+            MAX_CLIPBOARD_HISTORY as u64 + 2
+        );
+        assert_eq!(pending.toasts.len(), MAX_PENDING_TOASTS);
+        assert_eq!(
+            pending.toasts.front().unwrap(),
+            &(ToastKind::Error, "error-2".to_owned())
+        );
+        assert_eq!(
+            pending.toasts.back().unwrap(),
+            &(
+                ToastKind::Error,
+                format!("error-{}", MAX_PENDING_TOASTS + 1)
+            )
+        );
         assert!(matches!(
-            pending.as_slice(),
-            [AppSignal::Toast(ToastKind::Error, message)] if message == "error"
+            pending.signals.as_slice(),
+            [AppSignal::OpenMainWindow]
         ));
     }
 
