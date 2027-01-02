@@ -110,11 +110,11 @@ fn wheel_input(delta: ScrollDelta, reverse: bool) -> Option<(MouseAction, i32)> 
         ScrollDelta::Lines(p) => (p.x * 120.0, p.y * 120.0),
         ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
     };
-    // The action encodes direction. A signed distance would reverse backward and left twice.
+    // Positive GPUI deltas scroll up or left. Only the action carries direction on the wire.
     let (distance, positive, negative) = if dy.abs() >= dx.abs() {
         (dy, MouseAction::WheelForward, MouseAction::WheelBackward)
     } else {
-        (dx, MouseAction::WheelRight, MouseAction::WheelLeft)
+        (dx, MouseAction::WheelLeft, MouseAction::WheelRight)
     };
     let distance = if reverse { -distance } else { distance };
     let action = if distance > 0.0 { positive } else { negative };
@@ -1591,18 +1591,22 @@ mod tests {
     }
 
     #[test]
-    fn wheel_direction_is_only_encoded_in_the_action() {
+    fn wheel_input_maps_gpui_directions_and_reverses_both_axes() {
         use MouseAction::{WheelBackward, WheelForward, WheelLeft, WheelRight};
 
         for (sign, reverse, vertical, horizontal) in [
-            (1.0, false, WheelForward, WheelRight),
-            (-1.0, false, WheelBackward, WheelLeft),
-            (1.0, true, WheelBackward, WheelLeft),
-            (-1.0, true, WheelForward, WheelRight),
+            (1.0, false, WheelForward, WheelLeft),
+            (-1.0, false, WheelBackward, WheelRight),
+            (1.0, true, WheelBackward, WheelRight),
+            (-1.0, true, WheelForward, WheelLeft),
         ] {
             assert_eq!(
                 wheel_input(ScrollDelta::Lines(point(0.0, 3.0 * sign)), reverse),
                 Some((vertical, 360))
+            );
+            assert_eq!(
+                wheel_input(ScrollDelta::Lines(point(3.0 * sign, 0.0)), reverse),
+                Some((horizontal, 360))
             );
             assert_eq!(
                 wheel_input(ScrollDelta::Pixels(point(px(7.8 * sign), px(2.0))), reverse),
