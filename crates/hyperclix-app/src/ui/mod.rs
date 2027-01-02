@@ -14,7 +14,10 @@ mod workspace;
 use self::{
     call::CallWindow,
     shell::{MainShell, apply_theme},
-    store::{AppSignal, AppStore, UiCommand},
+    store::{
+        AppSignal, AppStore, ClipboardHistoryEntry, MAX_CLIPBOARD_HISTORY, MAX_PENDING_TOASTS,
+        ToastKind, UiCommand,
+    },
     viewer::ViewerWindow,
 };
 use crate::{
@@ -24,6 +27,7 @@ use crate::{
     sys::window as sys_window,
 };
 use anyhow::{Context as _, Result};
+use futures_util::{StreamExt as _, stream};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, Entity, QuitMode, SharedString,
     WindowBounds, px, size,
@@ -33,7 +37,7 @@ use gpui_kit_assets::AllAssets;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
 };
 use tokio::sync::mpsc;
@@ -70,6 +74,63 @@ struct WindowRegistry {
     opening_viewers: HashSet<String>,
 }
 
+#[derive(Default)]
+struct PendingUi {
+    signals: Vec<AppSignal>,
+    clipboard: VecDeque<ClipboardHistoryEntry>,
+    toasts: VecDeque<(ToastKind, String)>,
+}
+
+/// Wait on the Windows main thread while the actor and native tray run independently.
+/// Coalesce replaceable state, keep bounded background clipboard/toast history, and
+/// start GPUI only when a signal requires the UI loop.
+fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<PendingUi> {
+    let mut pending = PendingUi::default();
+    for signal in signals {
+        match signal {
+            AppSignal::Quit => return None,
+            // There cannot be a call window to close before GPUI starts.
+            AppSignal::CallUpdated { call: None, .. } => continue,
+            AppSignal::Snapshot(_)
+            | AppSignal::Environment(_)
+            | AppSignal::Connecting(_)
+            | AppSignal::AccountAvatar { .. } => {
+                let kind = std::mem::discriminant(&signal);
+                pending
+                    .signals
+                    .retain(|old| std::mem::discriminant(old) != kind);
+                pending.signals.push(signal);
+            }
+            AppSignal::ClipboardHistory(entry) => {
+                if pending.clipboard.len() == MAX_CLIPBOARD_HISTORY {
+                    pending.clipboard.pop_front();
+                }
+                pending.clipboard.push_back(entry);
+            }
+            AppSignal::Toast(kind, message) => {
+                crate::logs::log_toast(kind, &message);
+                if pending.toasts.len() == MAX_PENDING_TOASTS {
+                    pending.toasts.pop_front();
+                }
+                pending.toasts.push_back((kind, message));
+            }
+            AppSignal::OpenMainWindow
+            | AppSignal::OpenViewer { .. }
+            | AppSignal::CallUpdated { call: Some(_), .. }
+            | AppSignal::ScanFinished { .. }
+            | AppSignal::AppsLoaded { .. }
+            | AppSignal::QrReady { .. }
+            | AppSignal::QrError(_)
+            | AppSignal::QrCompleted { .. }
+            | AppSignal::UpdateStatus(_) => {
+                pending.signals.push(signal);
+                return Some(pending);
+            }
+        }
+    }
+    None
+}
+
 /// Start the Tokio runtime, acquire the single-instance lock, and run the GPUI event loop.
 pub fn run(start_in_background: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -82,6 +143,7 @@ pub fn run(start_in_background: bool) -> Result<()> {
         return Ok(());
     };
 
+    let defer_ui = cfg!(target_os = "windows") && start_in_background && app_state.tray_available();
     let initial_snapshot = build_snapshot(&app_state);
     let initial_theme = initial_snapshot.config.theme;
     let log_reader = app_state.log_reader();
@@ -91,6 +153,18 @@ pub fn run(start_in_background: bool) -> Result<()> {
     let (sig_tx, sig_rx) = async_channel::unbounded::<AppSignal>();
     let actor_join = runtime.spawn(run_actor(app_state, cmd_rx, cmd_tx.clone(), sig_tx));
 
+    let pending = if defer_ui {
+        let signals = std::iter::from_fn(|| sig_rx.recv_blocking().ok());
+        let Some(pending) = wait_for_ui(signals) else {
+            let _ = cmd_tx.send(UiCommand::Shutdown);
+            let _ = runtime.block_on(actor_join);
+            return Ok(());
+        };
+        pending
+    } else {
+        PendingUi::default()
+    };
+
     let cmd_tx_quit = cmd_tx.clone();
     gpui_platform::application()
         .with_quit_mode(QuitMode::Explicit)
@@ -99,13 +173,20 @@ pub fn run(start_in_background: bool) -> Result<()> {
             gpui_component::init(cx);
             apply_theme(initial_theme, None, cx);
 
+            let PendingUi {
+                signals: pending_signals,
+                clipboard: pending_clipboard,
+                toasts: pending_toasts,
+            } = pending;
             let store = cx.new(|_| {
-                AppStore::new(
+                let mut store = AppStore::new(
                     initial_snapshot,
                     log_reader,
                     tokio_handle.clone(),
                     cmd_tx.clone(),
-                )
+                );
+                store.restore_deferred(pending_clipboard, pending_toasts);
+                store
             });
             let registry = Rc::new(RefCell::new(WindowRegistry::default()));
 
@@ -116,7 +197,9 @@ pub fn run(start_in_background: bool) -> Result<()> {
             let store_loop = store.clone();
             let reg_loop = registry.clone();
             cx.spawn(async move |cx| {
-                while let Ok(signal) = sig_rx.recv().await {
+                let signals = stream::iter(pending_signals).chain(sig_rx);
+                let mut signals = std::pin::pin!(signals);
+                while let Some(signal) = signals.next().await {
                     match signal {
                         AppSignal::OpenMainWindow => {
                             cx.update(|cx| open_or_focus_main(&store_loop, &reg_loop, cx));
@@ -348,4 +431,110 @@ fn sync_call_window(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AppSignal, ClipboardHistoryEntry, MAX_CLIPBOARD_HISTORY, MAX_PENDING_TOASTS, ToastKind,
+        wait_for_ui,
+    };
+    use hyperclix_core::ClipboardContent;
+
+    fn clip_entry(id: u64) -> ClipboardHistoryEntry {
+        ClipboardHistoryEntry {
+            id,
+            incoming: true,
+            device_name: "Phone".into(),
+            content: ClipboardContent {
+                text: Some(format!("clip-{id}")),
+                html: None,
+                files: Vec::new(),
+            },
+            timestamp: "00:00:00 UTC".into(),
+        }
+    }
+
+    #[test]
+    fn tray_start_replays_latest_state_and_stops_at_first_wakeup() {
+        let mut signals = [
+            AppSignal::Connecting(Some("old".into())),
+            AppSignal::AccountAvatar {
+                user_id: "user".into(),
+                bytes: vec![1],
+            },
+            AppSignal::Connecting(None),
+            AppSignal::OpenMainWindow,
+            AppSignal::Quit,
+        ]
+        .into_iter();
+
+        let pending = wait_for_ui(&mut signals).unwrap();
+        assert!(matches!(
+            pending.signals.as_slice(),
+            [
+                AppSignal::AccountAvatar { .. },
+                AppSignal::Connecting(None),
+                AppSignal::OpenMainWindow
+            ]
+        ));
+        assert!(matches!(signals.next(), Some(AppSignal::Quit)));
+    }
+
+    #[test]
+    fn tray_start_buffers_clipboard_and_toasts_without_waking_ui() {
+        let mut idle_only = Vec::new();
+        for id in 0..(MAX_CLIPBOARD_HISTORY as u64 + 5) {
+            idle_only.push(AppSignal::ClipboardHistory(clip_entry(id)));
+        }
+        for id in 0..(MAX_PENDING_TOASTS + 5) {
+            idle_only.push(AppSignal::Toast(ToastKind::Warning, format!("toast-{id}")));
+        }
+        idle_only.push(AppSignal::Quit);
+        assert!(wait_for_ui(idle_only).is_none());
+
+        let mut with_open = Vec::new();
+        for id in 0..(MAX_CLIPBOARD_HISTORY as u64 + 3) {
+            with_open.push(AppSignal::ClipboardHistory(clip_entry(id)));
+        }
+        for id in 0..(MAX_PENDING_TOASTS + 2) {
+            with_open.push(AppSignal::Toast(ToastKind::Error, format!("error-{id}")));
+        }
+        with_open.push(AppSignal::OpenMainWindow);
+
+        let pending = wait_for_ui(with_open).unwrap();
+        assert_eq!(pending.clipboard.len(), MAX_CLIPBOARD_HISTORY);
+        assert_eq!(pending.clipboard.front().unwrap().id, 3);
+        assert_eq!(
+            pending.clipboard.back().unwrap().id,
+            MAX_CLIPBOARD_HISTORY as u64 + 2
+        );
+        assert_eq!(pending.toasts.len(), MAX_PENDING_TOASTS);
+        assert_eq!(
+            pending.toasts.front().unwrap(),
+            &(ToastKind::Error, "error-2".to_owned())
+        );
+        assert_eq!(
+            pending.toasts.back().unwrap(),
+            &(
+                ToastKind::Error,
+                format!("error-{}", MAX_PENDING_TOASTS + 1)
+            )
+        );
+        assert!(matches!(
+            pending.signals.as_slice(),
+            [AppSignal::OpenMainWindow]
+        ));
+    }
+
+    #[test]
+    fn tray_start_skips_ui_on_quit_or_channel_close() {
+        let ended_call = AppSignal::CallUpdated {
+            session_id: String::new(),
+            device_name: String::new(),
+            call: None,
+        };
+        assert!(wait_for_ui([ended_call, AppSignal::Quit]).is_none());
+        assert!(wait_for_ui([AppSignal::Connecting(None)]).is_none());
+    }
 }
