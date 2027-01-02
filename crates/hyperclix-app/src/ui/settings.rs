@@ -7,7 +7,7 @@ use crate::{
         window::{SUPPORTS_CONTEXT_MENU, SUPPORTS_FLOATING_HINT},
     },
     ui::{
-        onboarding::device_type_selector,
+        onboarding::{device_type_selector, identity_seed_settings_row},
         store::{AppStore, UiCommand},
         util::default_device_name,
     },
@@ -321,6 +321,7 @@ impl Render for SettingsPage {
                     )
                     .when_some(store.account.as_ref(), |col, account| {
                         col.child(device_type_selector(&self.store, Some(account), cx))
+                            .child(identity_seed_settings_row(&self.store, account, cx))
                     }),
             )
             // Card 2: Explicit LAN & Wi-Fi Direct Adapters

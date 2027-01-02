@@ -8,7 +8,8 @@ pub mod sys;
 pub mod transport;
 
 pub use account::{
-    Account, AccountSummary, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE, RefreshedProfile,
+    Account, AccountSummary, LoginRequest, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE, RefreshedProfile,
+    generate_identity_seed, normalize_identity_seed, preview_identity_short_id,
     qr::{QrLogin, QrLoginInfo},
 };
 pub use features::{

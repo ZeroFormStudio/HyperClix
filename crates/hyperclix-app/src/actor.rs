@@ -203,7 +203,9 @@ pub enum UiCommand {
     StartQrLogin {
         region: String,
         device_type: u32,
+        identity_seed: String,
     },
+    SetQrIdentitySeed(String),
     CancelQrLogin,
     RefreshCertificate,
     RemoveAccount,
@@ -439,6 +441,7 @@ pub async fn run_actor(
     let mut media_controls = MediaControls::new(cmd_tx);
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mut qr_task: Option<JoinHandle<()>> = None;
+    let mut pending_qr_seed = String::new();
     let mut manual_scan_task: Option<JoinHandle<()>> = None;
     let mut reconnect_task: Option<JoinHandle<()>> = None;
     let mut reconnect_gen = 0u64;
@@ -509,8 +512,11 @@ pub async fn run_actor(
                     InternalEvent::QrFinished(Ok((creds, device_type))) => {
                         qr_task = None;
                         cancel_reconnect_round(&mut reconnect_task, &mut reconnect_gen, &mut scheduler);
-                        match app.finish_login(creds, device_type).await {
+                        let seed = hyperclix_core::normalize_identity_seed(Some(&pending_qr_seed))
+                            .map(str::to_owned);
+                        match app.finish_login(creds, device_type, seed.as_deref()).await {
                             Ok(()) => {
+                                pending_qr_seed.clear();
                                 let acc = app.account();
                                 let name = acc
                                     .as_ref()
@@ -756,10 +762,15 @@ pub async fn run_actor(
                     UiCommand::RefreshEnvironment => {
                         spawn_env_probe(&app, int_tx.clone());
                     }
-                    UiCommand::StartQrLogin { region, device_type } => {
+                    UiCommand::StartQrLogin {
+                        region,
+                        device_type,
+                        identity_seed,
+                    } => {
                         if let Some(t) = qr_task.take() {
                             t.abort();
                         }
+                        pending_qr_seed = identity_seed;
                         let lang_tag = app.config().language.tag().to_owned();
                         let sig = signals.clone();
                         let tx = int_tx.clone();
@@ -784,10 +795,14 @@ pub async fn run_actor(
                             }
                         }));
                     }
+                    UiCommand::SetQrIdentitySeed(seed) => {
+                        pending_qr_seed = seed;
+                    }
                     UiCommand::CancelQrLogin => {
                         if let Some(t) = qr_task.take() {
                             t.abort();
                         }
+                        pending_qr_seed.clear();
                     }
                     UiCommand::RefreshCertificate => {
                         match app.refresh_certificate().await {

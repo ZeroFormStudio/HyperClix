@@ -3,13 +3,13 @@ use crate::{
     i18n::Language,
     sys::{hwaccel::BACKEND_NAME as HW_DECODE_BACKEND_NAME, window::CLIPBOARD_BACKEND_NAME},
     ui::{
-        store::{AppStore, UiCommand},
+        store::{AppStore, ToastKind, UiCommand},
         util::default_device_name,
     },
 };
 use gpui::{
-    AnyElement, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
-    SharedString, Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, IntoElement, ParentElement as _,
+    Render, SharedString, Styled as _, Window, div, img, prelude::FluentBuilder as _, px,
 };
 use gpui_component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
@@ -21,7 +21,10 @@ use gpui_component::{
     v_flex,
 };
 use gpui_kit_assets::IconName;
-use hyperclix_core::{AccountSummary, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE};
+use hyperclix_core::{
+    AccountSummary, OTHER_PC_DEVICE_TYPE, PC_DEVICE_TYPE, generate_identity_seed,
+    preview_identity_short_id,
+};
 use std::time::{Duration, Instant};
 
 const REGIONS: &[(&str, &str)] = &[
@@ -167,11 +170,51 @@ impl Render for EulaModal {
 /// Reusable QR login modal panel.
 pub struct QrLoginModal {
     store: Entity<AppStore>,
+    identity_seed: Entity<InputState>,
+    synced_identity_seed: String,
 }
 
 impl QrLoginModal {
-    pub fn new(store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+    pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial_seed = store.read(cx).qr.identity_seed.clone();
+        let placeholder = store
+            .read(cx)
+            .lang()
+            .text("qr.identitySeedPlaceholder")
+            .to_owned();
+        let identity_seed = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_seed.clone())
+                .placeholder(placeholder)
+        });
+        cx.subscribe_in(
+            &identity_seed,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) {
+                    let val = state.read(cx).value().to_string();
+                    if val != this.synced_identity_seed {
+                        this.synced_identity_seed = val.clone();
+                        this.store
+                            .update(cx, |s, cx| s.set_qr_identity_seed(val, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.observe_in(&store, window, |this, store, window, cx| {
+            let next_seed = store.read(cx).qr.identity_seed.clone();
+            if next_seed != this.synced_identity_seed {
+                this.synced_identity_seed = next_seed.clone();
+                this.identity_seed
+                    .update(cx, |s, cx| s.set_value(next_seed, window, cx));
+            }
+            cx.notify();
+        })
+        .detach();
         let store_tick = store.clone();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -187,7 +230,11 @@ impl QrLoginModal {
             }
         })
         .detach();
-        Self { store }
+        Self {
+            store,
+            identity_seed,
+            synced_identity_seed: initial_seed,
+        }
     }
 }
 
@@ -208,7 +255,7 @@ impl Render for QrLoginModal {
             .p_6()
             .child(
                 v_flex()
-                    .w(px(460.))
+                    .w(px(500.))
                     .max_h(gpui::relative(1.))
                     .rounded_xl()
                     .border_1()
@@ -239,6 +286,7 @@ impl Render for QrLoginModal {
                     )
                     .child(div().overflow_y_scrollbar().child(render_qr_body(
                         &self.store,
+                        &self.identity_seed,
                         lang,
                         &qr,
                         cx,
@@ -325,14 +373,144 @@ pub(super) fn device_type_selector(
         .into_any_element()
 }
 
+/// Active account identity seed row shown in Settings and the Wizard account step.
+pub(super) fn identity_seed_settings_row(
+    store: &Entity<AppStore>,
+    account: &AccountSummary,
+    cx: &gpui::App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let state = store.read(cx);
+    let lang = state.lang();
+    let disabled = !state.sessions.is_empty();
+    let region = account.region.clone();
+    let short_badge = (!account.short_id.is_empty())
+        .then(|| lang.format("qr.identitySeedDeviceId", &[("id", &account.short_id)]));
+    let seed = account.identity_seed.clone();
+
+    v_flex()
+        .w_full()
+        .gap_1p5()
+        .child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_medium()
+                                .child(lang.text("settings.identitySeed").to_owned()),
+                        )
+                        .when_some(short_badge, |row, badge| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(theme.muted_foreground)
+                                    .child(badge),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_1p5()
+                        .when_some(seed.clone(), |row, copy_seed| {
+                            let store_copy = store.clone();
+                            let copied_msg = lang.text("app.toast.identitySeedCopied").to_owned();
+                            row.child(
+                                Button::new("settings-identity-seed-copy")
+                                    .icon(IconName::Copy)
+                                    .label(lang.text("common.copy").to_owned())
+                                    .outline()
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_seed.clone(),
+                                        ));
+                                        store_copy.update(cx, |s, cx| {
+                                            s.notify_toast(
+                                                ToastKind::Success,
+                                                copied_msg.clone(),
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .child({
+                            let store_resign = store.clone();
+                            let btn_label = if seed.is_some() {
+                                lang.text("settings.identitySeedChange")
+                            } else {
+                                lang.text("settings.identitySeedSet")
+                            };
+                            Button::new("settings-identity-seed-change")
+                                .icon(if seed.is_some() {
+                                    IconName::RefreshCw
+                                } else {
+                                    IconName::Sparkles
+                                })
+                                .label(btn_label.to_owned())
+                                .outline()
+                                .xsmall()
+                                .disabled(disabled)
+                                .on_click(move |_, _, cx| {
+                                    store_resign.update(cx, |s, cx| {
+                                        s.open_qr_login(region.clone(), cx);
+                                    });
+                                })
+                        }),
+                ),
+        )
+        .when_some(seed.clone(), |col, current_seed| {
+            col.child(
+                div()
+                    .w_full()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.muted.opacity(0.3))
+                    .text_xs()
+                    .font_family("monospace")
+                    .truncate()
+                    .child(current_seed),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(lang.text("qr.identitySeedHint").to_owned()),
+            )
+        })
+        .when(seed.is_none(), |col| {
+            col.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(lang.text("settings.identitySeedLegacy").to_owned()),
+            )
+        })
+        .into_any_element()
+}
+
 /// Shared QR body used in both the standalone QR modal and Wizard Step 2.
 fn render_qr_body<V: 'static>(
     store: &Entity<AppStore>,
+    seed_input: &Entity<InputState>,
     lang: Language,
     qr: &crate::ui::store::QrState,
     cx: &mut Context<V>,
 ) -> AnyElement {
     let theme = cx.theme();
+    let preview_id = preview_identity_short_id(&qr.identity_seed);
+    let can_copy_seed = preview_id.is_some();
     let remaining_text = qr.expires_at.map(|deadline| {
         let now = Instant::now();
         if deadline <= now {
@@ -383,6 +561,86 @@ fn render_qr_body<V: 'static>(
                 ),
         )
         .child(device_type_selector(store, None, cx))
+        // Always-visible Device Identity Seed / Recovery Code
+        .child(
+            v_flex()
+                .w_full()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(theme.muted_foreground)
+                                .child(lang.text("qr.identitySeed").to_owned()),
+                        )
+                        .when_some(preview_id, |row, id| {
+                            row.child(
+                                div()
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(theme.primary)
+                                    .child(lang.format("qr.identitySeedDeviceId", &[("id", &id)])),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(seed_input).small()),
+                        )
+                        .child({
+                            let store_gen = store.clone();
+                            Button::new("qr-seed-generate")
+                                .icon(IconName::Sparkles)
+                                .label(lang.text("qr.identitySeedGenerate").to_owned())
+                                .outline()
+                                .small()
+                                .on_click(move |_, _, cx| {
+                                    let seed = generate_identity_seed();
+                                    store_gen.update(cx, |s, cx| {
+                                        s.set_qr_identity_seed(seed, cx);
+                                    });
+                                })
+                        })
+                        .child({
+                            let store_copy = store.clone();
+                            let seed_val = qr.identity_seed.trim().to_owned();
+                            let copied_msg = lang.text("app.toast.identitySeedCopied").to_owned();
+                            Button::new("qr-seed-copy")
+                                .icon(IconName::Copy)
+                                .tooltip(lang.text("common.copy").to_owned())
+                                .outline()
+                                .small()
+                                .disabled(!can_copy_seed)
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        seed_val.clone(),
+                                    ));
+                                    store_copy.update(cx, |s, cx| {
+                                        s.notify_toast(ToastKind::Success, copied_msg.clone(), cx);
+                                    });
+                                })
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(lang.text("qr.identitySeedHint").to_owned()),
+                ),
+        )
         // QR preview box
         .child(
             div()
@@ -467,6 +725,8 @@ pub struct WizardClosed;
 pub struct SetupWizard {
     store: Entity<AppStore>,
     device_name: Entity<InputState>,
+    identity_seed: Entity<InputState>,
+    synced_identity_seed: String,
     step: usize,
 }
 
@@ -475,11 +735,22 @@ impl gpui::EventEmitter<WizardClosed> for SetupWizard {}
 impl SetupWizard {
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let initial_name = store.read(cx).config.device_name.clone();
+        let initial_seed = store.read(cx).qr.identity_seed.clone();
+        let seed_placeholder = store
+            .read(cx)
+            .lang()
+            .text("qr.identitySeedPlaceholder")
+            .to_owned();
         let placeholder = default_device_name();
         let device_name = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(initial_name)
                 .placeholder(placeholder)
+        });
+        let identity_seed = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(initial_seed.clone())
+                .placeholder(seed_placeholder)
         });
         cx.subscribe_in(
             &device_name,
@@ -491,10 +762,39 @@ impl SetupWizard {
             },
         )
         .detach();
-        cx.observe(&store, |_, _, cx| cx.notify()).detach();
+        cx.subscribe_in(
+            &identity_seed,
+            window,
+            |this, state, event: &InputEvent, _, cx| {
+                if matches!(
+                    event,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) {
+                    let val = state.read(cx).value().to_string();
+                    if val != this.synced_identity_seed {
+                        this.synced_identity_seed = val.clone();
+                        this.store
+                            .update(cx, |s, cx| s.set_qr_identity_seed(val, cx));
+                    }
+                }
+            },
+        )
+        .detach();
+        cx.observe_in(&store, window, |this, store, window, cx| {
+            let next_seed = store.read(cx).qr.identity_seed.clone();
+            if next_seed != this.synced_identity_seed {
+                this.synced_identity_seed = next_seed.clone();
+                this.identity_seed
+                    .update(cx, |s, cx| s.set_value(next_seed, window, cx));
+            }
+            cx.notify();
+        })
+        .detach();
         Self {
             store,
             device_name,
+            identity_seed,
+            synced_identity_seed: initial_seed,
             step: 0,
         }
     }
@@ -960,9 +1260,10 @@ impl SetupWizard {
                         )),
                 )
                 .child(device_type_selector(&self.store, Some(acc), cx))
+                .child(identity_seed_settings_row(&self.store, acc, cx))
                 .into_any_element()
         } else {
-            render_qr_body(&self.store, lang, qr, cx)
+            render_qr_body(&self.store, &self.identity_seed, lang, qr, cx)
         }
     }
 

@@ -76,7 +76,7 @@ impl MainShell {
             cx.notify();
         })
         .detach();
-        let qr_modal = cx.new(|cx| QrLoginModal::new(store.clone(), cx));
+        let qr_modal = cx.new(|cx| QrLoginModal::new(store.clone(), window, cx));
 
         let weak_self = cx.entity().downgrade();
         let settings = cx.new(|cx| {

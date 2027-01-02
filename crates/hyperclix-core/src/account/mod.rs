@@ -9,18 +9,21 @@ use der::{
     asn1::{BitString, ObjectIdentifier},
     pem::LineEnding,
 };
+use hkdf::Hkdf;
 use p256::{
     SecretKey,
     ecdsa::{DerSignature, SigningKey, VerifyingKey},
     elliptic_curve::Generate as _,
 };
 use pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use rand::RngCore;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use signature::{Signer as _, Verifier as _};
 use spki::{AlgorithmIdentifierOwned, DecodePublicKey, EncodePublicKey, SubjectPublicKeyInfoOwned};
 use std::{
+    fmt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -30,11 +33,69 @@ use x509_cert::{
     name::{Name, RdnSequence, RelativeDistinguishedName},
     request::{CertReq, CertReqInfo, Version},
 };
+use zeroize::Zeroizing;
 
 pub const PC_DEVICE_TYPE: u32 = 4;
 pub const OTHER_PC_DEVICE_TYPE: u32 = 21;
 const OID_CN: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.4.3");
 const OID_ECDSA_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const IDENTITY_SEED_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+const IDENTITY_SEED_SALT: &[u8] = b"hyperclix-device-identity-v1";
+
+/// Generate a random 120-bit recovery code (`HC1-XXXX-...`) for cross-OS identity reuse.
+pub fn generate_identity_seed() -> String {
+    let mut raw = [0u8; 24];
+    rand::thread_rng().fill_bytes(&mut raw);
+    let mut out = String::with_capacity(3 + 6 * 5);
+    out.push_str("HC1");
+    for chunk in raw.as_chunks::<4>().0 {
+        out.push('-');
+        for &b in chunk {
+            out.push(IDENTITY_SEED_ALPHABET[usize::from(b & 31)] as char);
+        }
+    }
+    out
+}
+
+/// Normalize an optional user-supplied identity seed by trimming outer whitespace.
+pub fn normalize_identity_seed(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn derive_device_id_from_hkdf(hk: &Hkdf<Sha256>) -> String {
+    let mut id_bytes = [0u8; 16];
+    hk.expand(b"device-id", &mut id_bytes)
+        .expect("16-byte HKDF output is valid");
+    format!("hyperclix-{}", hex::encode(id_bytes))
+}
+
+/// Deterministically derive `(device_id, P-256 signing key)` from a non-empty identity seed.
+pub(crate) fn derive_device_identity(seed: &str) -> (String, SigningKey) {
+    let hk = Hkdf::<Sha256>::new(Some(IDENTITY_SEED_SALT), seed.as_bytes());
+    let device_id = derive_device_id_from_hkdf(&hk);
+    let mut counter = 0u32;
+    let pkey = loop {
+        let mut info = [0u8; 16];
+        info[..12].copy_from_slice(b"p256-key-v1:");
+        info[12..].copy_from_slice(&counter.to_be_bytes());
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hk.expand(&info, &mut *okm)
+            .expect("32-byte HKDF output is valid");
+        if let Ok(secret) = SecretKey::from_bytes((&*okm).into()) {
+            break SigningKey::from(secret);
+        }
+        counter = counter.wrapping_add(1);
+    };
+    (device_id, pkey)
+}
+
+/// Preview the 8-character uppercase short device ID derived from an identity seed.
+pub fn preview_identity_short_id(seed: &str) -> Option<String> {
+    let seed = normalize_identity_seed(Some(seed))?;
+    let hk = Hkdf::<Sha256>::new(Some(IDENTITY_SEED_SALT), seed.as_bytes());
+    let device_id = derive_device_id_from_hkdf(&hk);
+    Some(hex::encode_upper(Sha256::digest(device_id.as_bytes()))[..8].to_owned())
+}
 
 /// Normalize a cloud region slug and return `(slug, idm_origin)`.
 pub fn region_endpoint(raw: &str) -> (&'static str, &'static str) {
@@ -59,6 +120,13 @@ pub struct Credentials {
     pub region: String,
 }
 
+/// Parameters for signing in and issuing a local device certificate.
+pub struct LoginRequest<'a> {
+    pub creds: &'a Credentials,
+    pub device_type: u32,
+    pub identity_seed: Option<&'a str>,
+}
+
 /// A device ID belongs to the type recorded in its certificate.
 #[derive(Serialize, Deserialize)]
 struct LocalDevice {
@@ -66,6 +134,8 @@ struct LocalDevice {
     device_type: u32,
     #[serde(default)]
     created_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity_seed: Option<String>,
 }
 
 impl LocalDevice {
@@ -80,15 +150,20 @@ impl LocalDevice {
         Ok(device)
     }
 
-    fn new(device_type: u32) -> Self {
-        Self {
-            device_id: format!("hyperclix-{}", uuid::Uuid::new_v4().simple()),
-            device_type,
-            created_epoch: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        }
+    fn from_seed(device_type: u32, seed: String) -> (Self, SigningKey) {
+        let (device_id, pkey) = derive_device_identity(&seed);
+        (
+            Self {
+                device_id,
+                device_type,
+                created_epoch: SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                identity_seed: Some(seed),
+            },
+            pkey,
+        )
     }
 }
 
@@ -110,16 +185,38 @@ pub struct RefreshedProfile {
 }
 
 /// Serializable active account summary exposed directly to the UI.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountSummary {
     pub user_id: String,
     pub device_type: u32,
     pub region: String,
     pub directory: String,
     #[serde(default)]
+    pub short_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_seed: Option<String>,
+    #[serde(default)]
     pub nickname: Option<String>,
     #[serde(default)]
     pub avatar_path: Option<String>,
+}
+
+impl fmt::Debug for AccountSummary {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccountSummary")
+            .field("user_id", &self.user_id)
+            .field("device_type", &self.device_type)
+            .field("region", &self.region)
+            .field("directory", &self.directory)
+            .field("short_id", &self.short_id)
+            .field(
+                "identity_seed",
+                &self.identity_seed.as_ref().map(|_| "<redacted>"),
+            )
+            .field("nickname", &self.nickname)
+            .field("avatar_path", &self.avatar_path)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -128,6 +225,7 @@ pub struct Account {
     pub uid: String,
     pub device_id: String,
     pub device_type: u32,
+    pub identity_seed: Option<String>,
     pub region: String,
     pub nickname: Option<String>,
     pub avatar_path: Option<PathBuf>,
@@ -143,6 +241,8 @@ impl Account {
             device_type: self.device_type,
             region: region_endpoint(&self.region).0.to_owned(),
             directory: self.directory.display().to_string(),
+            short_id: self.short_id(),
+            identity_seed: self.identity_seed.clone(),
             nickname: self.nickname.clone(),
             avatar_path: self.avatar_path.as_ref().map(|p| p.display().to_string()),
         }
@@ -178,14 +278,23 @@ impl Account {
             .ok()
             .filter(|&ok| ok)
             .map(|_| avatar_candidate);
+        let pkey = parse_key(&tokio::fs::read_to_string(dir.join("device-key.pem")).await?)?;
+        let identity_seed = normalize_identity_seed(device.identity_seed.as_deref())
+            .filter(|seed| {
+                let (derived_id, derived_key) = derive_device_identity(seed);
+                derived_id == device.device_id
+                    && derived_key.verifying_key() == pkey.verifying_key()
+            })
+            .map(str::to_owned);
         let acct = Self {
             uid: creds.user_id,
             device_id: device.device_id,
             device_type: device.device_type,
+            identity_seed,
             region: region_endpoint(&creds.region).0.to_owned(),
             nickname: profile.nickname.filter(|s| !s.trim().is_empty()),
             avatar_path,
-            pkey: parse_key(&tokio::fs::read_to_string(dir.join("device-key.pem")).await?)?,
+            pkey,
             cert2: Certificate::from_pem(&tokio::fs::read(dir.join("cert2.pem")).await?)?,
             cert3: Certificate::from_pem(&tokio::fs::read(dir.join("cert3.pem")).await?)?,
             directory: dir,
@@ -194,30 +303,28 @@ impl Account {
         Ok(acct)
     }
 
-    /// QR sign-in selects a local type. A certificate refresh retains the saved identity.
-    pub async fn register(
-        dir: impl AsRef<Path>,
-        login: Option<(&Credentials, u32)>,
-    ) -> Result<Self> {
+    /// QR sign-in derives `(device_id, pkey)` from a supplied or freshly generated identity seed.
+    /// A certificate refresh (`login: None`) retains the existing identity and key on disk.
+    pub async fn register(dir: impl AsRef<Path>, login: Option<LoginRequest<'_>>) -> Result<Self> {
         let dir = dir.as_ref();
-        let (creds, device) = if let Some((c, device_type)) = login {
-            validate_device_type(device_type)?;
-            ensure!(!c.user_id.trim().is_empty(), "missing user_id");
+        let is_login = login.is_some();
+        let (creds, device, derived_key) = if let Some(req) = login {
+            validate_device_type(req.device_type)?;
+            ensure!(!req.creds.user_id.trim().is_empty(), "missing user_id");
             if let Ok(cur) = Self::load(dir).await
-                && cur.uid != c.user_id
+                && cur.uid != req.creds.user_id
             {
                 let _ = tokio::fs::remove_dir_all(dir).await;
             }
-            let device = LocalDevice::load(dir)
-                .await
-                .ok()
-                .filter(|d| d.device_type == device_type)
-                .unwrap_or_else(|| LocalDevice::new(device_type));
-            (c.clone(), device)
+            let seed = normalize_identity_seed(req.identity_seed)
+                .map(str::to_owned)
+                .unwrap_or_else(generate_identity_seed);
+            let (device, pkey) = LocalDevice::from_seed(req.device_type, seed);
+            (req.creds.clone(), device, Some(pkey))
         } else {
             let creds =
                 serde_json::from_slice(&tokio::fs::read(dir.join("credentials.json")).await?)?;
-            (creds, LocalDevice::load(dir).await?)
+            (creds, LocalDevice::load(dir).await?, None)
         };
 
         let client = Client::new();
@@ -231,16 +338,19 @@ impl Account {
         let cert2 = qr::required(&c2, "cert")?;
 
         let key_path = dir.join("device-key.pem");
-        let pkey = match tokio::fs::read_to_string(&key_path).await {
-            Ok(pem) => parse_key(&pem)?,
-            Err(_) => {
-                let key = SigningKey::from(SecretKey::generate());
-                let pem = key
-                    .to_pkcs8_pem(LineEnding::LF)
-                    .map_err(|e| anyhow::anyhow!("encode key PEM: {e}"))?;
-                save_private(&key_path, pem.as_bytes()).await?;
-                key
-            }
+        let pkey = match derived_key {
+            Some(key) => key,
+            None => match tokio::fs::read_to_string(&key_path).await {
+                Ok(pem) => parse_key(&pem)?,
+                Err(_) => {
+                    let key = SigningKey::from(SecretKey::generate());
+                    let pem = key
+                        .to_pkcs8_pem(LineEnding::LF)
+                        .map_err(|e| anyhow::anyhow!("encode key PEM: {e}"))?;
+                    save_private(&key_path, pem.as_bytes()).await?;
+                    key
+                }
+            },
         };
         let mut req = serde_json::to_vec(&serde_json::json!({
             "did": URL_SAFE_NO_PAD.encode(Sha256::digest(device.device_id.as_bytes())),
@@ -256,9 +366,15 @@ impl Account {
         )
         .await?;
         let cert3 = qr::required(&c3, "cert")?;
+        if is_login {
+            let pem = pkey
+                .to_pkcs8_pem(LineEnding::LF)
+                .map_err(|e| anyhow::anyhow!("encode key PEM: {e}"))?;
+            save_private(&key_path, pem.as_bytes()).await?;
+        }
         save_private(&dir.join("cert2.pem"), cert2.as_bytes()).await?;
         save_private(&dir.join("cert3.pem"), cert3.as_bytes()).await?;
-        if login.is_some() {
+        if is_login {
             save_private(
                 &dir.join("credentials.json"),
                 &serde_json::to_vec_pretty(&creds)?,
@@ -624,6 +740,7 @@ pub(crate) mod tests {
             uid: uid.to_owned(),
             device_id: device_id.to_owned(),
             device_type,
+            identity_seed: None,
             region: "cn".into(),
             nickname: None,
             avatar_path: None,
@@ -631,6 +748,29 @@ pub(crate) mod tests {
             cert2: ca_cert.clone(),
             cert3,
         }
+    }
+
+    #[test]
+    fn identity_seed_derivation_is_deterministic_and_generates_valid_codes() {
+        let generated = generate_identity_seed();
+        assert!(generated.starts_with("HC1-"));
+        assert_eq!(generated.split('-').count(), 7);
+        assert_ne!(generated, generate_identity_seed());
+
+        let (id1, key1) = derive_device_identity("dualboot-笔记本-2026");
+        let (id2, key2) = derive_device_identity("dualboot-笔记本-2026");
+        let (id3, key3) = derive_device_identity("other-seed");
+        assert_eq!(id1, id2);
+        assert_eq!(key1.verifying_key(), key2.verifying_key());
+        assert_ne!(id1, id3);
+        assert_ne!(key1.verifying_key(), key3.verifying_key());
+
+        let expected_short = hex::encode_upper(Sha256::digest(id1.as_bytes()))[..8].to_owned();
+        assert_eq!(
+            preview_identity_short_id("  dualboot-笔记本-2026  ").as_deref(),
+            Some(expected_short.as_str())
+        );
+        assert_eq!(preview_identity_short_id("   "), None);
     }
 
     #[test]
@@ -660,19 +800,36 @@ pub(crate) mod tests {
         )
         .await?;
         for ty in [PC_DEVICE_TYPE, OTHER_PC_DEVICE_TYPE] {
-            let device = LocalDevice::new(ty);
-            let acct = test_account(dir.clone(), "1", &device.device_id, ty, &key, &cert);
-            let pem = acct.pkey.to_pkcs8_pem(LineEnding::LF).unwrap();
+            let seed = generate_identity_seed();
+            let (device, pkey) = LocalDevice::from_seed(ty, seed.clone());
+            let cn = device_subject("1", &device.device_id, ty);
+            let cert3 = sign_cert(
+                cert.tbs_certificate().subject().clone(),
+                utf8_cn(&cn),
+                pkey.verifying_key(),
+                &key,
+                2,
+            );
+            let pem = pkey.to_pkcs8_pem(LineEnding::LF).unwrap();
             save_private(&dir.join("device-key.pem"), pem.as_bytes()).await?;
             save_private(
                 &dir.join("cert3.pem"),
-                acct.cert3.to_pem(LineEnding::LF)?.as_bytes(),
+                cert3.to_pem(LineEnding::LF)?.as_bytes(),
             )
             .await?;
             save_private(&dir.join("device.json"), &serde_json::to_vec(&device)?).await?;
             let mut loaded = Account::load(&dir).await?;
             assert_eq!(loaded.summary().device_type, ty);
             assert_eq!(loaded.device_id, device.device_id);
+            assert_eq!(loaded.summary().short_id, loaded.short_id());
+            assert_eq!(
+                loaded.summary().identity_seed.as_deref(),
+                Some(seed.as_str())
+            );
+            assert!(
+                !format!("{:?}", loaded.summary()).contains(&seed),
+                "Debug output must redact identity_seed"
+            );
             assert!(cert_cn(&loaded.cert3)?.ends_with(&format!(".{ty}")));
             loaded.device_type = if ty == PC_DEVICE_TYPE {
                 OTHER_PC_DEVICE_TYPE
@@ -681,6 +838,36 @@ pub(crate) mod tests {
             };
             assert!(loaded.validate().is_err());
         }
+        // Legacy device.json without identity_seed still loads cleanly with None.
+        let legacy_device = serde_json::json!({
+            "device_id": "hyperclix-legacy",
+            "device_type": PC_DEVICE_TYPE,
+            "created_epoch": 1
+        });
+        let legacy_acct = test_account(
+            dir.clone(),
+            "1",
+            "hyperclix-legacy",
+            PC_DEVICE_TYPE,
+            &key,
+            &cert,
+        );
+        let legacy_pem = legacy_acct.pkey.to_pkcs8_pem(LineEnding::LF).unwrap();
+        save_private(&dir.join("device-key.pem"), legacy_pem.as_bytes()).await?;
+        save_private(
+            &dir.join("cert3.pem"),
+            legacy_acct.cert3.to_pem(LineEnding::LF)?.as_bytes(),
+        )
+        .await?;
+        save_private(
+            &dir.join("device.json"),
+            &serde_json::to_vec(&legacy_device)?,
+        )
+        .await?;
+        let loaded_legacy = Account::load(&dir).await?;
+        assert_eq!(loaded_legacy.device_id, "hyperclix-legacy");
+        assert_eq!(loaded_legacy.summary().identity_seed, None);
+
         assert!(validate_device_type(1).is_err());
         tokio::fs::remove_dir_all(dir).await?;
         Ok(())

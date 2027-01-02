@@ -539,10 +539,20 @@ impl AppState {
         &mut self,
         creds: hyperclix_core::account::Credentials,
         device_type: u32,
+        identity_seed: Option<&str>,
     ) -> Result<()> {
         self.disconnect_all().await;
-        self.account =
-            Some(Account::register(paths::account_dir(), Some((&creds, device_type))).await?);
+        self.account = Some(
+            Account::register(
+                paths::account_dir(),
+                Some(hyperclix_core::LoginRequest {
+                    creds: &creds,
+                    device_type,
+                    identity_seed,
+                }),
+            )
+            .await?,
+        );
         self.transfer_history.clear();
         Ok(())
     }

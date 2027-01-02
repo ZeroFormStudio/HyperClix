@@ -32,6 +32,7 @@ pub struct QrState {
     pub open: bool,
     pub region: String,
     pub device_type: u32,
+    pub identity_seed: String,
     pub loading: bool,
     pub image: Option<Arc<RenderImage>>,
     pub expires_at: Option<Instant>,
@@ -84,6 +85,11 @@ impl AppStore {
                     .account
                     .as_ref()
                     .map_or(PC_DEVICE_TYPE, |a| a.device_type),
+                identity_seed: initial
+                    .account
+                    .as_ref()
+                    .and_then(|a| a.identity_seed.clone())
+                    .unwrap_or_default(),
                 ..QrState::default()
             },
             account: initial.account,
@@ -179,10 +185,19 @@ impl AppStore {
     }
 
     pub fn open_qr_login(&mut self, region: String, cx: &mut Context<Self>) {
+        let identity_seed = if self.qr.open {
+            self.qr.identity_seed.clone()
+        } else {
+            self.account
+                .as_ref()
+                .and_then(|a| a.identity_seed.clone())
+                .unwrap_or_default()
+        };
         self.qr = QrState {
             open: true,
             region: region.clone(),
             device_type: self.qr.device_type,
+            identity_seed: identity_seed.clone(),
             loading: true,
             image: None,
             expires_at: None,
@@ -191,8 +206,19 @@ impl AppStore {
         self.send(UiCommand::StartQrLogin {
             region,
             device_type: self.qr.device_type,
+            identity_seed,
         });
         cx.notify();
+    }
+
+    pub fn set_qr_identity_seed(&mut self, seed: String, cx: &mut Context<Self>) {
+        if self.qr.identity_seed != seed {
+            self.qr.identity_seed = seed.clone();
+            if self.qr.open {
+                self.send(UiCommand::SetQrIdentitySeed(seed));
+            }
+            cx.notify();
+        }
     }
 
     pub fn close_qr_login(&mut self, cx: &mut Context<Self>) {
@@ -201,6 +227,9 @@ impl AppStore {
         if let Some(acc) = &self.account {
             self.qr.region = acc.region.clone();
             self.qr.device_type = acc.device_type;
+            self.qr.identity_seed = acc.identity_seed.clone().unwrap_or_default();
+        } else {
+            self.qr.identity_seed.clear();
         }
         self.send(UiCommand::CancelQrLogin);
         cx.notify();
@@ -231,6 +260,11 @@ impl AppStore {
         self.pending_toasts.push((kind, message));
     }
 
+    pub fn notify_toast(&mut self, kind: ToastKind, message: String, cx: &mut Context<Self>) {
+        self.enqueue_toast(kind, message);
+        cx.notify();
+    }
+
     pub fn drain_toasts(&mut self) -> Vec<(ToastKind, String)> {
         std::mem::take(&mut self.pending_toasts)
     }
@@ -257,11 +291,14 @@ impl AppStore {
                 }
                 self.config = snap.config;
                 self.account = snap.account;
-                if !self.qr.open
-                    && let Some(acc) = &self.account
-                {
-                    self.qr.region = acc.region.clone();
-                    self.qr.device_type = acc.device_type;
+                if !self.qr.open {
+                    if let Some(acc) = &self.account {
+                        self.qr.region = acc.region.clone();
+                        self.qr.device_type = acc.device_type;
+                        self.qr.identity_seed = acc.identity_seed.clone().unwrap_or_default();
+                    } else {
+                        self.qr.identity_seed.clear();
+                    }
                 }
                 if self
                     .account
@@ -367,6 +404,11 @@ impl AppStore {
                 self.qr.open = false;
                 self.qr.loading = false;
                 self.qr.image = None;
+                self.qr.identity_seed = self
+                    .account
+                    .as_ref()
+                    .and_then(|a| a.identity_seed.clone())
+                    .unwrap_or_default();
                 let msg = self
                     .lang()
                     .format("app.toast.loginSucceeded", &[("account", &account)]);
