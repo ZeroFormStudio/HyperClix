@@ -243,8 +243,15 @@ impl Config {
 
     pub fn upsert_saved_device(&mut self, device: SavedDevice) {
         if let Some(existing) = self.saved_devices.iter_mut().find(|d| {
-            d.id == device.id || (d.ble_address.is_some() && d.ble_address == device.ble_address)
+            d.id == device.id
+                || d.ble_address
+                    .as_deref()
+                    .zip(device.ble_address.as_deref())
+                    .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         }) {
+            if !device.id.is_empty() {
+                existing.id = device.id;
+            }
             existing.name = device.name;
             if device.ble_address.is_some() {
                 existing.ble_address = device.ble_address;

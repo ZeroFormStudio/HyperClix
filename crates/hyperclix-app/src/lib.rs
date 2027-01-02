@@ -4,6 +4,7 @@ pub mod config;
 pub mod i18n;
 pub mod logs;
 pub mod media;
+pub mod reconnect;
 pub mod sys;
 pub mod ui;
 

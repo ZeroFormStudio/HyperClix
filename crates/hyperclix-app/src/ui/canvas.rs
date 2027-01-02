@@ -1,6 +1,10 @@
 //! Spatial "cloth & device orbs" main overview canvas.
 use crate::{
     config::SavedDevice,
+    reconnect::{
+        ReconnectPhase, ble_matches_saved, ble_name_matches_full, find_saved_for_summary,
+        lan_matches_saved, summary_matches_saved,
+    },
     state::Peer,
     ui::{
         store::{AppStore, SessionView, UiCommand},
@@ -80,34 +84,8 @@ impl NearbyOrb {
     }
 }
 
-/// Match a possibly BLE-truncated advertisement name against a full device name.
-/// Exact case-insensitive equality always matches; prefix matching is restricted to
-/// names long enough to have hit the BLE advertisement length limit (>= 12 bytes) so
-/// short names like "Xiaomi 14" never falsely collide with "Xiaomi 14 Pro".
-fn ble_name_matches_full(ble_name: &str, full_name: &str) -> bool {
-    let a = ble_name.trim();
-    let b = full_name.trim();
-    if a.is_empty() || b.is_empty() {
-        return false;
-    }
-    if a.eq_ignore_ascii_case(b) {
-        return true;
-    }
-    let a_lower = a.to_ascii_lowercase();
-    let b_lower = b.to_ascii_lowercase();
-    a.len() >= 12 && b_lower.len() > a_lower.len() && b_lower.starts_with(&a_lower)
-}
-
 fn session_matches_saved(session: &SessionView, saved: &SavedDevice) -> bool {
-    if !session.summary.device_id.is_empty() && session.summary.device_id == saved.id {
-        return true;
-    }
-    if let (Some(a), Some(b)) = (&session.summary.ble_address, &saved.ble_address)
-        && a.eq_ignore_ascii_case(b)
-    {
-        return true;
-    }
-    false
+    summary_matches_saved(&session.summary, saved)
 }
 
 fn session_matches_lan(session: &SessionView, ep: &LanEndpoint) -> bool {
@@ -146,22 +124,17 @@ fn lan_matches_ble(ep: &LanEndpoint, dev: &BleDevice) -> bool {
 }
 
 fn orb_matches_saved(orb: &NearbyOrb, saved: &SavedDevice) -> bool {
-    if let (Some(ble), Some(saved_addr)) = (&orb.ble, &saved.ble_address)
-        && ble.address.eq_ignore_ascii_case(saved_addr)
+    if orb
+        .ble
+        .as_ref()
+        .is_some_and(|ble| ble_matches_saved(ble, saved))
     {
         return true;
     }
-    if let Some(ep) = &orb.lan
-        && !ep.name.trim().is_empty()
-        && ep.name.trim().eq_ignore_ascii_case(saved.name.trim())
-        && ep.device_type == saved.device_type
-    {
-        return true;
-    }
-    if let Some(ble) = &orb.ble
-        && ble.same_account == Some(true)
-        && u32::from(ble.device_type) == saved.device_type
-        && ble_name_matches_full(&ble.name, &saved.name)
+    if orb
+        .lan
+        .as_ref()
+        .is_some_and(|ep| lan_matches_saved(ep, saved))
     {
         return true;
     }
@@ -393,6 +366,9 @@ impl DeviceCanvas {
         let menu_relay_on = session.relay_enabled;
         let menu_call_on = session.calling_enabled;
         let menu_audio_on = session.audio_handoff_enabled;
+        let menu_saved_auto =
+            find_saved_for_summary(&session.summary, &store_ref.config.saved_devices)
+                .map(|s| (s.id.clone(), s.auto_connect));
 
         let orb_group = SharedString::from(format!("orb-conn-grp-{sid}"));
         v_flex()
@@ -598,6 +574,27 @@ impl DeviceCanvas {
                                 }),
                         );
 
+                        if let Some((saved_id, auto_on)) = menu_saved_auto.clone() {
+                            let store_auto = menu_store.clone();
+                            menu = menu.separator().item(
+                                PopupMenuItem::new(
+                                    lang.text("dashboard.autoConnectEnabled").to_owned(),
+                                )
+                                .checked(auto_on)
+                                .on_click(move |_, _, cx| {
+                                    let mut cfg = store_auto.read(cx).config.clone();
+                                    if let Some(d) =
+                                        cfg.saved_devices.iter_mut().find(|d| d.id == saved_id)
+                                    {
+                                        d.auto_connect = !d.auto_connect;
+                                    }
+                                    store_auto
+                                        .read(cx)
+                                        .send(UiCommand::SaveConfig(Box::new(cfg)));
+                                }),
+                            );
+                        }
+
                         let store_disc = menu_store.clone();
                         let sid_disc = menu_sid.clone();
                         menu.separator().item(
@@ -680,6 +677,10 @@ impl DeviceCanvas {
 
         let saved_auto = orb.saved.as_ref().map(|s| (s.id.clone(), s.auto_connect));
         let saved_del = orb.saved.as_ref().map(|s| s.id.clone());
+        let reconnect_phase = orb
+            .saved
+            .as_ref()
+            .and_then(|s| store.reconnect_states.get(&s.id).copied());
 
         let subtitle = orb.lan.as_ref().map(|ep| format!("{}:{}", ep.ip, ep.port));
         let ble_same = orb.ble.as_ref().and_then(|b| b.same_account) == Some(true)
@@ -870,8 +871,42 @@ impl DeviceCanvas {
                             let store_auto = menu_store.clone();
                             let id_del = saved.id.clone();
                             let store_del = menu_store.clone();
+                            menu = menu.separator();
+                            if let Some(phase) = reconnect_phase {
+                                if phase == ReconnectPhase::Waiting {
+                                    let id_retry = saved.id.clone();
+                                    let store_retry = menu_store.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(
+                                            lang.text("dashboard.retryReconnectNow").to_owned(),
+                                        )
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                store_retry.read(cx).send(
+                                                    UiCommand::RetryAutoReconnect(id_retry.clone()),
+                                                );
+                                            },
+                                        ),
+                                    );
+                                }
+                                let id_pause = saved.id.clone();
+                                let store_pause = menu_store.clone();
+                                menu = menu.item(
+                                    PopupMenuItem::new(
+                                        lang.text("dashboard.pauseReconnect").to_owned(),
+                                    )
+                                    .icon(Icon::new(IconName::Pause))
+                                    .on_click(
+                                        move |_, _, cx| {
+                                            store_pause.read(cx).send(
+                                                UiCommand::PauseAutoReconnect(id_pause.clone()),
+                                            );
+                                        },
+                                    ),
+                                );
+                            }
                             menu = menu
-                                .separator()
                                 .item(
                                     PopupMenuItem::new(
                                         lang.text("dashboard.autoConnectEnabled").to_owned(),
@@ -927,6 +962,18 @@ impl DeviceCanvas {
                             .max_w(px(140.))
                             .child(label),
                     )
+                    .when_some(reconnect_phase, |col, phase| {
+                        let key = match phase {
+                            ReconnectPhase::Waiting => "dashboard.waitingReconnect",
+                            ReconnectPhase::Attempting => "dashboard.reconnecting",
+                        };
+                        col.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .child(lang.text(key).to_owned()),
+                        )
+                    })
                     .when_some(subtitle, |col, addr| {
                         col.child(
                             div()

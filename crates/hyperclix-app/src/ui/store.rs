@@ -1,7 +1,10 @@
 //! Reactive GPUI entity store bridging `crate::actor` signals into native views.
-pub use crate::actor::{
-    AppSignal, CallCmd, ClipboardHistoryEntry, SessionView, StoreSnapshot, ToastKind, UiCommand,
-    UpdateStatus,
+pub use crate::{
+    actor::{
+        AppSignal, CallCmd, ClipboardHistoryEntry, SessionView, StoreSnapshot, ToastKind,
+        UiCommand, UpdateStatus,
+    },
+    reconnect::ReconnectStates,
 };
 
 use crate::{
@@ -49,6 +52,7 @@ pub struct AppStore {
     pub checking_env: bool,
     pub scanning: bool,
     pub connecting_label: Option<String>,
+    pub reconnect_states: ReconnectStates,
     pub lan_devices: Vec<LanEndpoint>,
     pub ble_devices: Vec<BleDevice>,
     pub loading_apps_session: Option<String>,
@@ -93,6 +97,7 @@ impl AppStore {
             checking_env: false,
             scanning: false,
             connecting_label: None,
+            reconnect_states: ReconnectStates::new(),
             lan_devices: Vec::new(),
             ble_devices: Vec::new(),
             loading_apps_session: None,
@@ -338,6 +343,9 @@ impl AppStore {
             }
             AppSignal::Connecting(label) => {
                 self.connecting_label = label;
+            }
+            AppSignal::ReconnectStates(states) => {
+                self.reconnect_states = states;
             }
             AppSignal::QrReady {
                 region,

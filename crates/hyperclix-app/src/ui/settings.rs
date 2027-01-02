@@ -546,7 +546,7 @@ impl Render for SettingsPage {
                     .child(self.toggle_row(
                         "set-auto-connect",
                         lang.text("settings.autoConnectOnBoot").to_owned(),
-                        None,
+                        Some(lang.text("settings.autoConnectOnBootHint").to_owned()),
                         cfg.auto_connect,
                         |this, v, cx| this.mutate_config(cx, |c| c.auto_connect = v),
                         cx,

@@ -94,6 +94,7 @@ fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<PendingUi
             AppSignal::Snapshot(_)
             | AppSignal::Environment(_)
             | AppSignal::Connecting(_)
+            | AppSignal::ReconnectStates(_)
             | AppSignal::AccountAvatar { .. } => {
                 let kind = std::mem::discriminant(&signal);
                 pending

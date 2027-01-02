@@ -36,6 +36,24 @@ pub fn device_display_name(summary: &SessionSummary) -> String {
     }
 }
 
+/// Establish an authenticated `Session` off the main actor loop without holding `AppState`.
+pub(crate) async fn connect_peer(
+    account: Account,
+    opts: hyperclix_core::ConnectOptions,
+    peer: Peer,
+    sink: broadcast::Sender<CoreEvent>,
+) -> Result<Session> {
+    match peer {
+        Peer::Nearby { lan, ble } => {
+            Session::connect_nearby(account, lan.map(|ep| *ep), ble, opts, sink).await
+        }
+        Peer::Lan(ep) => Session::connect_lan(account, ep, opts, sink).await,
+        Peer::Ble(dev) => Session::connect_ble(account, dev, opts, sink).await,
+        Peer::BleToLan(dev) => Session::connect_ble_to_lan(account, dev, opts, sink).await,
+        Peer::BleToDirect(dev) => Session::connect_ble_to_p2p(account, dev, opts, sink).await,
+    }
+}
+
 /// Probe adapters, selected LAN/Wi-Fi readiness, and local desktop/media capabilities.
 pub async fn probe_environment(
     lan_adapter_id: Option<String>,
@@ -417,7 +435,11 @@ impl AppState {
     }
 
     pub async fn settings(&mut self, next: Config) -> Result<()> {
-        let active = (!self.sessions.is_empty()).then_some(&self.config);
+        let active = self
+            .sessions
+            .values()
+            .any(Connection::is_connected)
+            .then_some(&self.config);
         let prev_dir = self.config.received_dir.clone();
         let prev_flat = self.config.received_flat;
         let prev_vcam_cfg = (
@@ -541,6 +563,13 @@ impl AppState {
     pub fn sessions(&self) -> &HashMap<String, Connection> {
         &self.sessions
     }
+    pub(crate) fn connected_summaries(&self) -> Vec<SessionSummary> {
+        self.sessions
+            .values()
+            .filter(|c| c.is_connected())
+            .map(Connection::summary)
+            .collect()
+    }
     pub fn connection(&self, id: &str) -> Result<&Connection> {
         self.sessions.get(id).context("unknown session")
     }
@@ -548,24 +577,23 @@ impl AppState {
         self.sessions.get_mut(id).context("unknown session")
     }
 
-    pub async fn connect(&mut self, peer: Peer) -> Result<String> {
+    pub(crate) fn prepare_connect(
+        &self,
+    ) -> Result<(
+        Account,
+        hyperclix_core::ConnectOptions,
+        Option<String>,
+        broadcast::Sender<CoreEvent>,
+    )> {
         let account = self.identity()?.clone();
         let opts = self.config.connect_options();
         let wifi_adapter_id = opts.wifi_adapter(account.device_type).map(str::to_owned);
-        let sink = self.sink.clone();
-        let future = async move {
-            match peer {
-                Peer::Nearby { lan, ble } => {
-                    Session::connect_nearby(account, lan.map(|ep| *ep), ble, opts, sink).await
-                }
-                Peer::Lan(ep) => Session::connect_lan(account, ep, opts, sink).await,
-                Peer::Ble(dev) => Session::connect_ble(account, dev, opts, sink).await,
-                Peer::BleToLan(dev) => Session::connect_ble_to_lan(account, dev, opts, sink).await,
-                Peer::BleToDirect(dev) => {
-                    Session::connect_ble_to_p2p(account, dev, opts, sink).await
-                }
-            }
-        };
+        Ok((account, opts, wifi_adapter_id, self.sink.clone()))
+    }
+
+    pub async fn connect(&mut self, peer: Peer) -> Result<String> {
+        let (account, opts, wifi_adapter_id, sink) = self.prepare_connect()?;
+        let future = connect_peer(account, opts, peer, sink);
         tokio::pin!(future);
         // Reduce the early Connecting and Authenticating updates before the handle is ready.
         let session = loop {
@@ -574,6 +602,14 @@ impl AppState {
                 event = self.events.recv() => self.process_core(event).await,
             }
         };
+        self.adopt_session(session, wifi_adapter_id).await
+    }
+
+    pub(crate) async fn adopt_session(
+        &mut self,
+        session: Session,
+        wifi_adapter_id: Option<String>,
+    ) -> Result<String> {
         let summary = session.summary();
         ensure!(
             summary.state != SessionState::Disconnected,

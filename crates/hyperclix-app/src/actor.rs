@@ -4,24 +4,33 @@ use crate::{
     config::{self, Config, SavedDevice, WindowSize},
     media::{DualVirtualCameraSnapshot, MediaSession},
     notify,
+    reconnect::{
+        AttemptOutcome, DueRound, RECONNECT_BLE_SCAN, RECONNECT_LAN_SCAN, ReconnectScheduler,
+        ReconnectStates, is_auth_rejection, match_saved_ble, match_saved_lan, match_saved_peer,
+    },
     state::{
-        AppState, Environment, Event, Peer, TransferRecord, device_display_name, probe_environment,
-        short_time_label,
+        AppState, Environment, Event, Peer, TransferRecord, connect_peer, device_display_name,
+        probe_environment, short_time_label,
     },
     sys::media_controls::MediaControls,
 };
 use anyhow::Result;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use hyperclix_core::{
-    AccountSummary, AppOptions, AudioHandoffPhase, AudioHandoffSnapshot, BleDevice, CallSnapshot,
-    CameraOptions, ClipboardContent, CoreEvent, LanEndpoint, LinkKind, PhoneApp, QrLogin,
-    RefreshedProfile, RelayApp, RelayContent, SessionState, SessionSummary, TransferDirection,
-    TransferEvent, paths, transport::discovery,
+    Account, AccountSummary, AppOptions, AudioHandoffPhase, AudioHandoffSnapshot, BleDevice,
+    CallSnapshot, CameraOptions, ClipboardContent, ConnectOptions, CoreEvent, LanEndpoint,
+    LinkKind, PhoneApp, QrLogin, RefreshedProfile, RelayApp, RelayContent, Session, SessionState,
+    SessionSummary, TransferDirection, TransferEvent, paths, transport::discovery,
 };
 use hyperclix_proto::messages::audio_control::PlaybackAction;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
-    sync::{Notify, mpsc},
+    sync::{Notify, broadcast, mpsc},
     task::JoinHandle,
 };
 
@@ -154,6 +163,7 @@ pub enum AppSignal {
         apps: Vec<PhoneApp>,
     },
     Connecting(Option<String>),
+    ReconnectStates(ReconnectStates),
     QrReady {
         region: String,
         png_bytes: Vec<u8>,
@@ -206,6 +216,8 @@ pub enum UiCommand {
     },
     CancelConnect,
     ReconnectSaved(SavedDevice),
+    PauseAutoReconnect(String),
+    RetryAutoReconnect(String),
     SetRinging {
         session_id: String,
         enabled: bool,
@@ -294,6 +306,7 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
     let mut sessions: Vec<SessionView> = app
         .sessions()
         .values()
+        .filter(|c| c.is_connected())
         .map(|c| {
             let mut transfers: Vec<ActiveTransfer> = c
                 .transfers
@@ -349,17 +362,71 @@ pub fn build_snapshot(app: &AppState) -> StoreSnapshot {
     }
 }
 
+enum ReconnectOutcome {
+    Connected {
+        saved: SavedDevice,
+        ble_address: Option<String>,
+        session: Session,
+    },
+    NotFound(SavedDevice),
+    TransientFailure(SavedDevice),
+    AuthRejected {
+        saved: SavedDevice,
+        error: String,
+    },
+}
+
 enum InternalEvent {
     QrFinished(Result<(hyperclix_core::account::Credentials, u32)>),
+    Environment(Box<Environment>),
     ProfileLoaded {
         user_id: String,
         profile: RefreshedProfile,
     },
-    AutoReconnectReady {
+    ManualScanFinished {
         lan: Vec<LanEndpoint>,
         ble: Vec<BleDevice>,
+        warning: Option<String>,
+    },
+    ReconnectRoundFinished {
+        generation: u64,
+        used_ble: bool,
+        wifi_adapter_id: Option<String>,
+        outcomes: Vec<ReconnectOutcome>,
     },
     UpgradeFinished(Result<()>),
+}
+
+fn sync_reconnect(
+    scheduler: &mut ReconnectScheduler,
+    app: &AppState,
+    last_states: &mut ReconnectStates,
+    signals: &async_channel::Sender<AppSignal>,
+) {
+    let connected = app.connected_summaries();
+    scheduler.reconcile(
+        app.config(),
+        app.account().is_some(),
+        &connected,
+        Instant::now(),
+    );
+    let states = scheduler.states();
+    if states != *last_states {
+        *last_states = states.clone();
+        let _ = signals.try_send(AppSignal::ReconnectStates(states));
+    }
+}
+
+fn cancel_reconnect_round(
+    reconnect_task: &mut Option<JoinHandle<()>>,
+    reconnect_gen: &mut u64,
+    scheduler: &mut ReconnectScheduler,
+) {
+    if let Some(task) = reconnect_task.take() {
+        task.abort();
+        *reconnect_gen = reconnect_gen.wrapping_add(1);
+    }
+    scheduler.cancel_in_flight(Instant::now());
 }
 
 /// Single Tokio background actor owning `AppState` and pushing signals into GPUI.
@@ -372,20 +439,20 @@ pub async fn run_actor(
     let mut media_controls = MediaControls::new(cmd_tx);
     let (int_tx, mut int_rx) = mpsc::unbounded_channel::<InternalEvent>();
     let mut qr_task: Option<JoinHandle<()>> = None;
+    let mut manual_scan_task: Option<JoinHandle<()>> = None;
+    let mut reconnect_task: Option<JoinHandle<()>> = None;
+    let mut reconnect_gen = 0u64;
+    let mut scheduler = ReconnectScheduler::default();
+    let mut last_reconnect_states = ReconnectStates::new();
     let mut next_clip_id = 1u64;
     let connect_cancel = Arc::new(Notify::new());
 
-    // Initial environment probe, account profile refresh & optional startup auto-reconnect.
-    spawn_env_probe(&app, &signals);
+    // Initial environment probe, account profile refresh & startup auto-reconnect scheduling.
+    spawn_env_probe(&app, int_tx.clone());
     if let Some(acc) = app.account() {
         spawn_profile_fetch(acc, int_tx.clone(), signals.clone());
     }
-    if app.config().auto_connect
-        && app.account().is_some()
-        && app.config().saved_devices.iter().any(|d| d.auto_connect)
-    {
-        spawn_startup_discovery(&app, int_tx.clone());
-    }
+    sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
 
     let mut emit = async |app: &AppState| {
         let snapshot = build_snapshot(app);
@@ -398,11 +465,50 @@ pub async fn run_actor(
     };
 
     loop {
+        let next_reconnect = if reconnect_task.is_none() && manual_scan_task.is_none() {
+            scheduler.next_deadline()
+        } else {
+            None
+        };
         tokio::select! {
+            _ = async {
+                match next_reconnect {
+                    Some(deadline) => tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                if let Some(round) = scheduler.take_due_round(app.config(), Instant::now()) {
+                    if let Ok((account, opts, wifi_adapter_id, sink)) = app.prepare_connect() {
+                        let states = scheduler.states();
+                        if states != last_reconnect_states {
+                            last_reconnect_states = states.clone();
+                            let _ = signals.try_send(AppSignal::ReconnectStates(states));
+                        }
+                        reconnect_gen = reconnect_gen.wrapping_add(1);
+                        let generation = reconnect_gen;
+                        let job = ReconnectRoundJob {
+                            generation,
+                            round,
+                            account,
+                            opts,
+                            wifi_adapter_id,
+                            cfg: app.config().clone(),
+                            ble_filter: app.ble_filter(),
+                            sink,
+                            tx: int_tx.clone(),
+                        };
+                        reconnect_task = Some(tokio::spawn(run_reconnect_round(job)));
+                    } else {
+                        scheduler.cancel_in_flight(Instant::now());
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
+                    }
+                }
+            }
             Some(internal) = int_rx.recv() => {
                 match internal {
                     InternalEvent::QrFinished(Ok((creds, device_type))) => {
                         qr_task = None;
+                        cancel_reconnect_round(&mut reconnect_task, &mut reconnect_gen, &mut scheduler);
                         match app.finish_login(creds, device_type).await {
                             Ok(()) => {
                                 let acc = app.account();
@@ -411,6 +517,7 @@ pub async fn run_actor(
                                     .and_then(|a| a.nickname.clone())
                                     .or_else(|| acc.as_ref().map(|a| a.user_id.clone()))
                                     .unwrap_or_default();
+                                sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                                 emit(&app).await;
                                 if let Some(acc) = acc {
                                     spawn_profile_fetch(acc, int_tx.clone(), signals.clone());
@@ -418,6 +525,7 @@ pub async fn run_actor(
                                 let _ = signals.try_send(AppSignal::QrCompleted { account: name });
                             }
                             Err(err) => {
+                                sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                                 let _ = signals.try_send(AppSignal::QrError(format!("{err:#}")));
                             }
                         }
@@ -426,6 +534,11 @@ pub async fn run_actor(
                         qr_task = None;
                         let _ = signals.try_send(AppSignal::QrError(format!("{err:#}")));
                     }
+                    InternalEvent::Environment(env) => {
+                        scheduler.set_bluetooth_available(env.bluetooth);
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
+                        let _ = signals.try_send(AppSignal::Environment(env));
+                    }
                     InternalEvent::ProfileLoaded { user_id, profile } => {
                         app.set_account_profile(&user_id, profile.nickname, profile.avatar_path);
                         emit(&app).await;
@@ -433,32 +546,111 @@ pub async fn run_actor(
                             let _ = signals.try_send(AppSignal::AccountAvatar { user_id, bytes });
                         }
                     }
-                    InternalEvent::AutoReconnectReady { lan, ble } => {
-                        let targets: Vec<SavedDevice> = app
-                            .config()
-                            .saved_devices
-                            .iter()
-                            .filter(|d| d.auto_connect)
-                            .cloned()
-                            .collect();
-                        for saved in targets {
-                            if let Some(peer) = match_saved_peer(&saved, &lan, &ble, app.config()) {
-                                let _ = signals.try_send(AppSignal::Connecting(Some(saved.name.clone())));
-                                match app.connect(peer).await {
-                                    Ok(_) => {
-                                        let _ = signals.try_send(AppSignal::Connecting(None));
-                                        emit(&app).await;
-                                    }
-                                    Err(err) => {
-                                        let _ = signals.try_send(AppSignal::Connecting(None));
-                                        let msg = app.config().language.format(
-                                            "app.toast.reconnectFailed",
-                                            &[("error", &err.to_string())],
-                                        );
-                                        let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, msg));
-                                    }
+                    InternalEvent::ManualScanFinished { lan, ble, warning } => {
+                        manual_scan_task = None;
+                        let _ = signals.try_send(AppSignal::ScanFinished { lan, ble, warning });
+                    }
+                    InternalEvent::ReconnectRoundFinished {
+                        generation,
+                        used_ble,
+                        wifi_adapter_id,
+                        outcomes,
+                    } => {
+                        if generation != reconnect_gen {
+                            for outcome in outcomes {
+                                if let ReconnectOutcome::Connected { session, .. } = outcome {
+                                    let _ = session.close().await;
                                 }
                             }
+                            continue;
+                        }
+                        reconnect_task = None;
+                        let mut summary_outcomes = Vec::with_capacity(outcomes.len());
+                        let mut any_connected = false;
+                        for outcome in outcomes {
+                            match outcome {
+                                ReconnectOutcome::Connected {
+                                    saved,
+                                    ble_address,
+                                    session,
+                                } => {
+                                    if app.account().is_none() || !app.config().auto_connect {
+                                        let _ = session.close().await;
+                                        continue;
+                                    }
+                                    match app.adopt_session(session, wifi_adapter_id.clone()).await {
+                                        Ok(session_id) => {
+                                            let display_name = app
+                                                .connection(&session_id)
+                                                .map(|c| device_display_name(&c.summary()))
+                                                .unwrap_or_else(|_| saved.name.clone());
+                                            remember_connected_device(
+                                                &mut app,
+                                                &session_id,
+                                                ble_address,
+                                                saved.device_type,
+                                                saved.name.clone(),
+                                            )
+                                            .await;
+                                            summary_outcomes
+                                                .push((saved.id, AttemptOutcome::Connected));
+                                            any_connected = true;
+                                            let msg = app.config().language.format(
+                                                "app.toast.autoReconnected",
+                                                &[("name", &display_name)],
+                                            );
+                                            let _ = signals
+                                                .try_send(AppSignal::Toast(ToastKind::Success, msg));
+                                        }
+                                        Err(err) => {
+                                            if err.to_string().contains("already connected") {
+                                                summary_outcomes
+                                                    .push((saved.id, AttemptOutcome::Connected));
+                                            } else {
+                                                tracing::debug!(
+                                                    device = %saved.name,
+                                                    "auto-reconnect adopt failed: {err:#}"
+                                                );
+                                                summary_outcomes.push((
+                                                    saved.id,
+                                                    AttemptOutcome::TransientFailure,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                ReconnectOutcome::AuthRejected { saved, error } => {
+                                    tracing::warn!(
+                                        device = %saved.name,
+                                        "auto-reconnect auth rejected: {error}"
+                                    );
+                                    summary_outcomes
+                                        .push((saved.id, AttemptOutcome::AuthRejected));
+                                    let msg = app.config().language.format(
+                                        "app.toast.autoReconnectAuthFailed",
+                                        &[("name", &saved.name)],
+                                    );
+                                    let _ = signals
+                                        .try_send(AppSignal::Toast(ToastKind::Warning, msg));
+                                }
+                                ReconnectOutcome::NotFound(saved) => {
+                                    summary_outcomes.push((saved.id, AttemptOutcome::NotFound));
+                                }
+                                ReconnectOutcome::TransientFailure(saved) => {
+                                    summary_outcomes
+                                        .push((saved.id, AttemptOutcome::TransientFailure));
+                                }
+                            }
+                        }
+                        scheduler.finish_round(
+                            &summary_outcomes,
+                            used_ble,
+                            app.config().lan_adapter_id.is_some(),
+                            Instant::now(),
+                        );
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
+                        if any_connected {
+                            emit(&app).await;
                         }
                     }
                     InternalEvent::UpgradeFinished(res) => {
@@ -476,15 +668,55 @@ pub async fn run_actor(
                         if let Some(t) = qr_task.take() {
                             t.abort();
                         }
+                        if let Some(t) = manual_scan_task.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = reconnect_task.take() {
+                            t.abort();
+                        }
                         break;
                     }
                     UiCommand::SaveConfig(next) => {
+                        let prev = app.config().clone();
+                        let affects_reconnect = prev.auto_connect != next.auto_connect
+                            || prev.lan_adapter_id != next.lan_adapter_id
+                            || prev.wifi_adapter_id != next.wifi_adapter_id
+                            || prev.saved_devices != next.saved_devices;
+                        if affects_reconnect {
+                            cancel_reconnect_round(
+                                &mut reconnect_task,
+                                &mut reconnect_gen,
+                                &mut scheduler,
+                            );
+                        }
                         match app.settings(*next).await {
                             Ok(()) => {
+                                for saved in &app.config().saved_devices {
+                                    let newly_enabled = saved.auto_connect
+                                        && !prev
+                                            .saved_devices
+                                            .iter()
+                                            .any(|old| old.id == saved.id && old.auto_connect);
+                                    if newly_enabled {
+                                        scheduler.unsuppress_device(&saved.id);
+                                    }
+                                }
+                                sync_reconnect(
+                                    &mut scheduler,
+                                    &app,
+                                    &mut last_reconnect_states,
+                                    &signals,
+                                );
                                 emit(&app).await;
-                                spawn_env_probe(&app, &signals);
+                                spawn_env_probe(&app, int_tx.clone());
                             }
                             Err(err) => {
+                                sync_reconnect(
+                                    &mut scheduler,
+                                    &app,
+                                    &mut last_reconnect_states,
+                                    &signals,
+                                );
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                                 emit(&app).await;
                             }
@@ -492,7 +724,7 @@ pub async fn run_actor(
                     }
                     UiCommand::SetAutostart(enabled) => {
                         match config::autostart(Some(enabled)).await {
-                            Ok(_) => spawn_env_probe(&app, &signals),
+                            Ok(_) => spawn_env_probe(&app, int_tx.clone()),
                             Err(err) => {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                             }
@@ -513,16 +745,16 @@ pub async fn run_actor(
                                     };
                                     let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, msg));
                                 }
-                                spawn_env_probe(&app, &signals);
+                                spawn_env_probe(&app, int_tx.clone());
                             }
                             Err(err) => {
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
-                                spawn_env_probe(&app, &signals);
+                                spawn_env_probe(&app, int_tx.clone());
                             }
                         }
                     }
                     UiCommand::RefreshEnvironment => {
-                        spawn_env_probe(&app, &signals);
+                        spawn_env_probe(&app, int_tx.clone());
                     }
                     UiCommand::StartQrLogin { region, device_type } => {
                         if let Some(t) = qr_task.take() {
@@ -573,19 +805,45 @@ pub async fn run_actor(
                         }
                     }
                     UiCommand::RemoveAccount => {
+                        cancel_reconnect_round(
+                            &mut reconnect_task,
+                            &mut reconnect_gen,
+                            &mut scheduler,
+                        );
                         match app.remove_account().await {
                             Ok(()) => {
+                                sync_reconnect(
+                                    &mut scheduler,
+                                    &app,
+                                    &mut last_reconnect_states,
+                                    &signals,
+                                );
                                 emit(&app).await;
                                 let msg = app.config().language.text("app.toast.accountRemoved").to_owned();
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
                             }
                             Err(err) => {
+                                sync_reconnect(
+                                    &mut scheduler,
+                                    &app,
+                                    &mut last_reconnect_states,
+                                    &signals,
+                                );
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                             }
                         }
                     }
                     UiCommand::ScanDevices => {
-                        spawn_scan(&app, &signals);
+                        cancel_reconnect_round(
+                            &mut reconnect_task,
+                            &mut reconnect_gen,
+                            &mut scheduler,
+                        );
+                        if let Some(t) = manual_scan_task.take() {
+                            t.abort();
+                        }
+                        manual_scan_task = Some(spawn_scan(&app, int_tx.clone()));
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                     }
                     UiCommand::CancelConnect => {
                         connect_cancel.notify_waiters();
@@ -596,6 +854,17 @@ pub async fn run_actor(
                         device_type,
                         name,
                     } => {
+                        cancel_reconnect_round(
+                            &mut reconnect_task,
+                            &mut reconnect_gen,
+                            &mut scheduler,
+                        );
+                        scheduler.unsuppress_matching_peer(
+                            &app.config().saved_devices,
+                            None,
+                            ble_address.as_deref(),
+                            Some(&name),
+                        );
                         let _ = signals.try_send(AppSignal::Connecting(Some(name.clone())));
                         let res = tokio::select! {
                             r = app.connect(peer) => Some(r),
@@ -604,14 +873,26 @@ pub async fn run_actor(
                         let _ = signals.try_send(AppSignal::Connecting(None));
                         match res {
                             Some(Ok(session_id)) => {
+                                if let Ok(conn) = app.connection(&session_id) {
+                                    let s = conn.summary();
+                                    scheduler.unsuppress_matching_peer(
+                                        &app.config().saved_devices,
+                                        Some(&s.device_id),
+                                        s.ble_address.as_deref(),
+                                        Some(&device_display_name(&s)),
+                                    );
+                                }
                                 remember_connected_device(&mut app, &session_id, ble_address, device_type, name).await;
+                                sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                                 emit(&app).await;
                             }
                             Some(Err(err)) => {
+                                sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                                 emit(&app).await;
                             }
                             None => {
+                                sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                                 let msg = app.config().language.text("app.toast.connectCancelled").to_owned();
                                 let _ = signals.try_send(AppSignal::Toast(ToastKind::Info, msg));
                                 emit(&app).await;
@@ -619,11 +900,29 @@ pub async fn run_actor(
                         }
                     }
                     UiCommand::ReconnectSaved(saved) => {
+                        cancel_reconnect_round(
+                            &mut reconnect_task,
+                            &mut reconnect_gen,
+                            &mut scheduler,
+                        );
+                        scheduler.unsuppress_device(&saved.id);
                         let _ = signals.try_send(AppSignal::Connecting(Some(saved.name.clone())));
                         let (lan, ble) = run_discovery_once(&app).await;
-                        if let Some(peer) = match_saved_peer(&saved, &lan, &ble, app.config()) {
+                        if let Some((peer, ble_addr)) =
+                            match_saved_peer(&saved, &lan, &ble, app.config())
+                        {
                             match app.connect(peer).await {
-                                Ok(_) => emit(&app).await,
+                                Ok(session_id) => {
+                                    remember_connected_device(
+                                        &mut app,
+                                        &session_id,
+                                        ble_addr,
+                                        saved.device_type,
+                                        saved.name.clone(),
+                                    )
+                                    .await;
+                                    emit(&app).await;
+                                }
                                 Err(err) => {
                                     let msg = app.config().language.format(
                                         "app.toast.reconnectFailed",
@@ -640,6 +939,32 @@ pub async fn run_actor(
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, msg));
                         }
                         let _ = signals.try_send(AppSignal::Connecting(None));
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
+                    }
+                    UiCommand::PauseAutoReconnect(device_id) => {
+                        if scheduler.is_attempting(&device_id) {
+                            cancel_reconnect_round(
+                                &mut reconnect_task,
+                                &mut reconnect_gen,
+                                &mut scheduler,
+                            );
+                        }
+                        scheduler.suppress_device(&device_id);
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
+                    }
+                    UiCommand::RetryAutoReconnect(device_id) => {
+                        cancel_reconnect_round(
+                            &mut reconnect_task,
+                            &mut reconnect_gen,
+                            &mut scheduler,
+                        );
+                        scheduler.retry_now(
+                            &device_id,
+                            app.config(),
+                            app.account().is_some(),
+                            Instant::now(),
+                        );
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                     }
                     UiCommand::SetRinging { session_id, enabled } => {
                         if let Err(err) = app.set_ringing(&session_id, enabled).await {
@@ -663,9 +988,13 @@ pub async fn run_actor(
                         }
                     },
                     UiCommand::Disconnect(session_id) => {
+                        if let Ok(conn) = app.connection(&session_id) {
+                            scheduler.suppress_session(&conn.summary(), app.config());
+                        }
                         if let Err(err) = app.disconnect(&session_id).await {
                             let _ = signals.try_send(AppSignal::Toast(ToastKind::Error, format!("{err:#}")));
                         }
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                         emit(&app).await;
                     }
                     UiCommand::FetchApps(session_id) => {
@@ -968,7 +1297,7 @@ pub async fn run_actor(
                 // Capture UI-relevant observations before AppState::handle consumes the event.
                 let mut auto_mirror: Option<(String, bool)> = None;
                 let mut call_session: Option<String> = None;
-                let mut disconnected_name: Option<String> = None;
+                let mut disconnected_session: Option<(String, SessionSummary)> = None;
                 let mut transfer_done = false;
                 match &event {
                     Event::Core(Ok(CoreEvent::ClipboardReceived { session_id, content })) => {
@@ -1019,11 +1348,27 @@ pub async fn run_actor(
                     Event::Core(Ok(CoreEvent::CallUpdated { session_id, .. })) => {
                         call_session = Some(session_id.clone());
                     }
+                    Event::Core(Ok(CoreEvent::SessionUpdated(summary)))
+                        if summary.state == SessionState::Disconnected =>
+                    {
+                        disconnected_session = app
+                            .connection(&summary.session_id)
+                            .ok()
+                            .filter(|c| c.is_connected())
+                            .map(|c| {
+                                let sum = c.summary();
+                                (device_display_name(&sum), sum)
+                            });
+                    }
                     Event::Core(Ok(CoreEvent::Disconnected { session_id, .. })) => {
-                        disconnected_name = app
+                        disconnected_session = app
                             .connection(session_id)
                             .ok()
-                            .map(|c| device_display_name(&c.summary()));
+                            .filter(|c| c.is_connected())
+                            .map(|c| {
+                                let sum = c.summary();
+                                (device_display_name(&sum), sum)
+                            });
                     }
                     Event::Core(Ok(CoreEvent::TransferUpdated { event: TransferEvent::Complete(_), .. })) => {
                         transfer_done = true;
@@ -1036,6 +1381,15 @@ pub async fn run_actor(
                         let _ = signals.try_send(AppSignal::OpenMainWindow);
                     }
                     Ok(Some(Lifecycle::Quit)) => {
+                        if let Some(t) = qr_task.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = manual_scan_task.take() {
+                            t.abort();
+                        }
+                        if let Some(t) = reconnect_task.take() {
+                            t.abort();
+                        }
                         let _ = signals.try_send(AppSignal::Quit);
                         break;
                     }
@@ -1072,10 +1426,18 @@ pub async fn run_actor(
                         }
                     }
                     Ok(Some(Lifecycle::Disconnect(session_id))) => {
+                        if let Ok(conn) = app.connection(&session_id) {
+                            scheduler.suppress_session(&conn.summary(), app.config());
+                        }
                         let _ = app.disconnect(&session_id).await;
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                     }
                     Ok(Some(Lifecycle::DisconnectAll)) => {
+                        for summary in app.connected_summaries() {
+                            scheduler.suppress_session(&summary, app.config());
+                        }
                         app.disconnect_all_sessions().await;
+                        sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -1100,12 +1462,21 @@ pub async fn run_actor(
                     });
                 }
 
-                if let Some(name) = disconnected_name {
-                    let msg = app
-                        .config()
-                        .language
-                        .format("app.disconnectedPrompt", &[("name", &name)]);
+                if let Some((name, summary)) = disconnected_session {
+                    let will_reconnect = scheduler.on_unexpected_disconnect(
+                        &summary,
+                        app.config(),
+                        app.account().is_some(),
+                        Instant::now(),
+                    );
+                    let key = if will_reconnect {
+                        "app.toast.disconnectedReconnecting"
+                    } else {
+                        "app.disconnectedPrompt"
+                    };
+                    let msg = app.config().language.format(key, &[("name", &name)]);
                     let _ = signals.try_send(AppSignal::Toast(ToastKind::Warning, msg));
+                    sync_reconnect(&mut scheduler, &app, &mut last_reconnect_states, &signals);
                 }
 
                 if transfer_done {
@@ -1197,7 +1568,7 @@ async fn remember_connected_device(
         } else {
             device_type
         },
-        auto_connect: false,
+        auto_connect: true,
     });
     let _ = app.settings(next).await;
 }
@@ -1235,16 +1606,15 @@ fn spawn_profile_fetch(
     });
 }
 
-fn spawn_env_probe(app: &AppState, signals: &async_channel::Sender<AppSignal>) {
+fn spawn_env_probe(app: &AppState, tx: mpsc::UnboundedSender<InternalEvent>) {
     let lan_id = app.config().lan_adapter_id.clone();
     let wifi_id = app.config().wifi_adapter_id.clone();
     let tray = app.tray_available();
     let notifications = app.notifications_available();
-    let sig = signals.clone();
     tokio::spawn(async move {
         match probe_environment(lan_id, wifi_id, tray, notifications).await {
             Ok(env) => {
-                let _ = sig.try_send(AppSignal::Environment(Box::new(env)));
+                let _ = tx.send(InternalEvent::Environment(Box::new(env)));
             }
             Err(err) => tracing::warn!("environment probe failed: {err:#}"),
         }
@@ -1270,10 +1640,9 @@ async fn discover_all(
     tokio::join!(lan_fut, ble_fut)
 }
 
-fn spawn_scan(app: &AppState, signals: &async_channel::Sender<AppSignal>) {
+fn spawn_scan(app: &AppState, tx: mpsc::UnboundedSender<InternalEvent>) -> JoinHandle<()> {
     let lan_id = app.config().lan_adapter_id.clone();
     let ble_filter = app.ble_filter();
-    let sig = signals.clone();
     tokio::spawn(async move {
         let (lan_res, ble_res) = discover_all(lan_id, ble_filter).await;
         let mut warnings = Vec::new();
@@ -1286,45 +1655,151 @@ fn spawn_scan(app: &AppState, signals: &async_channel::Sender<AppSignal>) {
             Vec::new()
         });
         let warning = (!warnings.is_empty()).then(|| warnings.join(" · "));
-        let _ = sig.try_send(AppSignal::ScanFinished { lan, ble, warning });
-    });
+        let _ = tx.send(InternalEvent::ManualScanFinished { lan, ble, warning });
+    })
 }
 
-fn spawn_startup_discovery(app: &AppState, tx: mpsc::UnboundedSender<InternalEvent>) {
-    let lan_id = app.config().lan_adapter_id.clone();
-    let ble_filter = app.ble_filter();
-    tokio::spawn(async move {
-        let (lan, ble) = discover_all(lan_id, ble_filter).await;
-        let _ = tx.send(InternalEvent::AutoReconnectReady {
-            lan: lan.unwrap_or_default(),
-            ble: ble.unwrap_or_default(),
-        });
+struct ReconnectRoundJob {
+    generation: u64,
+    round: DueRound,
+    account: Account,
+    opts: ConnectOptions,
+    wifi_adapter_id: Option<String>,
+    cfg: Config,
+    ble_filter: Option<[u8; 2]>,
+    sink: broadcast::Sender<CoreEvent>,
+    tx: mpsc::UnboundedSender<InternalEvent>,
+}
+
+async fn run_reconnect_round(job: ReconnectRoundJob) {
+    let ReconnectRoundJob {
+        generation,
+        round,
+        account,
+        opts,
+        wifi_adapter_id,
+        cfg,
+        ble_filter,
+        sink,
+        tx,
+    } = job;
+    let mut used_ble = false;
+    let mut lan = Vec::new();
+    let mut outcomes = Vec::with_capacity(round.targets.len());
+    let mut remaining = Vec::new();
+    let mut lan_failed = HashSet::new();
+
+    // Stage 1: Lightweight LAN mDNS probe; skip BLE completely if every due device reconnects on LAN.
+    if let Some(lan_id) = cfg.lan_adapter_id.as_deref() {
+        match discovery::discover_lan(lan_id, RECONNECT_LAN_SCAN, ble_filter).await {
+            Ok(found) => lan = found,
+            Err(err) => tracing::debug!("auto-reconnect LAN discovery failed: {err:#}"),
+        }
+        for saved in round.targets {
+            if let Some(ep) = match_saved_lan(&saved, &lan, None, &cfg).cloned() {
+                tracing::debug!(device = %saved.name, "auto-reconnect trying LAN endpoint");
+                match connect_peer(account.clone(), opts.clone(), Peer::Lan(ep), sink.clone()).await
+                {
+                    Ok(session) => outcomes.push(ReconnectOutcome::Connected {
+                        saved,
+                        ble_address: None,
+                        session,
+                    }),
+                    Err(err) if is_auth_rejection(&err) => {
+                        outcomes.push(ReconnectOutcome::AuthRejected {
+                            saved,
+                            error: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(device = %saved.name, "auto-reconnect LAN failed: {err:#}");
+                        lan_failed.insert(saved.id.clone());
+                        if round.allow_ble && ble_filter.is_some() {
+                            remaining.push(saved);
+                        } else {
+                            outcomes.push(ReconnectOutcome::TransientFailure(saved));
+                        }
+                    }
+                }
+            } else {
+                remaining.push(saved);
+            }
+        }
+    } else {
+        remaining = round.targets;
+    }
+
+    // Stage 2: On-demand BLE scan for targets not reached via LAN (hotspot, Direct, rotated MAC, BLE-only).
+    if !remaining.is_empty()
+        && round.allow_ble
+        && let Some(filter) = ble_filter
+    {
+        used_ble = true;
+        let ble = match discovery::scan_ble(RECONNECT_BLE_SCAN, filter).await {
+            Ok(found) => found,
+            Err(err) => {
+                tracing::debug!("auto-reconnect BLE scan failed: {err:#}");
+                Vec::new()
+            }
+        };
+        for saved in remaining {
+            if let Some(dev) = match_saved_ble(&saved, &ble).cloned() {
+                let ep = (!lan_failed.contains(&saved.id))
+                    .then(|| match_saved_lan(&saved, &lan, Some(&dev), &cfg).cloned())
+                    .flatten();
+                let ble_address = Some(dev.address.clone());
+                let Some(peer) = Peer::nearby(ep.as_ref(), Some(&dev)) else {
+                    outcomes.push(ReconnectOutcome::NotFound(saved));
+                    continue;
+                };
+                tracing::debug!(device = %saved.name, "auto-reconnect trying BLE/nearby route");
+                match connect_peer(account.clone(), opts.clone(), peer, sink.clone()).await {
+                    Ok(session) => outcomes.push(ReconnectOutcome::Connected {
+                        saved,
+                        ble_address,
+                        session,
+                    }),
+                    Err(err) if is_auth_rejection(&err) => {
+                        outcomes.push(ReconnectOutcome::AuthRejected {
+                            saved,
+                            error: format!("{err:#}"),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            device = %saved.name,
+                            "auto-reconnect BLE/nearby failed: {err:#}"
+                        );
+                        outcomes.push(ReconnectOutcome::TransientFailure(saved));
+                    }
+                }
+            } else if lan_failed.contains(&saved.id) {
+                outcomes.push(ReconnectOutcome::TransientFailure(saved));
+            } else {
+                outcomes.push(ReconnectOutcome::NotFound(saved));
+            }
+        }
+    } else {
+        for saved in remaining {
+            if lan_failed.contains(&saved.id) {
+                outcomes.push(ReconnectOutcome::TransientFailure(saved));
+            } else {
+                outcomes.push(ReconnectOutcome::NotFound(saved));
+            }
+        }
+    }
+
+    let _ = tx.send(InternalEvent::ReconnectRoundFinished {
+        generation,
+        used_ble,
+        wifi_adapter_id,
+        outcomes,
     });
 }
 
 async fn run_discovery_once(app: &AppState) -> (Vec<LanEndpoint>, Vec<BleDevice>) {
     let (lan, ble) = discover_all(app.config().lan_adapter_id.clone(), app.ble_filter()).await;
     (lan.unwrap_or_default(), ble.unwrap_or_default())
-}
-
-fn match_saved_peer(
-    saved: &SavedDevice,
-    lan: &[LanEndpoint],
-    ble: &[BleDevice],
-    cfg: &Config,
-) -> Option<Peer> {
-    let dev = saved
-        .ble_address
-        .as_ref()
-        .and_then(|addr| ble.iter().find(|b| addr.eq_ignore_ascii_case(&b.address)))
-        .or_else(|| {
-            ble.iter()
-                .find(|b| b.name.eq_ignore_ascii_case(&saved.name))
-        });
-    let ep = lan
-        .iter()
-        .find(|ep| cfg.lan_adapter_id.is_some() && ep.name.eq_ignore_ascii_case(&saved.name));
-    Peer::nearby(ep, dev)
 }
 
 /// Decode a `data:image/...;base64,...` URL into raw bytes.
@@ -1430,21 +1905,21 @@ mod tests {
         };
         assert!(matches!(
             route(&cfg, &[]),
-            Some(Peer::Nearby { lan: None, .. })
+            Some((Peer::Nearby { lan: None, .. }, _))
         ));
         assert!(matches!(
             route(&cfg, std::slice::from_ref(&lan)),
-            Some(Peer::Nearby { lan: None, .. })
+            Some((Peer::Nearby { lan: None, .. }, _))
         ));
         lan.name = saved.name.clone();
         assert!(matches!(
             route(&cfg, std::slice::from_ref(&lan)),
-            Some(Peer::Nearby { lan: Some(_), .. })
+            Some((Peer::Nearby { lan: Some(_), .. }, _))
         ));
         cfg.lan_adapter_id = None;
         assert!(matches!(
             route(&cfg, &[lan]),
-            Some(Peer::Nearby { lan: None, .. })
+            Some((Peer::Nearby { lan: None, .. }, _))
         ));
     }
 
