@@ -24,6 +24,7 @@ use crate::{
     sys::window as sys_window,
 };
 use anyhow::{Context as _, Result};
+use futures_util::{StreamExt as _, stream};
 use gpui::{
     AnyWindowHandle, App, AppContext as _, AssetSource, Bounds, Entity, QuitMode, SharedString,
     WindowBounds, px, size,
@@ -70,6 +71,33 @@ struct WindowRegistry {
     opening_viewers: HashSet<String>,
 }
 
+/// Wait on the Windows main thread while the actor and native tray run independently.
+/// Keep only the latest value of each replaceable signal, in last-arrival order.
+/// Everything else, including new signal types, goes through the normal UI loop.
+fn wait_for_ui(signals: impl IntoIterator<Item = AppSignal>) -> Option<Vec<AppSignal>> {
+    let mut pending = Vec::new();
+    for signal in signals {
+        match signal {
+            AppSignal::Quit => return None,
+            // There cannot be a call window to close before GPUI starts.
+            AppSignal::CallUpdated { call: None, .. } => continue,
+            AppSignal::Snapshot(_)
+            | AppSignal::Environment(_)
+            | AppSignal::Connecting(_)
+            | AppSignal::AccountAvatar { .. } => {
+                let kind = std::mem::discriminant(&signal);
+                pending.retain(|old| std::mem::discriminant(old) != kind);
+                pending.push(signal);
+            }
+            _ => {
+                pending.push(signal);
+                return Some(pending);
+            }
+        }
+    }
+    None
+}
+
 /// Start the Tokio runtime, acquire the single-instance lock, and run the GPUI event loop.
 pub fn run(start_in_background: bool) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -82,6 +110,7 @@ pub fn run(start_in_background: bool) -> Result<()> {
         return Ok(());
     };
 
+    let defer_ui = cfg!(target_os = "windows") && start_in_background && app_state.tray_available();
     let initial_snapshot = build_snapshot(&app_state);
     let initial_theme = initial_snapshot.config.theme;
     let log_reader = app_state.log_reader();
@@ -90,6 +119,18 @@ pub fn run(start_in_background: bool) -> Result<()> {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<UiCommand>();
     let (sig_tx, sig_rx) = async_channel::unbounded::<AppSignal>();
     let actor_join = runtime.spawn(run_actor(app_state, cmd_rx, cmd_tx.clone(), sig_tx));
+
+    let pending = if defer_ui {
+        let signals = std::iter::from_fn(|| sig_rx.recv_blocking().ok());
+        let Some(pending) = wait_for_ui(signals) else {
+            let _ = cmd_tx.send(UiCommand::Shutdown);
+            let _ = runtime.block_on(actor_join);
+            return Ok(());
+        };
+        pending
+    } else {
+        Vec::new()
+    };
 
     let cmd_tx_quit = cmd_tx.clone();
     gpui_platform::application()
@@ -116,7 +157,9 @@ pub fn run(start_in_background: bool) -> Result<()> {
             let store_loop = store.clone();
             let reg_loop = registry.clone();
             cx.spawn(async move |cx| {
-                while let Ok(signal) = sig_rx.recv().await {
+                let signals = stream::iter(pending).chain(sig_rx);
+                let mut signals = std::pin::pin!(signals);
+                while let Some(signal) = signals.next().await {
                     match signal {
                         AppSignal::OpenMainWindow => {
                             cx.update(|cx| open_or_focus_main(&store_loop, &reg_loop, cx));
@@ -348,4 +391,56 @@ fn sync_call_window(
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppSignal, wait_for_ui};
+    use crate::actor::ToastKind;
+
+    #[test]
+    fn tray_start_replays_latest_state_and_stops_at_first_wakeup() {
+        let mut signals = [
+            AppSignal::Connecting(Some("old".into())),
+            AppSignal::AccountAvatar {
+                user_id: "user".into(),
+                bytes: vec![1],
+            },
+            AppSignal::Connecting(None),
+            AppSignal::OpenMainWindow,
+            AppSignal::Quit,
+        ]
+        .into_iter();
+
+        let pending = wait_for_ui(&mut signals).unwrap();
+        assert!(matches!(
+            pending.as_slice(),
+            [
+                AppSignal::AccountAvatar { .. },
+                AppSignal::Connecting(None),
+                AppSignal::OpenMainWindow
+            ]
+        ));
+        assert!(matches!(signals.next(), Some(AppSignal::Quit)));
+    }
+
+    #[test]
+    fn tray_start_preserves_a_notification_before_the_first_window() {
+        let pending = wait_for_ui([AppSignal::Toast(ToastKind::Error, "error".into())]).unwrap();
+        assert!(matches!(
+            pending.as_slice(),
+            [AppSignal::Toast(ToastKind::Error, message)] if message == "error"
+        ));
+    }
+
+    #[test]
+    fn tray_start_skips_ui_on_quit_or_channel_close() {
+        let ended_call = AppSignal::CallUpdated {
+            session_id: String::new(),
+            device_name: String::new(),
+            call: None,
+        };
+        assert!(wait_for_ui([ended_call, AppSignal::Quit]).is_none());
+        assert!(wait_for_ui([AppSignal::Connecting(None)]).is_none());
+    }
 }
