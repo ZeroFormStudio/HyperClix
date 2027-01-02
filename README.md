@@ -23,19 +23,19 @@ HyperClix v2 is rewritten from scratch in **Rust** as a single-process native de
 
 | Feature | What you can do | Linux | Windows 10/11 |
 | :--- | :--- | :---: | :---: |
-| **Device discovery & auth** | Scan a QR code to sign in with the same Xiaomi account (CN / Global / EEA / RU / IN / US). Discover devices over LAN (mDNS), pairing-free BLE (with extended advertisements on supported Windows adapters), or mobile hotspot gateways. Supports deterministic device identity seeds for dual-boot / reinstall reuse and background auto-reconnect after disconnect. | ✅ | ✅ |
-| **Concurrent Wi-Fi Direct** | Upgrade BLE sessions to a direct link without dropping your existing Wi-Fi connection (sandboxed `hyperclix-p2pd` GC on Linux, including single-managed radios via `__p2pcl`; native WinRT Autonomous GO on Windows for WDI and WiFiCx drivers). | ✅ | ✅ |
-| **Screen mirroring & app windows** | Control your phone with mouse, keyboard, and CJK IME, negotiate up to 60 fps video and lossless 48 kHz LPCM / AAC audio, normalize or reverse scroll direction, drag files into the mirrored screen, open standalone app windows alongside the main screen, and remember per-app window sizes. | ✅ | ✅ |
-| **MiShare file transfer** | Drag files into HyperClix to send them to your phone, or send files from the phone's share menu. Track live transfer progress and speed in desktop notifications, open received files or their folder directly, and send from the Windows Explorer context menu (modern & classic). | ✅ | ✅ |
-| **Cross-device clipboard** | Sync text, HTML, images, and files in both directions. Toggle sync per device, send text manually, or copy and resend items from session history. | ✅ *(Wayland auto; X11 manual)* | ✅ |
-| **App Relay** | Continue using a phone app in a standalone window, open a phone web page in your desktop browser, or pick up a document in a local office app. | ✅ | ✅ |
-| **Audio Handoff** | Stream phone media audio to your computer over LAN (RTSP / MPEG-TS with clock sync & latency reporting). Displays track metadata and cover art, supports playback control and 5% volume steps, and integrates with system media controls (MPRIS / SMTC). | ✅ | ✅ |
-| **Phone camera & virtual webcam** | Preview front or rear cameras wirelessly with 90° rotation and horizontal mirroring, and register dual on-demand virtual cameras (front & rear) that stream from the phone only when opened by an app. | ✅ *(PipeWire `Video/Source` + optional `v4l2loopback` `YUYV`)* | ✅ *(Preview + Win11 `MFCreateVirtualCamera`\*)* |
-| **Cross-device calling** | Answer or decline incoming calls over LAN with desktop notifications, mute mic, hold/resume, or switch back to the phone using default communications audio devices (PipeWire on Linux; WASAPI on Windows). Enable Call Relay on the phone first. | ✅ | ✅ |
-| **Phone status & find device** | Monitor phone battery level and toggle ringing the phone from the desktop interface. | ✅ | ✅ |
-| **Desktop integration** | Keep sessions alive in the system tray when closing the main window, launch minimized (`--background`) at login (deferred GPUI startup on Windows idle tray), switch light/dark themes and English/Chinese UI, view startup hardware/adapter capabilities, and select/copy live logs. | ✅ | ✅ |
+| **Device discovery & auth** | QR login with the same Xiaomi account (CN / Global / EEA / RU / IN / US), LAN (mDNS) or BLE discovery, device identity seed reuse, and auto-reconnect. | ✅ | ✅ |
+| **Concurrent Wi-Fi Direct** | Upgrade a BLE session to a direct link without dropping your existing Wi-Fi connection. | ✅ | ✅ |
+| **Screen mirroring & app windows** | Mouse, keyboard, and CJK IME control, up to 60 fps video, LPCM / AAC audio, standalone app windows, scroll direction toggle, and drag-and-drop file sending. | ✅ | ✅ |
+| **MiShare file transfer** | Bidirectional file transfer with live progress notifications and quick open from notifications. | ✅ | ✅ |
+| **Cross-device clipboard** | Sync text, HTML, images, and files both ways, with per-device toggles and session history. | ✅ *(Wayland auto; X11 manual)* | ✅ |
+| **App Relay** | Continue phone apps in standalone windows, or open phone web pages and documents locally. | ✅ | ✅ |
+| **Audio Handoff** | Stream phone media audio over LAN with cover art, playback control, volume adjustment, and system media controls. | ✅ | ✅ |
+| **Phone camera & virtual webcam** | Wireless front/rear preview with rotation and mirroring, plus dual on-demand virtual cameras. | ✅ | ✅ *(Win11 vcam\*)* |
+| **Cross-device calling** | Answer or decline calls over LAN with mute, hold/resume, and switch-back controls. | ✅ | ✅ |
+| **Phone status & find device** | View phone battery level and ring the phone. | ✅ | ✅ |
+| **Desktop integration** | System tray, background launch, light/dark themes, Chinese/English UI, and live logs. | ✅ | ✅ |
 
-<sub>\* On Windows 11, the `MFCreateVirtualCamera` COM source DLL (`hyperclix_vcam.dll`) is built from source and registered manually with `packaging/windows/camera.ps1`; it is not yet bundled in release `.zip` archives. Windows 10 retains camera preview without virtual camera output.</sub>
+<sub>\* On Windows 11, virtual camera support requires building and registering `hyperclix_vcam.dll` with `packaging/windows/camera.ps1` (not yet bundled in `.zip` releases).</sub>
 
 ---
 
@@ -264,30 +264,12 @@ Linux respects XDG Base Directory environment variables (`XDG_CONFIG_HOME`, `XDG
 
 ## Acknowledgements
 
-HyperClix is built with the help of contributors, researchers, packagers, testers, and the open-source ecosystem:
+Thanks to the protocol research and open-source implementations referenced by HyperClix:
 
-### Contributors & Community
-
-- **[@xiahaor](https://github.com/xiahaor)** (`qianxia-kindmita`) — Concurrent Wi-Fi Direct (`__p2pcl`) for single-managed radios ([#21](https://github.com/ZeroFormStudio/HyperClix/pull/21)), lossless 48 kHz LPCM mirror audio and stereo `f32` pipeline ([#22](https://github.com/ZeroFormStudio/HyperClix/pull/22)), mouse wheel scroll normalization ([#23](https://github.com/ZeroFormStudio/HyperClix/pull/23)), and 60 fps `wfd_video_formats` negotiation ([#24](https://github.com/ZeroFormStudio/HyperClix/pull/24)).
-- **[@TangentCH](https://github.com/TangentCH)** — Deferring GPUI initialization on idle Windows tray startup ([#32](https://github.com/ZeroFormStudio/HyperClix/pull/32)).
-- **[@goodeesh](https://github.com/goodeesh)** (Adrian Sanchez Chiner) — Global ROM / POCO F8 Ultra (HyperOS 4) interoperability testing and fixes for multi-NIC RTP/RTCP binding and clipboard publishing ([#4](https://github.com/ZeroFormStudio/HyperClix/pull/4)).
-- **[@storm-1614](https://github.com/storm-1614)** — Probing the wireless hotspot gateway when BLE advertises only a LAN port ([#7](https://github.com/ZeroFormStudio/HyperClix/pull/7)).
-- **[@SkyShadowHero](https://github.com/SkyShadowHero)** — Opt-in Wayland background blur contribution in HyperClix v1 ([#1](https://github.com/ZeroFormStudio/HyperClix/pull/1)).
-- **@MYHealer** — Open-source audio receiver protocol research and reference that helped enable phone-to-PC Audio Handoff.
-- **[@Nixie24](https://github.com/Nixie24)** — Maintaining the community Arch Linux AUR packages (`hyperclix` and `hyperclix-bin`).
-- **Testers & users** — Everyone reporting compatibility feedback, logs, and suggestions across Linux distributions, Windows 10/11, and CN / Global / EEA HyperOS devices.
-
-### Open-Source Projects
-
-- **[GPUI](https://gpui.rs)** & `gpui-platform` (Zed Industries) — GPU-accelerated native desktop UI framework.
-- **[gpui-component](https://github.com/longbridge/gpui-component)** & `gpui-kit-assets` (Longbridge) — Desktop UI components and icon kit.
-- **[Lucide Icons](https://lucide.dev)** — UI iconography.
-- **[FFmpeg](https://ffmpeg.org)** & `ffmpeg-next` — H.264 / HEVC / AAC decoding, scaling, and resampling (VA-API / D3D11VA).
+- **@MYHealer** — Open-source audio receiver protocol research and reference used for phone-to-PC Audio Handoff.
 - **[KCP](https://github.com/skywind3000/kcp)** (`skywind3000` / Lin Wei) — Fast and reliable ARQ transport protocol (vendored MIT implementation).
-- **[Tokio](https://tokio.rs)**, **Hyper**, **Reqwest**, **Prost**, and **hickory-proto** — Async runtime, HTTP, Protobuf, and mDNS networking.
-- **[RustCrypto](https://github.com/RustCrypto)**, **[rustls](https://github.com/rustls/rustls)**, and **zeroize** — Pure-Rust cryptography and TLS.
-- **Platform & desktop crates** — `pipewire`, `ksni`, `zbus`, `wl-clipboard-rs`, and `rtnetlink` / `netlink-sys` / `netlink-packet-core` (Linux); `windows-rs` (Windows); `netdev`, `auto-launch`, `open`, and `directories` (cross-platform).
-- **[nFPM](https://nfpm.goreleaser.com)** & **[git-cliff](https://git-cliff.org)** — Release packaging and changelog automation.
+
+Also thanks to our contributors [@xiahaor](https://github.com/xiahaor), [@TangentCH](https://github.com/TangentCH), [@goodeesh](https://github.com/goodeesh), [@storm-1614](https://github.com/storm-1614), [@SkyShadowHero](https://github.com/SkyShadowHero), and AUR maintainer [@Nixie24](https://github.com/Nixie24).
 
 ---
 
