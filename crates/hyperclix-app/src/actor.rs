@@ -100,8 +100,10 @@ impl SessionView {
         self.summary.state == SessionState::Upgrading
     }
 
+    /// Only Bluetooth-only sessions can upgrade to Wi-Fi Direct; LAN/hotspot sessions
+    /// already have an IP link and peers reject PC-initiated LAN-to-P2P upgrades.
     pub fn can_upgrade_p2p(&self) -> bool {
-        self.summary.link_kind != LinkKind::Direct
+        self.summary.link_kind == LinkKind::Ble
     }
 
     pub fn upgrade_p2p_disabled(&self, has_wifi: bool) -> bool {

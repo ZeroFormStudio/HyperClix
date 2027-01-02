@@ -673,12 +673,9 @@ impl DeviceCanvas {
         let label_click = label.clone();
         let ble_addr_click = ble_addr;
 
-        let ble_direct = orb.ble.clone();
         let ble_only = orb.ble.clone();
-        let label_direct = label.clone();
         let label_ble = label.clone();
 
-        let show_p2p_btn = orb.ble.is_some() && has_wifi && (orb.lan.is_some() || has_lan);
         let show_ble_btn = orb.ble.is_some() && (orb.lan.is_some() || has_lan || has_wifi);
 
         let saved_auto = orb.saved.as_ref().map(|s| (s.id.clone(), s.auto_connect));
@@ -961,46 +958,22 @@ impl DeviceCanvas {
                                 }),
                         )
                     })
-                    .when(show_p2p_btn || show_ble_btn, |col| {
+                    .when(show_ble_btn, |col| {
+                        let dev = ble_only.clone().unwrap();
+                        let name = label_ble.clone();
                         col.child(
-                            h_flex()
-                                .gap_1()
-                                .when(show_p2p_btn, |row| {
-                                    let dev = ble_direct.clone().unwrap();
-                                    let name = label_direct.clone();
-                                    row.child(
-                                        Button::new(SharedString::from(format!("orb-p2p-{idx}")))
-                                            .label("P2P")
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.store.read(cx).send(UiCommand::Connect {
-                                                    peer: Peer::BleToDirect(dev.clone()),
-                                                    ble_address: Some(dev.address.clone()),
-                                                    device_type,
-                                                    name: name.clone(),
-                                                });
-                                            })),
-                                    )
-                                })
-                                .when(show_ble_btn, |row| {
-                                    let dev = ble_only.clone().unwrap();
-                                    let name = label_ble.clone();
-                                    row.child(
-                                        Button::new(SharedString::from(format!("orb-ble-{idx}")))
-                                            .label(lang.text("common.ble").to_owned())
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.store.read(cx).send(UiCommand::Connect {
-                                                    peer: Peer::Ble(dev.clone()),
-                                                    ble_address: Some(dev.address.clone()),
-                                                    device_type,
-                                                    name: name.clone(),
-                                                });
-                                            })),
-                                    )
-                                }),
+                            Button::new(SharedString::from(format!("orb-ble-{idx}")))
+                                .label(lang.text("common.ble").to_owned())
+                                .ghost()
+                                .xsmall()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.read(cx).send(UiCommand::Connect {
+                                        peer: Peer::Ble(dev.clone()),
+                                        ble_address: Some(dev.address.clone()),
+                                        device_type,
+                                        name: name.clone(),
+                                    });
+                                })),
                         )
                     })
                     .when(saved_auto.is_some(), |col| {

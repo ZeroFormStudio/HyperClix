@@ -755,6 +755,10 @@ impl AppState {
     pub fn prepare_upgrade(&self, id: &str) -> Result<Session> {
         let conn = self.connection(id)?;
         ensure!(
+            conn.summary().link_kind == LinkKind::Ble,
+            "Wi-Fi Direct upgrade is only supported from a Bluetooth session"
+        );
+        ensure!(
             conn.wifi_adapter_id.is_some(),
             "Wi-Fi Direct requires a PC (4) identity and a selected adapter"
         );
