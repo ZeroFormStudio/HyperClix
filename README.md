@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-HyperClix is an open-source desktop client for **Linux and Windows 10/11** that works with **Xiaomi HyperConnect (Lyra)**. Control your phone from your computer, open mobile apps in separate windows, share files and clipboard content, preview the phone camera, or pick up a web page where you left off.
+HyperClix is an open-source desktop client for **Linux and Windows 10/11** that works with **Xiaomi HyperConnect (Lyra)**. Control your phone from your computer, open mobile apps in separate windows, share files and clipboard content, stream phone audio to your PC, answer calls, use the phone camera as a webcam, or pick up a web page where you left off.
 
 HyperClix v2 is rewritten from scratch in **Rust** as a single-process native desktop app. It uses **GPUI** and **gpui-component** for the interface, **Tokio** and **RustCrypto / rustls** for device transport and authentication, and **FFmpeg** for H.264 and HEVC decoding (**VA-API** on Linux, **D3D11VA** on Windows, with automatic fallback to software decoding).
 
@@ -23,15 +23,19 @@ HyperClix v2 is rewritten from scratch in **Rust** as a single-process native de
 
 | Feature | What you can do | Linux | Windows 10/11 |
 | :--- | :--- | :---: | :---: |
-| **Device discovery & auth** | Scan a QR code to sign in with the same Xiaomi account (CN / Global / EEA / RU / IN / US). Discover devices over LAN (mDNS) or pairing-free BLE, and auto-reconnect at startup. | ✅ | ✅ |
-| **Concurrent Wi-Fi Direct** | Upgrade from BLE or LAN to a direct link without dropping your existing Wi-Fi connection (sandboxed `hyperclix-p2pd` GC on Linux; native WinRT Autonomous GO on Windows). | ✅ | ✅ |
-| **Screen mirroring & app windows** | Control your phone with mouse, keyboard, and CJK IME, drag files into the mirrored screen, open standalone app windows alongside the main screen, and remember per-app window sizes. | ✅ | ✅ |
-| **MiShare file transfer** | Drag files into HyperClix to send them to your phone, or send files from the phone's share menu. Open received files or their folder directly from desktop notifications. | ✅ | ✅ |
+| **Device discovery & auth** | Scan a QR code to sign in with the same Xiaomi account (CN / Global / EEA / RU / IN / US). Discover devices over LAN (mDNS), pairing-free BLE (with extended advertisements on supported Windows adapters), or mobile hotspot gateways. Supports deterministic device identity seeds for dual-boot / reinstall reuse and background auto-reconnect after disconnect. | ✅ | ✅ |
+| **Concurrent Wi-Fi Direct** | Upgrade BLE sessions to a direct link without dropping your existing Wi-Fi connection (sandboxed `hyperclix-p2pd` GC on Linux, including single-managed radios via `__p2pcl`; native WinRT Autonomous GO on Windows for WDI and WiFiCx drivers). | ✅ | ✅ |
+| **Screen mirroring & app windows** | Control your phone with mouse, keyboard, and CJK IME, negotiate up to 60 fps video and lossless 48 kHz LPCM / AAC audio, normalize or reverse scroll direction, drag files into the mirrored screen, open standalone app windows alongside the main screen, and remember per-app window sizes. | ✅ | ✅ |
+| **MiShare file transfer** | Drag files into HyperClix to send them to your phone, or send files from the phone's share menu. Track live transfer progress and speed in desktop notifications, open received files or their folder directly, and send from the Windows Explorer context menu (modern & classic). | ✅ | ✅ |
 | **Cross-device clipboard** | Sync text, HTML, images, and files in both directions. Toggle sync per device, send text manually, or copy and resend items from session history. | ✅ *(Wayland auto; X11 manual)* | ✅ |
 | **App Relay** | Continue using a phone app in a standalone window, open a phone web page in your desktop browser, or pick up a document in a local office app. | ✅ | ✅ |
-| **Phone camera & virtual webcam** | Preview front or rear cameras wirelessly in a separate window, and expose the stream as a virtual webcam (PipeWire `Video/Source` on Linux). | ✅ | ✅ Preview *(vcam WIP)* |
-| **Cross-device calling** | Answer or decline incoming calls over LAN with desktop notifications, mute mic, hold/resume, or switch back to the phone (enable Call Relay on the phone first). | ✅ | 🚧 *(WASAPI audio WIP)* |
-| **Desktop integration** | Keep sessions alive in the system tray when closing the main window, launch minimized (`--background`) at login, switch light/dark themes and English/Chinese UI, and inspect live logs. | ✅ | ✅ |
+| **Audio Handoff** | Stream phone media audio to your computer over LAN (RTSP / MPEG-TS with clock sync & latency reporting). Displays track metadata and cover art, supports playback control and 5% volume steps, and integrates with system media controls (MPRIS / SMTC). | ✅ | ✅ |
+| **Phone camera & virtual webcam** | Preview front or rear cameras wirelessly with 90° rotation and horizontal mirroring, and register dual on-demand virtual cameras (front & rear) that stream from the phone only when opened by an app. | ✅ *(PipeWire `Video/Source` + optional `v4l2loopback` `YUYV`)* | ✅ *(Preview + Win11 `MFCreateVirtualCamera`\*)* |
+| **Cross-device calling** | Answer or decline incoming calls over LAN with desktop notifications, mute mic, hold/resume, or switch back to the phone using default communications audio devices (PipeWire on Linux; WASAPI on Windows). Enable Call Relay on the phone first. | ✅ | ✅ |
+| **Phone status & find device** | Monitor phone battery level and toggle ringing the phone from the desktop interface. | ✅ | ✅ |
+| **Desktop integration** | Keep sessions alive in the system tray when closing the main window, launch minimized (`--background`) at login (deferred GPUI startup on Windows idle tray), switch light/dark themes and English/Chinese UI, view startup hardware/adapter capabilities, and select/copy live logs. | ✅ | ✅ |
+
+<sub>\* On Windows 11, the `MFCreateVirtualCamera` COM source DLL (`hyperclix_vcam.dll`) is built from source and registered manually with `packaging/windows/camera.ps1`; it is not yet bundled in release `.zip` archives. Windows 10 retains camera preview without virtual camera output.</sub>
 
 ---
 
@@ -80,8 +84,8 @@ HyperClix v2 is organized as a 4-crate pure-Rust workspace with zero WebView, GT
 
 - **`crates/hyperclix-proto`** — Protobuf wire schemas (`prost`), framing, and AEAD encryption with zero OS dependencies.
 - **`crates/hyperclix-core`** — Account auth & P-256 certificates, mDNS/BLE/KCP/Wi-Fi Direct transports, session engine, and all interconnect features, with compile-time `sys/{linux,windows}` backends.
-- **`crates/hyperclix-app`** — Single-process native GPUI desktop application combining application state, in-process WFD/FFmpeg/PipeWire media pipelines, OS tray/clipboard/notifications, and GPU viewer windows.
-- **`crates/hyperclix-p2pd`** *(Linux only)* — On-demand, non-root sandboxed System D-Bus helper (`xyz.zeroform.HyperClix.P2P`) that manages isolated `hcp2p*` virtual interfaces via `rtnetlink` and a private `wpa_supplicant` without touching the host's main Wi-Fi, default route, or DNS.
+- **`crates/hyperclix-app`** — Single-process native GPUI desktop application combining application state, in-process WFD / Audio Handoff / FFmpeg / PipeWire / WASAPI / virtual camera pipelines, OS tray/clipboard/notifications/media controls, Explorer context menu, and GPU viewer windows.
+- **`crates/hyperclix-p2pd`** *(Linux only)* — On-demand, non-root sandboxed System D-Bus helper (`xyz.zeroform.HyperClix.P2P`) that manages isolated `hcp2p*` virtual interfaces via `rtnetlink` and a private `wpa_supplicant` (including `__p2pcl` concurrency on single-managed radios) without touching the host's main Wi-Fi, default route, or DNS.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and module boundaries.
 
@@ -90,12 +94,13 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design and module 
 ## Requirements
 
 - **Phone** — A Xiaomi / Redmi / POCO phone supporting **Xiaomi HyperConnect** (tested through HyperOS 3 / 4). Available features vary by model, OS version, and account region.
-- **Linux (`x86_64` / `aarch64`)** — Wayland and PipeWire are recommended (Ubuntu 24.04+ / Deepin 25+, Fedora / RHEL, Arch Linux, or newer distributions).
+- **Linux (`x86_64` / `aarch64`)** — Wayland and PipeWire are recommended (Ubuntu 24.04+ / Deepin 25+, Fedora / RHEL, Arch Linux, or newer distributions; release builds target `glibc <= 2.38`).
   - **Bluetooth discovery**: BlueZ (`bluetoothd`).
-  - **Concurrent Wi-Fi Direct**: `iw`, `wpa_supplicant`, and the `hyperclix-p2pd` system service on a wireless adapter/driver supporting concurrent managed interfaces.
+  - **Concurrent Wi-Fi Direct**: `iw`, `wpa_supplicant`, and the `hyperclix-p2pd` system service on a wireless adapter/driver supporting concurrent managed or P2P-client interfaces.
   - **Automatic clipboard sync**: A Wayland compositor with data-control support (`ext-data-control-v1` / `zwlr-data-control-v1`). On X11 or other unsupported desktops, manual text sending and copying from session history remain available.
+  - **Virtual camera (optional V4L2)**: PipeWire `Video/Source` works out of the box; for apps requiring a V4L2 device, load `v4l2loopback` (e.g., `sudo modprobe v4l2loopback exclusive_caps=1 card_label="HyperClix Camera"`).
   - **Hardware decoding (recommended)**: VA-API driver (`libva2`, `libva-drm2`, and Intel/AMD Mesa VA-API); falls back to CPU decoding automatically.
-- **Windows 10/11 (`x86_64` / `aarch64`)** — Uses built-in WinRT Bluetooth, WinRT Wi-Fi Direct, Win32 clipboard, and Direct3D 11 (`D3D11VA`). Wi-Fi Direct requires a compatible wireless adapter and driver (disable Windows Mobile Hotspot if active).
+- **Windows 10/11 (`x86_64` / `aarch64`)** — Uses built-in WinRT Bluetooth, WinRT Wi-Fi Direct, Win32 clipboard, WASAPI audio, SMTC media controls, and Direct3D 11 (`D3D11VA`). Wi-Fi Direct requires a compatible wireless adapter and driver (disable Windows Mobile Hotspot if active). System virtual camera output (`MFCreateVirtualCamera`) requires Windows 11.
 
 ---
 
@@ -197,12 +202,20 @@ cargo build --locked --release -p hyperclix-app
 .\target\release\hyperclix-app.exe
 ```
 
+> [!TIP]
+> On Windows 11, to enable the optional `MFCreateVirtualCamera` source DLL from source, build `hyperclix_vcam` and register it once from an elevated 64-bit PowerShell prompt (see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#windows-audio-and-camera) for details):
+>
+> ```powershell
+> cargo build --locked --release -p hyperclix-app --example hyperclix_vcam
+> .\packaging\windows\camera.ps1 -DllPath .\target\release\examples\hyperclix_vcam.dll
+> ```
+
 ---
 
 ## Connect Your Phone
 
 1. On first launch, review and accept the EULA, then complete the setup wizard: select your active **LAN Interface** (and optionally a **Wi-Fi Direct Adapter** if you plan to use Wi-Fi Direct).
-2. Choose your Xiaomi account region and device type. **PC (4)** supports Wi-Fi Direct. If the selected adapter cannot run Wi-Fi Direct concurrently, choose **OTHER_PC (21)** and connect both devices to the same LAN. On your phone, open **Settings → Xiaomi Account → Scan** and scan the QR code displayed on your computer, then finish the environment check.
+2. Choose your Xiaomi account region and device type. **PC (4)** supports Wi-Fi Direct. If the selected adapter cannot run Wi-Fi Direct concurrently, choose **OTHER_PC (21)** and connect both devices to the same LAN. You can optionally enter a **Device Identity Seed** (or generate one) to reuse the same device identity across dual-boot OSes or reinstalls. On your phone, open **Settings → Xiaomi Account → Scan** and scan the QR code displayed on your computer, then finish the environment check.
 3. Make sure your computer and phone are on the same local network (or within Bluetooth range). In **Overview**, click **Scan**, select your phone, and connect.
 4. Click **Start Mirroring** to control the phone screen, or open standalone apps from **Screen & Apps**.
 
@@ -246,6 +259,35 @@ Linux respects XDG Base Directory environment variables (`XDG_CONFIG_HOME`, `XDG
 3. **Privacy & Account Risk** — QR sign-in connects directly to Xiaomi's official authentication endpoints; credentials and device certificates stay on your computer with restricted file permissions. Screen, file, clipboard, camera, and call data travel directly between local devices with no HyperClix cloud relay. Signing in through a third-party client may trigger upstream account risk checks; you assume any resulting risk.
 4. **No Warranty** — The software is provided **"AS-IS"** without warranty of any kind. Phone OS updates or upstream protocol changes may affect compatibility at any time.
 5. **Rights-Holder Notice** — If any trademark or copyright holder believes content in this repository infringes their rights, please open an issue or email [contact@zeroform.xyz](mailto:contact@zeroform.xyz); verified requests will be addressed promptly.
+
+---
+
+## Acknowledgements
+
+HyperClix is built with the help of contributors, researchers, packagers, testers, and the open-source ecosystem:
+
+### Contributors & Community
+
+- **[@xiahaor](https://github.com/xiahaor)** (`qianxia-kindmita`) — Concurrent Wi-Fi Direct (`__p2pcl`) for single-managed radios ([#21](https://github.com/ZeroFormStudio/HyperClix/pull/21)), lossless 48 kHz LPCM mirror audio and stereo `f32` pipeline ([#22](https://github.com/ZeroFormStudio/HyperClix/pull/22)), mouse wheel scroll normalization ([#23](https://github.com/ZeroFormStudio/HyperClix/pull/23)), and 60 fps `wfd_video_formats` negotiation ([#24](https://github.com/ZeroFormStudio/HyperClix/pull/24)).
+- **[@TangentCH](https://github.com/TangentCH)** — Deferring GPUI initialization on idle Windows tray startup ([#32](https://github.com/ZeroFormStudio/HyperClix/pull/32)).
+- **[@goodeesh](https://github.com/goodeesh)** (Adrian Sanchez Chiner) — Global ROM / POCO F8 Ultra (HyperOS 4) interoperability testing and fixes for multi-NIC RTP/RTCP binding and clipboard publishing ([#4](https://github.com/ZeroFormStudio/HyperClix/pull/4)).
+- **[@storm-1614](https://github.com/storm-1614)** — Probing the wireless hotspot gateway when BLE advertises only a LAN port ([#7](https://github.com/ZeroFormStudio/HyperClix/pull/7)).
+- **[@SkyShadowHero](https://github.com/SkyShadowHero)** — Opt-in Wayland background blur contribution in HyperClix v1 ([#1](https://github.com/ZeroFormStudio/HyperClix/pull/1)).
+- **@MYHealer** — Open-source audio receiver protocol research and reference that helped enable phone-to-PC Audio Handoff.
+- **[@Nixie24](https://github.com/Nixie24)** — Maintaining the community Arch Linux AUR packages (`hyperclix` and `hyperclix-bin`).
+- **Testers & users** — Everyone reporting compatibility feedback, logs, and suggestions across Linux distributions, Windows 10/11, and CN / Global / EEA HyperOS devices.
+
+### Open-Source Projects
+
+- **[GPUI](https://gpui.rs)** & `gpui-platform` (Zed Industries) — GPU-accelerated native desktop UI framework.
+- **[gpui-component](https://github.com/longbridge/gpui-component)** & `gpui-kit-assets` (Longbridge) — Desktop UI components and icon kit.
+- **[Lucide Icons](https://lucide.dev)** — UI iconography.
+- **[FFmpeg](https://ffmpeg.org)** & `ffmpeg-next` — H.264 / HEVC / AAC decoding, scaling, and resampling (VA-API / D3D11VA).
+- **[KCP](https://github.com/skywind3000/kcp)** (`skywind3000` / Lin Wei) — Fast and reliable ARQ transport protocol (vendored MIT implementation).
+- **[Tokio](https://tokio.rs)**, **Hyper**, **Reqwest**, **Prost**, and **hickory-proto** — Async runtime, HTTP, Protobuf, and mDNS networking.
+- **[RustCrypto](https://github.com/RustCrypto)**, **[rustls](https://github.com/rustls/rustls)**, and **zeroize** — Pure-Rust cryptography and TLS.
+- **Platform & desktop crates** — `pipewire`, `ksni`, `zbus`, `wl-clipboard-rs`, and `rtnetlink` / `netlink-sys` / `netlink-packet-core` (Linux); `windows-rs` (Windows); `netdev`, `auto-launch`, `open`, and `directories` (cross-platform).
+- **[nFPM](https://nfpm.goreleaser.com)** & **[git-cliff](https://git-cliff.org)** — Release packaging and changelog automation.
 
 ---
 
