@@ -331,8 +331,9 @@ impl Session {
         Self::start_lan(account, adapter, ep, opts, events, false).await
     }
 
-    /// Automatic connections use only a discovered or peer-advertised LAN address.
-    /// Keep the BLE session for a Direct upgrade if its LAN endpoint is unreachable.
+    /// Automatic connections use a discovered or peer-advertised LAN address, or briefly probe
+    /// the selected wireless adapter's gateway for a phone hotspot when only a LAN port is reported.
+    /// Keep the BLE session for a Direct upgrade if LAN is unreachable.
     pub async fn connect_nearby(
         account: Account,
         lan: Option<LanEndpoint>,
@@ -354,22 +355,101 @@ impl Session {
 
     async fn finish_nearby(self, opts: &ConnectOptions) -> Result<Self> {
         let peer = self.peer_network_device();
-        if opts.lan_adapter().is_some()
-            && let Ok(ep) = resolve_peer_lan(peer.as_ref(), None)
-        {
-            let result = match Self::try_lan(self.account(), ep, opts, &self.shared.events).await {
-                Ok(None) => return self.into_direct().await,
-                Ok(Some(lan)) => Ok(lan),
-                Err(err) => Err(err),
-            };
-            let _ = self.close().await;
-            return result;
+        if let Some(id) = opts.lan_adapter() {
+            if let Ok(ep) = resolve_peer_lan(peer.as_ref(), None) {
+                let result =
+                    match Self::try_lan(self.account(), ep, opts, &self.shared.events).await {
+                        Ok(None) => return self.into_direct().await,
+                        Ok(Some(lan)) => Ok(lan),
+                        Err(err) => Err(err),
+                    };
+                let _ = self.close().await;
+                return result;
+            }
+            match self.try_hotspot_gateway(id, peer.as_ref(), opts).await {
+                Ok(Some(lan)) => {
+                    let _ = self.close().await;
+                    return Ok(lan);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    let _ = self.close().await;
+                    return Err(err);
+                }
+            }
         }
         if opts.wifi_adapter(self.account().device_type).is_some() {
             tracing::info!(session = %self.id(), "no usable LAN address for nearby peer");
             return self.into_direct().await;
         }
         Ok(self)
+    }
+
+    /// Probe the selected wireless adapter's gateway when the BLE peer advertises a LAN port
+    /// without a station IPv4 (phone personal hotspot). Returns `Ok(None)` when unavailable or
+    /// unreachable so the authenticated BLE session can fall back to Wi-Fi Direct or stay on BLE.
+    async fn try_hotspot_gateway(
+        &self,
+        adapter_id: &str,
+        peer: Option<&NetworkDevice>,
+        opts: &ConnectOptions,
+    ) -> Result<Option<Self>> {
+        if peer.and_then(NetworkDeviceExt::lan_port_u16).is_none() {
+            return Ok(None);
+        }
+        let adapter = match LanAdapter::resolve(adapter_id).await {
+            Ok(adapter) => adapter,
+            Err(err) => {
+                tracing::debug!(
+                    session = %self.id(),
+                    "skipping hotspot gateway probe: {err:#}"
+                );
+                return Ok(None);
+            }
+        };
+        self.probe_hotspot_adapter(adapter, peer, opts).await
+    }
+
+    async fn probe_hotspot_adapter(
+        &self,
+        adapter: LanAdapter,
+        peer: Option<&NetworkDevice>,
+        opts: &ConnectOptions,
+    ) -> Result<Option<Self>> {
+        if !adapter.wireless {
+            return Ok(None);
+        }
+        let Some(gateway) = adapter.gateway else {
+            return Ok(None);
+        };
+        let Ok(ep) = resolve_peer_lan(peer, Some(gateway)) else {
+            return Ok(None);
+        };
+        tracing::info!(
+            session = %self.id(),
+            port = ep.port,
+            "probing wireless gateway for phone hotspot"
+        );
+        match Self::start_lan(
+            self.account().clone(),
+            adapter,
+            ep,
+            opts.clone(),
+            self.shared.events.clone(),
+            true,
+        )
+        .await
+        {
+            Ok(session) => Ok(Some(session)),
+            Err(err) if unreachable_lan(&err) => {
+                tracing::info!(
+                    session = %self.id(),
+                    "hotspot gateway unreachable, keeping BLE session for fallback: {err:#}"
+                );
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// None means the endpoint was unreachable before peer authentication
@@ -1073,14 +1153,15 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn nearby_skips_gateway_and_reuses_the_bootstrap_for_direct() -> Result<()> {
+    async fn nearby_reuses_bootstrap_for_direct_when_hotspot_adapter_is_unavailable() -> Result<()>
+    {
         let (session, _peer) = ready_lan_pair().await;
         let mut device = session.peer_network_device().unwrap();
         device.lan_ip = None;
         device.lan_port = Some(39880);
         session.shared.apply_peer_device(device);
         let mut opts = ConnectOptions {
-            lan_adapter_id: Some("must-not-resolve".into()),
+            lan_adapter_id: Some("unavailable-adapter".into()),
             ..Default::default()
         };
         let ble = session.clone().finish_nearby(&opts).await?;
@@ -1098,6 +1179,88 @@ pub(crate) mod tests {
         };
         reply.send(Ok(())).unwrap();
         assert_eq!(upgrade.await??.id(), session.id());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nearby_hotspot_gateway_probe_only_runs_on_wireless_adapters_and_falls_back()
+    -> Result<()> {
+        let (session, _peer) = ready_lan_pair().await;
+        let local = Ipv4Addr::LOCALHOST;
+        let closed = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        let refused_port = closed.local_port()?;
+        drop(closed);
+
+        let mut device = session.peer_network_device().unwrap();
+        device.lan_ip = None;
+        device.lan_port = Some(u32::from(refused_port));
+        let opts = ConnectOptions {
+            timeout: Duration::from_secs(4),
+            ..Default::default()
+        };
+        let adapter = |wireless, gateway| LanAdapter {
+            target: NetBindTarget::default(),
+            wireless,
+            address: local,
+            gateway,
+        };
+
+        // Wired adapters and adapters without a gateway skip probing immediately.
+        assert!(
+            session
+                .probe_hotspot_adapter(adapter(false, Some(local)), Some(&device), &opts)
+                .await?
+                .is_none()
+        );
+        assert!(
+            session
+                .probe_hotspot_adapter(adapter(true, None), Some(&device), &opts)
+                .await?
+                .is_none()
+        );
+        // Unreachable wireless gateway returns Ok(None) even without a Wi-Fi Direct adapter.
+        assert!(
+            session
+                .probe_hotspot_adapter(adapter(true, Some(local)), Some(&device), &opts)
+                .await?
+                .is_none()
+        );
+
+        // Protocol rejection after PhysicalSync is surfaced rather than swallowed.
+        let mut phone = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        device.lan_port = Some(u32::from(phone.local_port()?));
+        let attempt =
+            session.probe_hotspot_adapter(adapter(true, Some(local)), Some(&device), &opts);
+        let reject = async {
+            let frame = PhysicalFrame::decode(&phone.recv().await?)?;
+            assert_eq!(
+                match frame.body {
+                    PhysicalBody::SyncRequest(sync) => sync.medium,
+                    _ => None,
+                },
+                Some(hyperclix_proto::messages::lyra::MEDIUM_LAN1)
+            );
+            phone.queue(&PhysicalFrame::close(123).encode())?;
+            phone.flush().await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        let (result, sent) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(attempt, reject)
+        })
+        .await?;
+        sent?;
+        assert!(result.is_err());
+
+        // Silent wireless gateway times out within LAN_SYNC_TIMEOUT and returns Ok(None).
+        let silent = KcpSocket::listen(local, &NetBindTarget::default(), local).await?;
+        device.lan_port = Some(u32::from(silent.local_port()?));
+        let attempt =
+            session.probe_hotspot_adapter(adapter(true, Some(local)), Some(&device), &opts);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), attempt)
+                .await??
+                .is_none()
+        );
         Ok(())
     }
 
